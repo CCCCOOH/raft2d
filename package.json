@@ -1,0 +1,26 @@
+{
+  "name": "raft2d",
+  "version": "1.0.0",
+  "description": "纯代码程序化 2.5D 像素风海上漂流联机生存游戏",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -n srv,web \"npm run dev:server\" \"npm run dev:client\"",
+    "dev:server": "tsc -p tsconfig.server.json && node dist-server/server/index.js",
+    "dev:client": "vite",
+    "build": "vite build && tsc -p tsconfig.server.json",
+    "start": "node dist-server/server/index.js",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit"
+  },
+  "dependencies": {
+    "three": "^0.184.0",
+    "ws": "^8.20.0"
+  },
+  "devDependencies": {
+    "@types/node": "^25.6.0",
+    "@types/three": "^0.184.0",
+    "@types/ws": "^8.18.1",
+    "concurrently": "^9.2.1",
+    "typescript": "^6.0.2",
+    "vite": "^8.0.0"
+  }
+}
