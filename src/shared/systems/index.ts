@@ -4,6 +4,7 @@ export * from './world.js';
 export * from './diving.js';
 export * from './building.js';
 export * from './blueprints.js';
+export * from './walls.js';
 export * from './shark.js';
 export * from './farming.js';
 export * from './livestock.js';

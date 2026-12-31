@@ -1,3 +1,4 @@
+import { STATION_META } from '../data/stations.js';
 import { ITEMS, countItemInSlots } from '../gameConfig.js';
 import type {
   BuildMode,
@@ -20,8 +21,19 @@ export function isBlueprintPlaceableMode(mode: BuildMode): boolean {
   return mode !== 'none' && mode !== 'demolish' && mode !== 'paint';
 }
 
-export function blueprintSlotKey(gx: number, gz: number, floor: FloorLevel, mode: BuildMode): string {
-  return `${gx},${gz}@${floor}:${getBlueprintLayer(mode)}`;
+export function blueprintSlotKey(
+  gx: number,
+  gz: number,
+  floor: FloorLevel,
+  mode: BuildMode,
+  rotation = 0
+): string {
+  const layer = getBlueprintLayer(mode);
+  const isWallMode = mode !== 'none' && mode !== 'demolish' && mode !== 'paint' && mode !== 'tile' && mode !== 'triangleTile' && mode !== 'elevatedTile' && mode !== 'armor' && Boolean(STATION_META[mode as keyof typeof STATION_META]?.isWall);
+  if (isWallMode) {
+    return `${gx},${gz}@${floor}:${layer}:e${buildRotationQuarter(rotation)}`;
+  }
+  return `${gx},${gz}@${floor}:${layer}`;
 }
 
 export function normalizeBuildRotation(rad = 0): number {
@@ -29,6 +41,25 @@ export function normalizeBuildRotation(rad = 0): number {
   const step = Math.PI / 2;
   const snapped = Math.round(rad / step) * step;
   return ((snapped % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+}
+
+/** Quarter-turn index (0..3) for a build rotation: 0=+Z(下), 1=+X(右), 2=-Z(上), 3=-X(左). */
+export function buildRotationQuarter(rad = 0): 0 | 1 | 2 | 3 {
+  const snapped = normalizeBuildRotation(rad);
+  const q = Math.round(snapped / (Math.PI / 2)) % 4;
+  return (((q % 4) + 4) % 4) as 0 | 1 | 2 | 3;
+}
+
+/** Canonical yaw (0 / 90 / 180 / 270 deg) for a build rotation. */
+export function buildRotationYaw(rad = 0): number {
+  return buildRotationQuarter(rad) * (Math.PI / 2);
+}
+
+const BUILD_FACING_LABELS = ['朝下', '朝右', '朝上', '朝左'] as const;
+
+/** Human-readable facing label matching the 2.5D screen-space quarter-turn. */
+export function buildFacingLabel(rad = 0): string {
+  return BUILD_FACING_LABELS[buildRotationQuarter(rad)];
 }
 
 export function getBlueprintRemaining(bp: Pick<GhostBlueprint, 'required' | 'contributed'>): ResourceCost {

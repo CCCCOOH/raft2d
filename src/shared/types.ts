@@ -478,6 +478,15 @@ export interface CropState {
   peckedByGull: boolean;
 }
 
+export type WallKind = 'wallWood' | 'wallWindow' | 'wallDoor' | 'fence';
+/** Tile edge normal index: 0=+Z, 1=+X, 2=-Z, 3=-X. */
+export type WallEdge = 0 | 1 | 2 | 3;
+
+export interface EdgeWallState {
+  kind: WallKind;
+  toggle: boolean; // door open
+}
+
 export interface TileState {
   gx: number;
   gz: number;
@@ -492,6 +501,8 @@ export interface TileState {
   hitFlash: number;
   shakeTimer: number;
   station: StationKind | null;
+  /** Per-edge walls (up to 4 per tile) so corners can hold continuous L-shaped walls. */
+  edgeWalls?: Array<EdgeWallState | null>;
   stationState: StationState;
   stationProgress: number; // 0..1
   stationTimer: number;
@@ -533,7 +544,7 @@ export interface DebrisItem {
   charge?: number;
   /** Simulation time (seconds) when this dropped item naturally despawns (180s). */
   expireAt?: number;
-  /** Short automatic-pickup grace window so a fresh drop is not instantly re-collected. */
+  /** Legacy auto-pickup grace timestamp (kept only for save/network compatibility; pickup is E-key driven). */
   pickupDelayUntil?: number;
   /** True when dropped on solid ground/deck (no ocean drift/hook snag). */
   grounded?: boolean;
@@ -1349,6 +1360,8 @@ export interface ClientActionMessage {
   gz?: number;
   floor?: FloorLevel;
   rotation?: number;
+  /** Targeted wall edge for demolish/interaction (0=+Z, 1=+X, 2=-Z, 3=-X). */
+  edge?: number;
   blueprintId?: string;
   contributeMode?: 'all' | 'one';
   aimX?: number;

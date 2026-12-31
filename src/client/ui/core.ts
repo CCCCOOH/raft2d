@@ -29,11 +29,25 @@ import {
   isBlueprintUnlocked,
   oceanWorldToLocal,
   tileToWorld,
+  worldToTile,
   type BuildSubCategory,
   type CraftSubCategory,
   type ResearchSubCategory,
 } from '../../shared/constants';
 import type { ActiveTransientHintInfo } from '../../shared/diagnostics/invariants';
+import {
+  addCraftQueueEntry,
+  computeCraftQueuePlan,
+  formatCraftQueueSummary,
+  parseCraftQueue,
+  removeCraftQueueEntry,
+  resolveCraftDependency,
+  setCraftQueueQty,
+  type CraftQueueEntry,
+  type CraftQueueRequirement,
+} from '../../shared/systems/craftQueue';
+import { buildFacingLabel, buildRotationQuarter } from '../../shared/systems/blueprints';
+import { getEdgeWallEntries, getWallSegmentCenter } from '../../shared/systems/walls';
 import type {
   BuildMode,
   ContainerRef,
@@ -112,6 +126,7 @@ export interface UIActions {
   onSelectSmelterRecipe: (gx: number, gz: number, recipeId: SmelterRecipeId) => void;
   onPickBuildMode: (mode: BuildMode) => void;
   onCancelBuildMode: () => void;
+  onRotateBuild?: () => void;
   onInvMove: (from: ContainerRef, fromIdx: number, to: ContainerRef, toIdx: number) => void;
   onInvSplit: (from: ContainerRef, fromIdx: number) => void;
   onInvQuickTransfer: (from: ContainerRef, fromIdx: number) => void;
@@ -134,6 +149,8 @@ export interface UIActions {
 type HandbookTab = 'craft' | 'build' | 'research' | 'codex' | 'guide';
 
 const DEFAULT_NAMES = ['湿袜子', '灯塔工', '木筏匠', '铁钩手', '咸鱼王', '小海鸥', '断桨客'];
+
+const CRAFT_QUEUE_STORAGE_KEY = 'raft2d.craftQueue.v1';
 
 const BUILDABLE_LIST: ReadonlyArray<BuildMode> = [
   'tile',
@@ -168,6 +185,8 @@ export class GameUI {
   private hbSubCat: Record<HandbookTab, string> = { craft: 'all', build: 'all', research: 'all', codex: 'all', guide: 'all' };
   private hbOnlyCraftable: Record<HandbookTab, boolean> = { craft: false, build: false, research: false, codex: false, guide: false };
   private hbSearchQuery: Record<HandbookTab, string> = { craft: '', build: '', research: '', codex: '', guide: '' };
+  private craftQueue: CraftQueueEntry[] = [];
+  private hbHighlightKey: string | null = null;
   private hbStationThumbCache = new Map<StationKind, HTMLCanvasElement>();
   private settingsOpen = false;
   private helpOpen = false;
@@ -314,6 +333,11 @@ export class GameUI {
     this.sprites = sprites;
     this.actions = actions;
     this.currentRoom = initialRoom;
+    try {
+      this.craftQueue = parseCraftQueue(window.localStorage?.getItem(CRAFT_QUEUE_STORAGE_KEY));
+    } catch {
+      this.craftQueue = [];
+    }
     this.buildDom();
     this.refreshKeyLabels();
     this.unsubscribeKeys = keybindings.subscribe(() => {
@@ -965,7 +989,7 @@ export class GameUI {
     this.invPanes.className = 'inv-panes';
 
     this.invPlayerPane = document.createElement('div');
-    this.invPlayerPane.className = 'inv-pane';
+    this.invPlayerPane.className = 'inv-pane inv-player-pane';
     this.invBpLabel = document.createElement('div');
     this.invBpLabel.className = 'inv-pane-label';
     this.invBpLabel.textContent = '背包 (20格)';
@@ -1028,6 +1052,7 @@ export class GameUI {
       tb.textContent = td.label;
       tb.addEventListener('click', () => {
         this.handbookTab = td.id;
+        this.hbHighlightKey = null;
         this.lastHandbookHash = '';
         this.syncHbToolbarFromState();
         this.hbTabBtns.forEach((b, t) => b.classList.toggle('active', t === td.id));
@@ -1460,7 +1485,7 @@ export class GameUI {
       [`${keybindings.getLabel('hotbar1')}–${keybindings.getLabel('hotbar0')}`, '切换快捷栏'],
       [keybindings.getLabel('dive'), '入水后下潜 / 上浮'],
       [keybindings.getLabel('floorToggle'), '楼梯旁切换 1F / 2F'],
-      [keybindings.getLabel('interact'), '交互 / 开箱 / 采集 / 救援'],
+      [keybindings.getLabel('interact'), '交互 / 开箱 / 采集 / 拾取 / 救援'],
       [keybindings.getLabel('eatFood'), '快捷进食'],
       [keybindings.getLabel('dropItem'), '丢弃当前选中物品'],
       [keybindings.getLabel('inventory'), '背包与装备'],
@@ -1646,7 +1671,8 @@ export class GameUI {
     selectedHotbar: number,
     buildMode: BuildMode,
     inLobbyModal: boolean,
-    suppressLobbyCard = false
+    suppressLobbyCard = false,
+    buildRotation = 0
   ): void {
     if (snapshot.phase === 'gameover' && !inLobbyModal && !suppressLobbyCard) {
       this.lobbyOverlay.classList.add('hidden');
@@ -1786,7 +1812,8 @@ export class GameUI {
     // Persistent Build / Expand / Repair / Demolish mode bar with live cost chips
     if (buildMode !== 'none') {
       const isCreative = snapshot.difficulty === 'creative' || Boolean(snapshot.debug?.freeBuild);
-      const bHash = `${buildMode}|${snapshot.difficulty}|${isCreative ? 1 : 0}|${this.slotHash(me.inventory)}`;
+      const rotQ = buildRotationQuarter(buildRotation);
+      const bHash = `${buildMode}|${snapshot.difficulty}|${isCreative ? 1 : 0}|${rotQ}|${this.slotHash(me.inventory)}`;
       if (bHash !== this.lastBuildBarHash) {
         this.lastBuildBarHash = bHash;
         this.buildModePill.innerHTML = '';
@@ -1856,6 +1883,27 @@ export class GameUI {
           sub.className = 'bmp-costs';
           sub.appendChild(isCreative ? makeFreeChip() : this.renderCostChips(me.inventory, COSTS[buildMode]));
           this.buildModePill.append(header, sub);
+        }
+
+        const isRotatableMode =
+          buildMode !== 'tile' &&
+          buildMode !== 'demolish' &&
+          buildMode !== 'triangleTile' &&
+          buildMode !== 'elevatedTile' &&
+          buildMode !== 'armor' &&
+          buildMode !== 'paint';
+        if (isRotatableMode && STATION_META[buildMode as StationKind]?.isWall) {
+          const hint = document.createElement('span');
+          hint.className = 'bmp-lbl';
+          hint.textContent = '自动贴齐鼠标所指格边 · 同格四边可连续围角';
+          header.appendChild(hint);
+        } else if (isRotatableMode) {
+          const rotateBtn = document.createElement('button');
+          rotateBtn.type = 'button';
+          rotateBtn.className = 'ink-btn copy-mini rotate-build-btn';
+          rotateBtn.textContent = `旋转 [${keybindings.getLabel('rotateBuild')}] · ${buildFacingLabel(buildRotation)}`;
+          rotateBtn.addEventListener('click', () => this.actions.onRotateBuild?.());
+          header.appendChild(rotateBtn);
         }
 
         const cancelBtn = document.createElement('button');
@@ -2141,7 +2189,7 @@ export class GameUI {
     this.invChestPane.classList.toggle('hidden', !chest);
     this.invCard.classList.toggle('dual-pane', Boolean(chest));
     this.invTitle.textContent = chest
-      ? `${chest.name}双栏存取 (左侧背包 / 右侧储物)`
+      ? `${chest.name} (${chest.slots.length}格) · 左侧背包与装备 / 右侧储物`
       : `随身背包 (${backpackCount}格 + 10格快捷栏 + 6装备槽)`;
 
     const playerRef: ContainerRef = { kind: 'player' };
@@ -2200,6 +2248,9 @@ export class GameUI {
 
     if (chest) {
       this.invChestLabel.textContent = `${chest.name} (${chest.slots.length}格 · 联机同步)`;
+      // 按格数选择列数：12 格 4 列 / 20 格 5 列 / 32 格 8 列，避免大柜竖排撑爆弹窗
+      const chestCols = chest.slots.length > 20 ? 'grid-8' : chest.slots.length > 12 ? 'grid-5' : 'grid-4';
+      this.invChestGrid.className = `inv-grid ${chestCols}`;
       const chestRef: ContainerRef = { kind: 'chest', tileKey: chest.key };
       this.invChestGrid.innerHTML = '';
       for (let i = 0; i < chest.slots.length; i++) {
@@ -2208,19 +2259,139 @@ export class GameUI {
     }
   }
 
-  private renderCostChips(slots: ReadonlyArray<ContainerSlot>, cost: ResourceCost): HTMLDivElement {
+  private renderCostChips(
+    slots: ReadonlyArray<ContainerSlot>,
+    cost: ResourceCost,
+    dependencyJump = true
+  ): HTMLDivElement {
     const wrap = document.createElement('div');
     wrap.className = 'hb-cost-chips';
     for (const [id, need] of Object.entries(cost) as Array<[ItemId, number]>) {
       if (need <= 0) continue;
       const have = countItemInSlots(slots, id);
-      const ok = have >= need;
-      const chip = document.createElement('span');
-      chip.className = `cost-chip${ok ? ' ok' : ' missing'}`;
-      chip.textContent = `${ITEMS[id].name} ${have}/${need}`;
-      wrap.appendChild(chip);
+      wrap.appendChild(this.makeCostChipElement(id, have, need, dependencyJump));
     }
     return wrap;
+  }
+
+  private renderRequirementChips(
+    requirements: ReadonlyArray<CraftQueueRequirement>,
+    dependencyJump = true
+  ): HTMLDivElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'hb-cost-chips';
+    for (const req of requirements) {
+      wrap.appendChild(this.makeCostChipElement(req.itemId, req.have, req.need, dependencyJump));
+    }
+    return wrap;
+  }
+
+  private makeCostChipElement(
+    itemId: ItemId,
+    have: number,
+    need: number,
+    dependencyJump: boolean
+  ): HTMLElement {
+    const ok = have >= need;
+    const chip = document.createElement('span');
+    chip.className = `cost-chip${ok ? ' ok' : ' missing'}`;
+    chip.textContent = `${ITEMS[itemId].name} ${have}/${need}`;
+    const target = dependencyJump ? resolveCraftDependency(itemId) : null;
+    if (target) {
+      chip.classList.add('dep-chip');
+      chip.title =
+        target.kind === 'craft'
+          ? `点击跳转到制作「${target.name}」的配方按钮`
+          : `点击跳转到建造「${STATION_META[target.stationKind].name}」${target.kind === 'smelter' ? '炼制' : '制作'}该材料`;
+      chip.setAttribute('role', 'button');
+      chip.tabIndex = 0;
+      chip.dataset.depItem = itemId;
+      const activate = (e: Event) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.jumpToDependency(itemId);
+      };
+      chip.addEventListener('click', activate);
+      chip.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') activate(e);
+      });
+    }
+    return chip;
+  }
+
+  private saveCraftQueue(): void {
+    try {
+      window.localStorage?.setItem(CRAFT_QUEUE_STORAGE_KEY, JSON.stringify(this.craftQueue));
+    } catch {
+      // Storage may be unavailable (private mode); queue still works in-memory.
+    }
+  }
+
+  private updateCraftQueue(next: CraftQueueEntry[]): void {
+    this.craftQueue = next;
+    this.saveCraftQueue();
+    this.lastHandbookHash = '';
+  }
+
+  private syncHandbookTabButtons(): void {
+    this.hbTabBtns.forEach((btn, id) => btn.classList.toggle('active', id === this.handbookTab));
+  }
+
+  private prepareHandbookJump(tab: HandbookTab): void {
+    if (!this.handbookOpen) {
+      this.openHandbook(tab);
+    } else {
+      this.handbookTab = tab;
+      this.syncHandbookTabButtons();
+      this.handbookOverlay.classList.remove('hidden');
+    }
+    this.hbSubCat[tab] = 'all';
+    this.hbOnlyCraftable[tab] = false;
+    this.hbSearchQuery[tab] = '';
+    this.syncHbToolbarFromState();
+    this.lastHandbookHash = '';
+  }
+
+  private jumpToCraftRecipe(recipeId: string, label?: string): void {
+    const rec = CRAFT_RECIPES.find((r) => r.id === recipeId);
+    if (!rec) return;
+    this.prepareHandbookJump('craft');
+    this.hbHighlightKey = `craft:${rec.id}`;
+    this.lastHandbookHash = '';
+    this.showToast(`已跳转到「${label ?? rec.name}」的制作配方`, 'info');
+  }
+
+  private jumpToDependency(itemId: ItemId): void {
+    const target = resolveCraftDependency(itemId);
+    if (!target) return;
+    if (target.kind === 'craft') {
+      this.jumpToCraftRecipe(target.recipeId, target.name);
+      return;
+    }
+    this.prepareHandbookJump('build');
+    this.hbHighlightKey = `build:${target.stationKind}`;
+    this.lastHandbookHash = '';
+    const actionText = target.kind === 'smelter' ? '炼制' : '制作';
+    this.showToast(
+      `「${ITEMS[itemId].name}」需在${STATION_META[target.stationKind].name}${actionText}，已跳转到建造设施`,
+      'info'
+    );
+  }
+
+  private applyHandbookHighlight(tab: HandbookTab): void {
+    const key = this.hbHighlightKey;
+    if (!key || !key.startsWith(`${tab}:`)) return;
+    const want = key.slice(tab.length + 1);
+    const nodes = this.handbookBody.querySelectorAll<HTMLElement>('[data-hb-highlight]');
+    for (const el of nodes) {
+      if (el.dataset.hbHighlight !== want) continue;
+      el.classList.add('hb-jump-target');
+      try {
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      } catch {
+        // Older browsers / headless DOM may not implement scrollIntoView options.
+      }
+    }
   }
 
   private updateContextPrompt(snapshot: GameSnapshot, me: PlayerState): void {
@@ -2230,12 +2401,22 @@ export class GameUI {
     const hasMeat = countItemInSlots(me.inventory, 'rawMeat') > 0;
     const eKey = keybindings.getLabel('interact');
     const fKey = keybindings.getLabel('eatFood');
+    const pTile = worldToTile(me.x, me.z);
+    let hasBaseHere = false;
+    let hasUpperHere = false;
+    for (const t of snapshot.tiles) {
+      if (t.gx !== pTile.gx || t.gz !== pTile.gz) continue;
+      if (t.floor === 0) hasBaseHere = true;
+      else hasUpperHere = true;
+    }
+    const canUseStairs = !me.inWater && !me.diving && !me.downed && hasBaseHere && hasUpperHere;
 
     if (me.downed) {
       prompt = `你倒下了! 等待队友按 [${eKey}] 抱起搬到床上救援`;
     } else if (me.carryingPlayerId) {
       const nearBed = snapshot.tiles.some(
         (t) =>
+          t.floor === (me.floor ?? 0) &&
           (t.station === 'bedSimple' || t.station === 'hammock') &&
           Math.hypot(tileToWorld(t.gx, t.gz).x - me.x, tileToWorld(t.gx, t.gz).z - me.z) <= 2.65
       );
@@ -2252,6 +2433,11 @@ export class GameUI {
         let bestD = 2.65;
         for (const t of snapshot.tiles) {
           if (!t.station) continue;
+          if (t.station === 'stairs') {
+            if (!canUseStairs) continue;
+          } else if (t.floor !== (me.floor ?? 0)) {
+            continue;
+          }
           const wc = tileToWorld(t.gx, t.gz);
           const d = Math.hypot(wc.x - me.x, wc.z - me.z);
           if (d > bestD) continue;
@@ -2424,6 +2610,18 @@ export class GameUI {
             bestD = d;
           }
         }
+        // Edge-based wall doors
+        for (const t of snapshot.tiles) {
+          if (t.floor !== (me.floor ?? 0)) continue;
+          for (const entry of getEdgeWallEntries(t)) {
+            if (entry.wall.kind !== 'wallDoor') continue;
+            const seg = getWallSegmentCenter(t.gx, t.gz, entry.edge);
+            const d = Math.hypot(seg.cx - me.x, seg.cz - me.z);
+            if (d > bestD) continue;
+            prompt = `[${eKey}] ${entry.wall.toggle ? '关闭木门' : '打开木门'}`;
+            bestD = d;
+          }
+        }
       }
       if (!prompt && me.inWater) {
         const diveKey = keybindings.getLabel('dive');
@@ -2575,6 +2773,130 @@ export class GameUI {
     this.handbookBody.appendChild(empty);
   }
 
+  private renderCraftQueuePanel(
+    me: PlayerState,
+    snapshot: GameSnapshot,
+    isCreative: boolean
+  ): void {
+    const plan = computeCraftQueuePlan(this.craftQueue, me.inventory, {
+      isCreative,
+      researched: snapshot.researched,
+      unlockedBlueprints: snapshot.unlockedBlueprints,
+    });
+    const panel = document.createElement('div');
+    panel.className = 'hb-craft-queue hb-full-span';
+
+    const head = document.createElement('div');
+    head.className = 'hb-queue-head';
+    const title = document.createElement('strong');
+    title.className = 'hb-queue-title';
+    title.textContent = `制造缓冲队列（${plan.totalQty} 件）`;
+    const summary = document.createElement('span');
+    summary.className = `hb-queue-summary${plan.totalQty > 0 && plan.deficits.length === 0 ? ' ready' : ''}`;
+    summary.textContent = formatCraftQueueSummary(plan);
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'ink-btn copy-mini';
+    clearBtn.textContent = '清空队列';
+    clearBtn.disabled = plan.entries.length === 0;
+    clearBtn.addEventListener('click', () => {
+      this.updateCraftQueue([]);
+    });
+    head.append(title, summary, clearBtn);
+    panel.appendChild(head);
+
+    if (plan.entries.length > 0) {
+      const totalRow = document.createElement('div');
+      totalRow.className = 'hb-queue-total';
+      const totalLbl = document.createElement('span');
+      totalLbl.className = 'hb-queue-total-label';
+      totalLbl.textContent = '队列合计材料:';
+      totalRow.append(totalLbl, this.renderCostChips(me.inventory, plan.totalCost, true));
+      panel.appendChild(totalRow);
+
+      const list = document.createElement('div');
+      list.className = 'hb-queue-list';
+      for (const entry of plan.entries) {
+        const rec = entry.recipe;
+        const row = document.createElement('div');
+        row.className = `hb-queue-row${entry.craftable ? ' ready' : entry.unlocked ? '' : ' locked'}`;
+        row.dataset.queueRecipeId = rec.id;
+        row.appendChild(cloneCanvas(getItemIconCanvas(rec.outputItem), 'pixel-icon hb-icon hb-queue-icon'));
+
+        const info = document.createElement('div');
+        info.className = 'hb-info hb-queue-info';
+        const nameBtn = document.createElement('button');
+        nameBtn.type = 'button';
+        nameBtn.className = 'hb-queue-name';
+        nameBtn.textContent = `${rec.name} ×${entry.qty}`;
+        nameBtn.title = '点击定位到该配方卡片';
+        nameBtn.addEventListener('click', () => this.jumpToCraftRecipe(rec.id, rec.name));
+        const status = document.createElement('div');
+        status.className = `hb-queue-status${entry.craftable ? ' ready' : ''}`;
+        status.textContent = !entry.unlocked
+          ? '需先研究解锁蓝图'
+          : entry.craftable
+            ? '材料齐备 · 可制作'
+            : `还差 ${formatDeficitsShort(entry.deficits)}`;
+        info.append(nameBtn, status, this.renderRequirementChips(entry.requirements, true));
+        row.appendChild(info);
+
+        const actions = document.createElement('div');
+        actions.className = 'hb-queue-actions';
+        const decBtn = document.createElement('button');
+        decBtn.type = 'button';
+        decBtn.className = 'ink-btn copy-mini hb-queue-step';
+        decBtn.textContent = '−';
+        decBtn.title = '减少 1 个';
+        decBtn.addEventListener('click', () => {
+          this.updateCraftQueue(setCraftQueueQty(this.craftQueue, rec.id, entry.qty - 1));
+        });
+        const incBtn = document.createElement('button');
+        incBtn.type = 'button';
+        incBtn.className = 'ink-btn copy-mini hb-queue-step';
+        incBtn.textContent = '+';
+        incBtn.title = '增加 1 个';
+        incBtn.addEventListener('click', () => {
+          this.updateCraftQueue(addCraftQueueEntry(this.craftQueue, rec.id, 1));
+        });
+        const rmBtn = document.createElement('button');
+        rmBtn.type = 'button';
+        rmBtn.className = 'ink-btn copy-mini';
+        rmBtn.textContent = '移除';
+        rmBtn.title = '从缓冲队列移除';
+        rmBtn.addEventListener('click', () => {
+          this.updateCraftQueue(removeCraftQueueEntry(this.craftQueue, rec.id));
+        });
+        const craftBtn = document.createElement('button');
+        craftBtn.type = 'button';
+        craftBtn.className = `ink-btn copy-mini hb-queue-craft${entry.craftable ? ' primary' : ' btn-disabled'}`;
+        craftBtn.textContent = entry.craftable ? '制作 1' : '缺料';
+        craftBtn.setAttribute('aria-disabled', String(!entry.craftable));
+        craftBtn.addEventListener('click', () => {
+          if (!entry.unlocked) {
+            sound.playReject();
+            this.showToast(`${rec.name} 尚未解锁，请先在研究台研究!`, 'error');
+            return;
+          }
+          if (!entry.craftable) {
+            sound.playReject();
+            this.replayShake(row);
+            this.showToast(`无法制作 ${rec.name} · 还差 ${formatDeficitsShort(entry.deficits)}`, 'error');
+            return;
+          }
+          this.actions.onCraft(rec.id);
+          this.updateCraftQueue(setCraftQueueQty(this.craftQueue, rec.id, entry.qty - 1));
+        });
+        actions.append(decBtn, incBtn, rmBtn, craftBtn);
+        row.appendChild(actions);
+        list.appendChild(row);
+      }
+      panel.appendChild(list);
+    }
+
+    this.handbookBody.appendChild(panel);
+  }
+
   private renderHandbook(snapshot: GameSnapshot, me: PlayerState): void {
     const tab = this.handbookTab;
     if (this.lastHbToolbarTab !== tab) {
@@ -2585,7 +2907,8 @@ export class GameUI {
     const query = this.hbSearchQuery[tab];
     const isCreative = snapshot.difficulty === 'creative' || Boolean(snapshot.debug?.freeBuild);
     const hasRT = snapshot.tiles.some((t) => t.station === 'researchTable');
-    const hash = `${tab}|${subCat}|${onlyCraftable ? '1' : '0'}|${query}|${snapshot.difficulty}|${isCreative ? 1 : 0}|${hasRT ? '1' : '0'}|${snapshot.researched.join(',')}|${snapshot.unlockedBlueprints.join(',')}|${this.slotHash(me.inventory)}`;
+    const queueSig = this.craftQueue.map((e) => `${e.recipeId}:${e.qty}`).join(',');
+    const hash = `${tab}|${subCat}|${onlyCraftable ? '1' : '0'}|${query}|${snapshot.difficulty}|${isCreative ? 1 : 0}|${hasRT ? '1' : '0'}|${snapshot.researched.join(',')}|${snapshot.unlockedBlueprints.join(',')}|${this.slotHash(me.inventory)}|q:${queueSig}|hl:${this.hbHighlightKey ?? ''}`;
     if (hash === this.lastHandbookHash) return;
     this.lastHandbookHash = hash;
 
@@ -2608,6 +2931,7 @@ export class GameUI {
 
     if (tab === 'craft') {
       const cat = subCat as CraftSubCategory;
+      this.renderCraftQueuePanel(me, snapshot, isCreative);
       const items = CRAFT_RECIPES.map((rec, idx) => {
         const unlocked =
           isCreative || isBlueprintUnlocked(rec.blueprint, snapshot.researched, snapshot.unlockedBlueprints);
@@ -2625,12 +2949,14 @@ export class GameUI {
 
       if (items.length === 0) {
         this.appendHandbookEmptyState(tab);
+        this.applyHandbookHighlight(tab);
         return;
       }
 
       for (const { rec, unlocked, deficits, afford } of items) {
         const card = document.createElement('div');
         card.className = `hb-item${!unlocked ? ' locked' : afford ? ' ready' : ''}`;
+        card.dataset.hbHighlight = rec.id;
         card.appendChild(cloneCanvas(getItemIconCanvas(rec.outputItem), 'pixel-icon hb-icon'));
 
         const info = document.createElement('div');
@@ -2670,9 +2996,26 @@ export class GameUI {
           this.actions.onCraft(rec.id);
         });
 
-        card.append(info, btn);
+        const queueQty = this.craftQueue.find((e) => e.recipeId === rec.id)?.qty ?? 0;
+        const queueBtn = document.createElement('button');
+        queueBtn.type = 'button';
+        queueBtn.className = `ink-btn copy-mini hb-queue-btn${queueQty > 0 ? ' in-queue' : ''}`;
+        queueBtn.textContent = queueQty > 0 ? `入队 ×${queueQty}` : '入队';
+        queueBtn.title =
+          queueQty > 0
+            ? `已在缓冲队列 ×${queueQty}，再次点击 +1（缺料也可提前加入）`
+            : '加入制造缓冲队列，提前规划并查看总缺料';
+        queueBtn.addEventListener('click', () => {
+          this.updateCraftQueue(addCraftQueueEntry(this.craftQueue, rec.id, 1));
+        });
+
+        const actionWrap = document.createElement('div');
+        actionWrap.className = 'hb-actions';
+        actionWrap.append(btn, queueBtn);
+        card.append(info, actionWrap);
         this.handbookBody.appendChild(card);
       }
+      this.applyHandbookHighlight(tab);
       return;
     }
 
@@ -2775,6 +3118,7 @@ export class GameUI {
       for (const { e, afford } of filtered) {
         const card = document.createElement('div');
         card.className = `hb-item${!e.unlocked ? ' locked' : afford ? ' ready' : ''}`;
+        card.dataset.hbHighlight = e.mode;
         if (e.isSpecialTile) {
           card.appendChild(cloneCanvas(this.sprites.iconCanvases.tile, 'pixel-icon hb-icon'));
         } else {
@@ -2821,6 +3165,7 @@ export class GameUI {
         card.append(info, btn);
         this.handbookBody.appendChild(card);
       }
+      this.applyHandbookHighlight(tab);
       return;
     }
 

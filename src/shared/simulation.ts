@@ -2,14 +2,13 @@ import {
   CHARACTER_NAMES,
   DT_FIXED,
   ISLAND_COLLISION_CONFIG,
-  HOOK_SWIM_PICKUP_RADIUS,
+  DEBRIS_PICKUP_RADIUS,
   MAX_RAFT_RADIUS,
   PLAYER_RADIUS,
   PLAYER_SPEED_DIVING,
   PLAYER_SPEED_FLIPPERS,
   PLAYER_SPEED_RAFT,
   PLAYER_SPEED_WATER,
-  RAFT_EDGE_PICKUP_RADIUS,
   REVIVE_RADIUS,
   REVIVE_TIME,
   SPEAR_ARC_HALF_WIDTH,
@@ -70,9 +69,23 @@ import {
   MAX_CLIENT_INPUT_DT,
   MAX_TICK_INPUT_DT_BUDGET,
   SEED_TO_CROP,
+  addEdgeWall,
   applyConsumableEffect,
   applyPaddleImpulse,
   blueprintSlotKey,
+  cloneEdgeWalls,
+  distanceToWallSegment,
+  findWallEdgeNearPoint,
+  getEdgeWall,
+  getEdgeWallEntries,
+  getWallSegmentCenter,
+  isEdgeWallOccupied,
+  isWallKind,
+  migrateLegacyWall,
+  nearestTileEdge,
+  removeEdgeWall,
+  wallEdgeFromRotation,
+  wallRotationFromEdge,
   collectNearbyIslandColliders,
   completeStoryIsland,
   computeContributionBatch,
@@ -123,6 +136,7 @@ import {
   stepProjectiles,
   stepSeagulls,
   stepWorldClock,
+  hasFoundationBelow,
   validateBuildPlacement,
   validateRadarSetup,
   validateSavePayload,
@@ -141,6 +155,7 @@ import type {
   DebugCommand,
   DebugFlags,
   DifficultyId,
+  EdgeWallState,
   EnemyEntity,
   EquipSlot,
   FloorLevel,
@@ -168,6 +183,7 @@ import type {
   TileShape,
   TileState,
   TradingState,
+  WallEdge,
   WeatherKind,
   WorldClockState,
   WorldNode,
@@ -415,6 +431,7 @@ export class RaftSimulation {
       hitFlash: 0,
       shakeTimer: 0,
       station: null,
+      edgeWalls: [null, null, null, null],
       stationState: 'idle',
       stationProgress: 0,
       stationTimer: 0,
@@ -882,6 +899,66 @@ export class RaftSimulation {
     return { x: fallback.x, z: fallback.z, floor: 0 };
   }
 
+  /**
+   * Shared 1F/2F stair transition (E on stairs / V floor toggle).
+   * Requires standing on a valid supported deck tile (never swimming/diving) and a nearby stairs,
+   * and ascending only when a supported 2F slab exists directly above the player's current tile.
+   */
+  private tryTogglePlayerFloor(p: InternalPlayer, maxStairsDist: number): boolean {
+    if (p.downed) {
+      this.emitDenied(p, '倒地状态无法切换楼层');
+      return false;
+    }
+    if (p.inWater || p.diving) {
+      this.emitDenied(p, '请先站上木筏甲板再使用楼梯');
+      return false;
+    }
+    const { gx, gz } = worldToTile(p.x, p.z);
+    const hasLower = this.tiles.has(tileKey(gx, gz, 0));
+    const hasUpper = this.tiles.has(tileKey(gx, gz, 1));
+    const onValidDeck = p.floor === 1 ? hasLower && hasUpper : hasLower;
+    if (!onValidDeck) {
+      this.emitDenied(p, '需站在木筏甲板上才能使用楼梯');
+      return false;
+    }
+    let nearStairs = false;
+    for (const t of this.tiles.values()) {
+      if (t.station !== 'stairs') continue;
+      const wc = tileToWorld(t.gx, t.gz);
+      if (Math.hypot(wc.x - p.x, wc.z - p.z) <= maxStairsDist) {
+        nearStairs = true;
+        break;
+      }
+    }
+    if (!nearStairs) {
+      this.emitDenied(p, '请靠近楼梯才能切换 1F / 2F');
+      return false;
+    }
+    if (p.floor === 0) {
+      if (!hasUpper || !hasLower) {
+        this.emitDenied(p, '上方无 2F 楼板可登临');
+        return false;
+      }
+      p.floor = 1;
+    } else {
+      if (!hasLower) {
+        this.emitDenied(p, '下方缺少 1F 地基');
+        return false;
+      }
+      p.floor = 0;
+    }
+    p.vx = 0;
+    p.vz = 0;
+    p.inWater = false;
+    p.diving = false;
+    p.surface = 'deck';
+    p.onIslandId = null;
+    const wp = localToOceanWorld(p.x, p.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+    p.worldX = wp.wx;
+    p.worldZ = wp.wz;
+    return true;
+  }
+
   applyPlayerSave(playerId: string, save: import('./types.js').PlayerWorldSave): boolean {
     const p = this.players.get(playerId);
     if (!p) return false;
@@ -923,7 +1000,7 @@ export class RaftSimulation {
 
     if (Number.isFinite(sx) && Number.isFinite(sz)) {
       const { gx, gz } = worldToTile(sx, sz);
-      if (desiredFloor === 1 && this.tiles.has(tileKey(gx, gz, 1))) {
+      if (desiredFloor === 1 && this.tiles.has(tileKey(gx, gz, 1)) && this.tiles.has(tileKey(gx, gz, 0))) {
         p.x = sx;
         p.z = sz;
         p.floor = 1;
@@ -1049,6 +1126,7 @@ export class RaftSimulation {
       unlockedBlueprints: Array.from(this.unlockedBlueprints),
       tiles: Array.from(this.tiles.values()).map((t) => ({
         ...t,
+        edgeWalls: cloneEdgeWalls(t),
         stationLoot: [...t.stationLoot],
         chestSlots: t.chestSlots.map((s) => (s ? { ...s } : null)),
         cookInputs: [...t.cookInputs],
@@ -1098,21 +1176,31 @@ export class RaftSimulation {
     this.tiles.clear();
     this.tilesVersion += 1;
     for (const t of data.tiles) {
-      this.tiles.set(tileKey(t.gx, t.gz, t.floor || 0), {
+      const tile: TileState = {
         ...t,
         floor: t.floor || 0,
         shape: t.shape || 'square',
         armored: Boolean(t.armored),
+        edgeWalls: cloneEdgeWalls(t),
         stationLoot: [...(t.stationLoot || [])],
         chestSlots: (t.chestSlots || []).map((s) => (s ? { ...s } : null)),
         cookInputs: [...(t.cookInputs || [])],
         crop: t.crop ? { ...t.crop } : null,
-      });
+      };
+      migrateLegacyWall(tile);
+      this.tiles.set(tileKey(tile.gx, tile.gz, tile.floor || 0), tile);
+    }
+    // Sanitize legacy saves: remove orphan 2F slabs whose 1F foundation is missing.
+    for (const [key, tile] of Array.from(this.tiles.entries())) {
+      if (tile.floor === 1 && !hasFoundationBelow(this.tiles, tile.gx, tile.gz)) {
+        this.tiles.delete(key);
+      }
     }
     this.blueprints.clear();
     let maxBpSeq = 0;
     for (const bp of data.blueprints || []) {
       if (!bp || bp.status !== 'active' || !isBlueprintPlaceableMode(bp.itemId)) continue;
+      if (bp.floor === 1 && !this.tiles.has(tileKey(bp.gridX, bp.gridY, 0))) continue;
       const sanitizedReq: ResourceCost = {};
       const sanitizedCont: ResourceCost = {};
       for (const [k, v] of Object.entries(bp.required || {}) as Array<[ItemId, number]>) {
@@ -1315,6 +1403,7 @@ export class RaftSimulation {
       const tile = this.tiles.get(msg.chestKey);
       if (
         tile &&
+        tile.floor === p.floor &&
         (tile.station === 'storageSmall' ||
           tile.station === 'storageMedium' ||
           tile.station === 'locker')
@@ -1377,32 +1466,7 @@ export class RaftSimulation {
     }
 
     if (msg.action === 'toggleFloor') {
-      // Must stand on or beside a stairs tile to switch between 1F and 2F
-      let nearStairs = false;
-      for (const t of this.tiles.values()) {
-        if (t.station !== 'stairs') continue;
-        const wc = tileToWorld(t.gx, t.gz);
-        if (Math.hypot(wc.x - p.x, wc.z - p.z) <= 1.85) {
-          nearStairs = true;
-          break;
-        }
-      }
-      if (!nearStairs) {
-        this.emitDenied(p, '请靠近楼梯才能切换 1F / 2F');
-        return;
-      }
-      const nextFloor: FloorLevel = p.floor === 0 ? 1 : 0;
-      const { gx, gz } = worldToTile(p.x, p.z);
-      const hasUpper =
-        this.tiles.has(tileKey(gx, gz, 1)) ||
-        Array.from(this.tiles.values()).some(
-          (t) => t.floor === 1 && Math.hypot(tileToWorld(t.gx, t.gz).x - p.x, tileToWorld(t.gx, t.gz).z - p.z) <= 2.2
-        );
-      if (nextFloor === 0 || hasUpper) {
-        p.floor = nextFloor;
-      } else {
-        this.emitDenied(p, '上方无 2F 楼板可登临');
-      }
+      this.tryTogglePlayerFloor(p, 1.85);
       return;
     }
 
@@ -1629,7 +1693,7 @@ export class RaftSimulation {
         ? this.blueprints.get(msg.blueprintId)
         : msg.gx !== undefined && msg.gz !== undefined
           ? this.findActiveBlueprintAt(msg.gx, msg.gz, msg.floor ?? p.floor)
-          : this.findNearestActiveBlueprint(p.x, p.z, 3.2);
+          : this.findNearestActiveBlueprint(p.x, p.z, 3.2, p.floor);
       if (!bp) {
         this.emitDenied(p, '附近没有可填充材料的蓝图');
         return;
@@ -1642,7 +1706,7 @@ export class RaftSimulation {
         ? this.blueprints.get(msg.blueprintId)
         : msg.gx !== undefined && msg.gz !== undefined
           ? this.findActiveBlueprintAt(msg.gx, msg.gz, msg.floor ?? p.floor)
-          : this.findNearestActiveBlueprint(p.x, p.z, 3.4);
+          : this.findNearestActiveBlueprint(p.x, p.z, 3.4, p.floor);
       if (!bp) {
         this.emitDenied(p, '未找到可取消的蓝图');
         return;
@@ -1651,7 +1715,9 @@ export class RaftSimulation {
       return;
     }
     if (msg.action === 'demolish' && msg.gx !== undefined && msg.gz !== undefined) {
-      this.tryDemolish(p, msg.gx, msg.gz, msg.floor ?? p.floor);
+      const edge =
+        msg.edge !== undefined ? (((Math.floor(msg.edge) % 4) + 4) % 4) as WallEdge : undefined;
+      this.tryDemolish(p, msg.gx, msg.gz, msg.floor ?? p.floor, edge);
       return;
     }
     if (msg.action === 'harvestNode' && msg.islandId && msg.nodeId !== undefined) {
@@ -1671,7 +1737,9 @@ export class RaftSimulation {
       const aimZ = msg.aimZ ?? p.input.aimZ;
       if (p.buildMode === 'demolish') {
         const { gx, gz } = worldToTile(aimX, aimZ);
-        this.tryDemolish(p, gx, gz, p.floor);
+        const targetTile = this.tiles.get(tileKey(gx, gz, p.floor));
+        const edge = targetTile ? findWallEdgeNearPoint(targetTile, aimX, aimZ) : null;
+        this.tryDemolish(p, gx, gz, p.floor, edge ?? undefined);
         return;
       }
       if (p.buildMode !== 'none') {
@@ -2512,7 +2580,7 @@ export class RaftSimulation {
       const onDeck =
         p.floor === 0
           ? this.sharkNav.hasFoundationAt(p.x, p.z)
-          : Boolean(this.getTileAtWorld(p.x, p.z, p.floor));
+          : Boolean(this.getTileAtWorld(p.x, p.z, 1)) && Boolean(this.getTileAtWorld(p.x, p.z, 0));
       if (!onDeck) {
         if (this.isLocalPointInIslandCore(p.x, p.z, 0)) continue;
         if (hypot2(p.x - orbit.cx, p.z - orbit.cz) > raftOuterR + 14) continue;
@@ -2569,36 +2637,6 @@ export class RaftSimulation {
 
   private getDryIslandUnder(x: number, z: number): IslandEntity | null {
     return getDryIslandAtLocal(x, z, this.nav, this.islands)?.island ?? null;
-  }
-
-  private isBlockingStationAt(gx: number, gz: number, floor: FloorLevel): boolean {
-    const t = this.tiles.get(tileKey(gx, gz, floor));
-    if (!t || !t.station) return false;
-    if (t.station === 'wallWood' || t.station === 'wallWindow' || t.station === 'fence') {
-      return true;
-    }
-    if (t.station === 'wallDoor' && !t.stationToggle) {
-      return true;
-    }
-    return false;
-  }
-
-  private isPositionBlockedByWall(x: number, z: number, floor: FloorLevel, curGx: number, curGz: number): boolean {
-    const r = PLAYER_RADIUS * 0.72;
-    const sampleOffsets: ReadonlyArray<[number, number]> = [
-      [0, 0],
-      [r, 0],
-      [-r, 0],
-      [0, r],
-      [0, -r],
-    ];
-    for (const [ox, oz] of sampleOffsets) {
-      const { gx, gz } = worldToTile(x + ox, z + oz);
-      // Allow moving out if player somehow started inside a wall tile
-      if (gx === curGx && gz === curGz) continue;
-      if (this.isBlockingStationAt(gx, gz, floor)) return true;
-    }
-    return false;
   }
 
   /**
@@ -2710,7 +2748,10 @@ export class RaftSimulation {
     this.dropCooldowns.set(p.id, now + DROP_ITEM_COOLDOWN_SECONDS);
 
     const { gx, gz } = worldToTile(p.x, p.z);
-    const onUpper = p.floor === 1 && this.tiles.has(tileKey(gx, gz, 1));
+    const onUpper =
+      p.floor === 1 &&
+      this.tiles.has(tileKey(gx, gz, 1)) &&
+      this.tiles.has(tileKey(gx, gz, 0));
     const onDeck = p.floor === 1 ? onUpper : this.tiles.has(tileKey(gx, gz, 0));
     const dryIsland = !onDeck && p.floor === 0 ? this.getDryIslandUnder(p.x, p.z) : null;
     const inWaterDrop = p.inWater || (!onDeck && !dryIsland);
@@ -2783,7 +2824,6 @@ export class RaftSimulation {
       maxDurability: slot.maxDurability,
       charge: slot.charge,
       expireAt: this.time + DROP_ITEM_TTL_SECONDS,
-      pickupDelayUntil: this.time + 0.65,
       grounded: !inWaterDrop,
       floor: onUpper ? 1 : 0,
     };
@@ -2864,6 +2904,35 @@ export class RaftSimulation {
       color: item.kind === 'barrel' ? '#e8d08e' : '#e0d6be',
       playerId: p.id,
     });
+    return true;
+  }
+
+  /** Find nearest debris/dropped item within E-key pickup reach (authoritative). */
+  private findPickableDebris(p: InternalPlayer): { item: DebrisItem; dist: number } | null {
+    if (p.downed || p.diving) return null;
+    let best: DebrisItem | null = null;
+    let bestDist = DEBRIS_PICKUP_RADIUS;
+    for (const d of this.debris) {
+      if (d.hookedBy) continue;
+      if (d.grounded && (d.floor ?? 0) !== (p.floor ?? 0)) continue;
+      const dist = hypot2(d.x - p.x, d.z - p.z);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        best = d;
+      }
+    }
+    return best ? { item: best, dist: bestDist } : null;
+  }
+
+  private tryPickupNearbyDebris(p: InternalPlayer): boolean {
+    const pick = this.findPickableDebris(p);
+    if (!pick) return false;
+    const target = pick.item;
+    if (this.tryCollectDebris(p, target)) {
+      const idx = this.debris.findIndex((d) => d.id === target.id);
+      if (idx !== -1) this.debris.splice(idx, 1);
+      this.removeDebrisHookRefs(target.id);
+    }
     return true;
   }
 
@@ -3562,19 +3631,6 @@ export class RaftSimulation {
           d.z = loc.lz;
         }
         if (d.spawnBounce > 0) d.spawnBounce = Math.max(0, d.spawnBounce - dt * 1.4);
-        if (!d.hookedBy && (d.pickupDelayUntil === undefined || this.time >= d.pickupDelayUntil)) {
-          for (const pl of this.players.values()) {
-            if (pl.downed || pl.diving) continue;
-            if ((d.floor ?? 0) !== (pl.floor ?? 0)) continue;
-            const rad = RAFT_EDGE_PICKUP_RADIUS;
-            if (hypot2(d.x - pl.x, d.z - pl.z) <= rad) {
-              if (this.tryCollectDebris(pl, d)) {
-                this.debris.splice(i, 1);
-                break;
-              }
-            }
-          }
-        }
         continue;
       }
       if (d.hookedBy) {
@@ -3621,19 +3677,6 @@ export class RaftSimulation {
         }
         if (caughtByNet) continue;
 
-        // Edge pickup (fresh player drops have a short anti-instant-repickup grace window)
-        if (d.pickupDelayUntil === undefined || this.time >= d.pickupDelayUntil) {
-          for (const p of this.players.values()) {
-            if (p.downed || p.diving) continue;
-            const rad = p.inWater ? HOOK_SWIM_PICKUP_RADIUS : RAFT_EDGE_PICKUP_RADIUS;
-            if (hypot2(d.x - p.x, d.z - p.z) <= rad) {
-              if (this.tryCollectDebris(p, d)) {
-                this.debris.splice(i, 1);
-                break;
-              }
-            }
-          }
-        }
       }
       const downstreamDot = d.x * ux + d.z * uz;
       if (
@@ -4243,12 +4286,24 @@ export class RaftSimulation {
     }
   }
 
-  private tryDemolish(p: InternalPlayer, gx: number, gz: number, floor: FloorLevel = 0): void {
+  private tryDemolish(
+    p: InternalPlayer,
+    gx: number,
+    gz: number,
+    floor: FloorLevel = 0,
+    edge?: WallEdge
+  ): void {
     const key = tileKey(gx, gz, floor);
     const tile = this.tiles.get(key);
+    const existingWalls = tile ? getEdgeWallEntries(tile) : [];
     // Cancel active blueprint sitting at this grid slot first (full 100% refund!)
     const bpHere = this.findActiveBlueprintAt(gx, gz, floor);
-    if (bpHere && (!tile || !tile.station || getBlueprintLayer(bpHere.itemId) !== 'foundation')) {
+    if (
+      bpHere &&
+      (!tile ||
+        (!tile.station && existingWalls.length === 0) ||
+        getBlueprintLayer(bpHere.itemId) === 'foundation')
+    ) {
       this.tryCancelBlueprint(p, bpHere);
       return;
     }
@@ -4257,6 +4312,26 @@ export class RaftSimulation {
       return;
     }
     const wc = tileToWorld(gx, gz);
+    const targetedWall = edge !== undefined ? getEdgeWall(tile, edge) : null;
+    if (edge !== undefined && targetedWall) {
+      const removed = removeEdgeWall(tile, edge);
+      if (removed) {
+        const refund = computeDemolishRefund(COSTS[removed.kind]);
+        for (const [id, qty] of Object.entries(refund) as Array<[ItemId, number]>) {
+          insertIntoSlots(p.inventory, id, qty);
+        }
+        this.tilesVersion += 1;
+        this.emitEvent({
+          kind: 'demolish',
+          x: wc.x,
+          z: wc.z,
+          text: `已拆除${STATION_META[removed.kind].name} (返50%)`,
+          color: '#d4ab6a',
+          playerId: p.id,
+        });
+        return;
+      }
+    }
     if (tile.station) {
       if (
         (tile.station === 'storageSmall' ||
@@ -4283,6 +4358,33 @@ export class RaftSimulation {
       this.emitEvent({ kind: 'demolish', x: wc.x, z: wc.z, text: '已拆除设施 (返50%)', color: '#d4ab6a', playerId: p.id });
       return;
     }
+    if (existingWalls.length > 0) {
+      const chosenEdge =
+        edge !== undefined && getEdgeWall(tile, edge)
+          ? edge
+          : (findWallEdgeNearPoint(tile, p.x, p.z) ?? existingWalls[0].edge);
+      const removed = removeEdgeWall(tile, chosenEdge);
+      if (removed) {
+        const refund = computeDemolishRefund(COSTS[removed.kind]);
+        for (const [id, qty] of Object.entries(refund) as Array<[ItemId, number]>) {
+          insertIntoSlots(p.inventory, id, qty);
+        }
+        this.tilesVersion += 1;
+        this.emitEvent({
+          kind: 'demolish',
+          x: wc.x,
+          z: wc.z,
+          text: `已拆除${STATION_META[removed.kind].name} (返50%)`,
+          color: '#d4ab6a',
+          playerId: p.id,
+        });
+        return;
+      }
+    }
+    if (floor === 0 && this.tiles.has(tileKey(gx, gz, 1))) {
+      this.emitDenied(p, '请先拆除上方 2F 楼板', wc.x, wc.z);
+      return;
+    }
     if (floor === 0 && Array.from(this.tiles.values()).filter((t) => t.floor === 0).length <= DEMOLISH_CONFIG.minTileCount) {
       this.emitDenied(p, '无法拆除最后一块主甲板地基');
       return;
@@ -4305,20 +4407,32 @@ export class RaftSimulation {
     return undefined;
   }
 
-  private hasConflictingBlueprint(gx: number, gz: number, floor: FloorLevel, mode: BuildMode): boolean {
-    const slotKey = blueprintSlotKey(gx, gz, floor, mode);
+  private hasConflictingBlueprint(
+    gx: number,
+    gz: number,
+    floor: FloorLevel,
+    mode: BuildMode,
+    rotation = 0
+  ): boolean {
+    const slotKey = blueprintSlotKey(gx, gz, floor, mode, rotation);
     for (const bp of this.blueprints.values()) {
       if (bp.status !== 'active') continue;
-      if (blueprintSlotKey(bp.gridX, bp.gridY, bp.floor, bp.itemId) === slotKey) return true;
+      if (blueprintSlotKey(bp.gridX, bp.gridY, bp.floor, bp.itemId, bp.rotation) === slotKey) return true;
     }
     return false;
   }
 
-  private findNearestActiveBlueprint(x: number, z: number, maxDist: number): GhostBlueprint | undefined {
+  private findNearestActiveBlueprint(
+    x: number,
+    z: number,
+    maxDist: number,
+    floor?: FloorLevel
+  ): GhostBlueprint | undefined {
     let best: GhostBlueprint | undefined;
     let bestD = maxDist;
     for (const bp of this.blueprints.values()) {
       if (bp.status !== 'active') continue;
+      if (floor !== undefined && bp.floor !== floor) continue;
       const wc = tileToWorld(bp.gridX, bp.gridY);
       const d = hypot2(wc.x - x, wc.z - z);
       if (d <= bestD) {
@@ -4487,7 +4601,15 @@ export class RaftSimulation {
     const st = mode as StationKind;
     const meta = STATION_META[st];
     const host = this.tiles.get(tileKey(gx, gz, targetFloor));
-    if (!host || host.station !== null) return false;
+    if (!host) return false;
+    if (isWallKind(st)) {
+      const edge = wallEdgeFromRotation(rotation);
+      if (isEdgeWallOccupied(this.tiles, gx, gz, targetFloor, edge)) return false;
+      if (!addEdgeWall(host, edge, st)) return false;
+      this.tilesVersion += 1;
+      return true;
+    }
+    if (host.station !== null) return false;
 
     host.station = st;
     host.stationState = 'idle';
@@ -4531,6 +4653,10 @@ export class RaftSimulation {
       this.emitDenied(p, '水下无法向蓝图填入材料');
       return false;
     }
+    if (bp.floor !== p.floor) {
+      this.emitDenied(p, '请站在对应楼层再填入蓝图材料');
+      return false;
+    }
     const wc = tileToWorld(bp.gridX, bp.gridY);
     if (hypot2(wc.x - p.x, wc.z - p.z) > 3.6) {
       this.emitDenied(p, '请靠近蓝图再填入材料', wc.x, wc.z);
@@ -4538,7 +4664,7 @@ export class RaftSimulation {
     }
 
     // Re-validate legality before accepting more materials
-    const check = validateBuildPlacement(this.tiles, bp.gridX, bp.gridY, bp.itemId, bp.floor);
+    const check = validateBuildPlacement(this.tiles, bp.gridX, bp.gridY, bp.itemId, bp.floor, bp.rotation);
     if (!check.ok) {
       this.tryCancelBlueprint(p, bp, `蓝图位置已失效(${check.reason})，已全额返还材料`);
       return false;
@@ -4666,7 +4792,7 @@ export class RaftSimulation {
       }
     }
 
-    const check = validateBuildPlacement(this.tiles, gx, gz, mode, floor);
+    const check = validateBuildPlacement(this.tiles, gx, gz, mode, floor, rotation);
     if (!check.ok) {
       this.emitDenied(p, check.reason, wc.x, wc.z);
       return;
@@ -4691,7 +4817,7 @@ export class RaftSimulation {
       return;
     }
 
-    if (this.hasConflictingBlueprint(gx, gz, check.targetFloor, mode)) {
+    if (this.hasConflictingBlueprint(gx, gz, check.targetFloor, mode, rotation)) {
       this.emitDenied(p, '该格已有规划蓝图，靠近按 E 填入材料或用 X 取消', wc.x, wc.z);
       return;
     }
@@ -5285,7 +5411,7 @@ export class RaftSimulation {
     let bestBpD = 2.9;
     if (!p.diving) {
       for (const bp of this.blueprints.values()) {
-        if (bp.status !== 'active') continue;
+        if (bp.status !== 'active' || bp.floor !== p.floor) continue;
         const bwc = tileToWorld(bp.gridX, bp.gridY);
         const bd = hypot2(bwc.x - p.x, bwc.z - p.z);
         if (bd < bestBpD) {
@@ -5298,7 +5424,13 @@ export class RaftSimulation {
     let bestTile: TileState | null = null;
     let bestD = 2.6;
     for (const t of this.tiles.values()) {
-      if (!t.station) continue;
+      if (!t.station || isWallKind(t.station)) continue;
+      // Station interaction is floor-scoped; stairs are the only cross-floor fixture.
+      if (t.station === 'stairs') {
+        if (p.inWater || p.diving || p.downed) continue;
+      } else if (t.floor !== p.floor) {
+        continue;
+      }
       const wc = tileToWorld(t.gx, t.gz);
       const d = hypot2(wc.x - p.x, wc.z - p.z);
       if (d < bestD) {
@@ -5307,11 +5439,65 @@ export class RaftSimulation {
       }
     }
 
-    if (bestBp && (!bestTile || bestBpD <= bestD + 0.05)) {
+    // 5a. Edge-based wall doors: nearest closed/open door competes with stations & blueprints.
+    let bestDoor: { tile: TileState; edge: WallEdge; wall: EdgeWallState; dist: number } | null = null;
+    for (const t of this.tiles.values()) {
+      if (t.floor !== p.floor) continue;
+      for (const entry of getEdgeWallEntries(t)) {
+        if (entry.wall.kind !== 'wallDoor') continue;
+        const seg = getWallSegmentCenter(t.gx, t.gz, entry.edge);
+        const d = hypot2(seg.cx - p.x, seg.cz - p.z);
+        if (d < 2.5 && (!bestDoor || d < bestDoor.dist)) {
+          bestDoor = { tile: t, edge: entry.edge, wall: entry.wall, dist: d };
+        }
+      }
+    }
+
+    // 5b. E-key debris / dropped-item pickup competes fairly with nearby stations, doors & blueprints
+    const debrisPick = this.findPickableDebris(p);
+    const bestStructure = !bestTile
+      ? bestDoor
+        ? { kind: 'door' as const, dist: bestDoor.dist }
+        : null
+      : !bestDoor || bestD <= bestDoor.dist + 0.05
+        ? { kind: 'station' as const, dist: bestD }
+        : { kind: 'door' as const, dist: bestDoor.dist };
+    const structureDist =
+      bestBp && (!bestStructure || bestBpD <= bestStructure.dist + 0.05)
+        ? bestBpD
+        : bestStructure
+          ? bestStructure.dist
+          : Infinity;
+    if (debrisPick && debrisPick.dist <= structureDist) {
+      this.tryPickupNearbyDebris(p);
+      return;
+    }
+
+    if (bestBp && (!bestStructure || bestBpD <= bestStructure.dist + 0.05)) {
       this.tryContributeBlueprint(p, bestBp, 'all');
       return;
     }
-    if (!bestTile || !bestTile.station) return;
+    if (bestStructure?.kind === 'door' && bestDoor) {
+      migrateLegacyWall(bestDoor.tile);
+      const live = getEdgeWall(bestDoor.tile, bestDoor.edge);
+      if (live && live.kind === 'wallDoor') {
+        live.toggle = !live.toggle;
+        const seg = getWallSegmentCenter(bestDoor.tile.gx, bestDoor.tile.gz, bestDoor.edge);
+        this.emitEvent({
+          kind: 'splash',
+          x: seg.cx,
+          z: seg.cz,
+          text: live.toggle ? '已打开木门' : '已关闭木门',
+          color: '#e0c98a',
+          playerId: p.id,
+        });
+        return;
+      }
+    }
+    if (!bestTile || !bestTile.station) {
+      this.tryPickupNearbyDebris(p);
+      return;
+    }
     const key = tileKey(bestTile.gx, bestTile.gz, bestTile.floor);
     const wc = tileToWorld(bestTile.gx, bestTile.gz);
     const st = bestTile.station;
@@ -5439,7 +5625,7 @@ export class RaftSimulation {
       return;
     }
     if (st === 'stairs') {
-      p.floor = p.floor === 0 ? 1 : 0;
+      this.tryTogglePlayerFloor(p, 2.6);
       return;
     }
     if (st === 'wallDoor') {
@@ -5772,7 +5958,10 @@ export class RaftSimulation {
         bestTile.stationWater = 100;
         this.emitEvent({ kind: 'drink', x: wc.x, z: wc.z, text: '草地已浇水', color: '#8ac2d4', playerId: p.id });
       }
+      return;
     }
+    // Unhandled/decorative station (e.g. streamer/windsock): fall back to E pickup of nearby debris
+    this.tryPickupNearbyDebris(p);
   }
 
   private trySpearAttack(p: InternalPlayer, aimX: number, aimZ: number): void {
@@ -6656,6 +6845,13 @@ export class RaftSimulation {
               if (t.hp <= 0) {
                 this.refundOrphanBlueprintsOnTile(t.gx, t.gz, t.floor, null);
                 this.tiles.delete(s.targetTileKey);
+                if (t.floor === 0) {
+                  const upperKey = tileKey(t.gx, t.gz, 1);
+                  if (this.tiles.has(upperKey)) {
+                    this.refundOrphanBlueprintsOnTile(t.gx, t.gz, 1, null);
+                    this.tiles.delete(upperKey);
+                  }
+                }
                 this.tilesVersion += 1;
                 this.emitEvent({ kind: 'break', x: wc.x, z: wc.z, text: '地基被咬碎!' });
               }
@@ -7137,7 +7333,10 @@ export class RaftSimulation {
               .map((s, idx) => (s ? `${idx}:${s.itemId}:${s.qty}:${s.durability ?? ''}:${s.charge ?? ''}` : ''))
               .join('.')
           : '';
-      const sig = `${t.gx},${t.gz},${t.floor},${t.hp},${t.armored ? 1 : 0},${t.paintColor ?? ''},${t.station ?? ''},${t.stationState},${Math.round(t.stationProgress * 20)},${t.stationCount},${t.stationToggle ? 1 : 0},${Math.round(t.stationFuel)},${Math.round(t.stationWater)},${Math.round(t.stationBattery)},${t.stationLabel},${t.crop ? Math.round(t.crop.growth * 20) + ':' + Math.round(t.crop.water * 10) : ''},${t.hitFlash > 0 ? 1 : 0},${t.shakeTimer > 0 ? 1 : 0},${chestSig}`;
+      const wallSig = getEdgeWallEntries(t)
+        .map((e) => `${e.edge}:${e.wall.kind}:${e.wall.toggle ? 1 : 0}`)
+        .join('|');
+      const sig = `${t.gx},${t.gz},${t.floor},${t.hp},${t.armored ? 1 : 0},${t.paintColor ?? ''},${t.station ?? ''},${t.stationRotation.toFixed(3)},${wallSig},${t.stationState},${Math.round(t.stationProgress * 20)},${t.stationCount},${t.stationToggle ? 1 : 0},${Math.round(t.stationFuel)},${Math.round(t.stationWater)},${Math.round(t.stationBattery)},${t.stationLabel},${t.crop ? Math.round(t.crop.growth * 20) + ':' + Math.round(t.crop.water * 10) : ''},${t.hitFlash > 0 ? 1 : 0},${t.shakeTimer > 0 ? 1 : 0},${chestSig}`;
       if (this.lastTileSigs.get(k) !== sig) {
         this.lastTileSigs.set(k, sig);
         if (!firstTileSync) {

@@ -267,6 +267,14 @@ export function rotateRaftGrid90(
     t.gx = nx;
     t.gz = nz;
     t.stationRotation += dir * (Math.PI / 2);
+    if (Array.isArray(t.edgeWalls) && t.edgeWalls.length === 4) {
+      const rotated: TileState['edgeWalls'] = [null, null, null, null];
+      for (let e = 0; e < 4; e++) {
+        const nextEdge = (e - dir + 4) % 4;
+        rotated[nextEdge] = t.edgeWalls[e] ?? null;
+      }
+      t.edgeWalls = rotated;
+    }
     t.stationLinkKey = mapKey(t.stationLinkKey);
     nextTiles.set(tileKey(nx, nz, t.floor), t);
   }

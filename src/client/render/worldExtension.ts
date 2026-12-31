@@ -10,6 +10,9 @@ import {
   TILE_SIZE,
 } from '../../shared/constants';
 import { getTradingPostOffset } from '../../shared/systems/collision';
+import { buildRotationQuarter } from '../../shared/systems/blueprints';
+import { getEdgeWallEntries, isWallKind, WALL_EDGE_NORMALS } from '../../shared/systems/walls';
+import type { EdgeWallState, WallEdge } from '../../shared/types';
 import { projectSharkOutOfNoSwimZones } from '../../shared/systems/shark';
 import type {
   BuildMode,
@@ -23,6 +26,13 @@ import type {
 } from '../../shared/types';
 import { PALETTE } from '../palette';
 import { sampleGroundInfo, smoothGroundY } from './groundHeight';
+import { uprightBillboardScaleY } from './uprightBillboard';
+import {
+  STATION_DIRECTIONAL_ART,
+  STATION_FLAT_ART,
+  setFlatStationQuaternion,
+  stationMirrorScale,
+} from './stationOrientation';
 import { EntityInterpolationBuffer } from '../interpolation';
 import {
   disposeCreatureSpriteCache,
@@ -599,17 +609,20 @@ export class WorldRenderExtension {
   private updateWallVisual(
     key: string,
     t: TileState,
+    wall: EdgeWallState,
+    edge: WallEdge,
     wc: { x: number; z: number },
     wy: number,
     smoothTime: number,
     dt: number,
     activeFloor: FloorLevel
   ): void {
+    const kind = wall.kind;
     const faceTex = (face: 0 | 1 | 2 | 3): THREE.CanvasTexture =>
-      getStationTexture(t.station as StationKind, {
-        phase: t.stationState,
+      getStationTexture(kind, {
+        phase: 'idle',
         frame: 0,
-        toggle: t.stationToggle,
+        toggle: wall.toggle,
         wallFace: face,
       });
     let vis = this.wallMeshes.get(key);
@@ -617,9 +630,9 @@ export class WorldRenderExtension {
       const group = new THREE.Group();
       const hinge = new THREE.Group();
       const inner = new THREE.Group();
-      const front = new THREE.Mesh(this.wallPlaneGeo, this.getWallMat(`front_${t.station}`, faceTex(0), '#ffffff', 1, 1));
+      const front = new THREE.Mesh(this.wallPlaneGeo, this.getWallMat(`front_${kind}`, faceTex(0), '#ffffff', 1, 1));
       front.position.z = 0.065;
-      const back = new THREE.Mesh(this.wallPlaneGeo, this.getWallMat(`back_${t.station}`, faceTex(2), '#ffffff', 0.72, 1));
+      const back = new THREE.Mesh(this.wallPlaneGeo, this.getWallMat(`back_${kind}`, faceTex(2), '#ffffff', 0.72, 1));
       back.position.z = -0.065;
       back.rotation.y = Math.PI;
       const thickness = new THREE.Mesh(this.wallThicknessGeo, this.getWallMat('edge', null, PALETTE.woodDark, 0.72, 1));
@@ -644,32 +657,32 @@ export class WorldRenderExtension {
         back,
         thickness,
         posts,
-        openT: t.stationToggle ? 1 : 0,
-        station: t.station as StationKind,
+        openT: wall.toggle ? 1 : 0,
+        station: kind,
       };
       this.wallMeshes.set(key, vis);
     }
 
-    const oriRaw = Number.isFinite(t.stationRotation) ? t.stationRotation : 0;
-    const ori = ((Math.round(oriRaw / (Math.PI / 2)) % 4) + 4) % 4;
-    const yaw = ori * (Math.PI / 2);
-    // Align the wall along one of the four tile edges (normal = rotated local +Z).
+    const yaw = edge * (Math.PI / 2);
+    // Align the wall/fence along the exact tile edge (normal = rotated local +Z).
     const edgeOff = TILE_SIZE * 0.5;
-    const nx = Math.round(Math.sin(yaw));
-    const nz = Math.round(Math.cos(yaw));
-    vis.group.position.set(wc.x + nx * edgeOff, wy + 0.16, wc.z + nz * edgeOff);
+    const { nx, nz } = WALL_EDGE_NORMALS[edge];
+    const baseY = wy + (t.floor === 1 ? 2.36 : 0.16);
+    vis.group.position.set(wc.x + nx * edgeOff, baseY, wc.z + nz * edgeOff);
     vis.group.rotation.set(0, yaw, 0);
+    // Fence uses the same edge-aligned wall rig at a lower profile height.
+    vis.group.scale.set(1, kind === 'fence' ? 0.48 : 1, 1);
 
     const frontTex = faceTex(0);
     const backTex = faceTex(2);
     const sideR = faceTex(1);
     const sideL = faceTex(3);
     const baseOp = t.floor === 1 && activeFloor === 0 ? 0.45 : 1.0;
-    vis.front.material = this.getWallMat(`front_${t.station}`, frontTex, '#ffffff', 1.0, baseOp);
-    vis.back.material = this.getWallMat(`back_${t.station}`, backTex, '#ffffff', 0.72, baseOp);
+    vis.front.material = this.getWallMat(`front_${kind}`, frontTex, '#ffffff', 1.0, baseOp);
+    vis.back.material = this.getWallMat(`back_${kind}`, backTex, '#ffffff', 0.72, baseOp);
     const edgeMats = [
-      this.getWallMat(`sideR_${t.station}`, sideR, '#ffffff', 0.72, baseOp),
-      this.getWallMat(`sideL_${t.station}`, sideL, '#ffffff', 0.72, baseOp),
+      this.getWallMat(`sideR_${kind}`, sideR, '#ffffff', 0.72, baseOp),
+      this.getWallMat(`sideL_${kind}`, sideL, '#ffffff', 0.72, baseOp),
       this.getWallMat('top', null, PALETTE.woodDark, 0.8, baseOp),
       this.getWallMat('bottom', null, PALETTE.inkSoft, 0.6, baseOp),
       this.getWallMat('core', null, PALETTE.woodDark, 0.72, baseOp),
@@ -681,13 +694,13 @@ export class WorldRenderExtension {
       p.material = this.getWallMat('post', null, PALETTE.woodDark, 0.88, baseOp);
     }
 
-    const isDoor = t.station === 'wallDoor';
+    const isDoor = kind === 'wallDoor';
     if (isDoor) {
       // Hinge sits on the left edge of the panel; leaf swings 90 degrees when opened.
       const halfW = TILE_SIZE * 0.46;
       vis.hinge.position.x = -halfW;
       vis.inner.position.x = halfW;
-      const target = t.stationToggle ? 1 : 0;
+      const target = wall.toggle ? 1 : 0;
       vis.openT += (target - vis.openT) * Math.min(1, dt * 14);
       if (Math.abs(target - vis.openT) < 0.002) vis.openT = target;
       vis.hinge.rotation.y = -vis.openT * (Math.PI / 2);
@@ -698,7 +711,7 @@ export class WorldRenderExtension {
       vis.openT = 0;
     }
     // Subtle warm glass glint for window walls (light transmission feel)
-    if (t.station === 'wallWindow') {
+    if (kind === 'wallWindow') {
       const glint = 1 + Math.sin(smoothTime * 2.2 + wc.x) * 0.04;
       vis.front.scale.set(1, glint, 1);
     } else {
@@ -935,11 +948,17 @@ export class WorldRenderExtension {
         }
       }
 
+      // Edge walls: up to 4 per tile, independent of the center station.
+      for (const entry of getEdgeWallEntries(t)) {
+        const wk = `${k}:e${entry.edge}`;
+        seenWalls.add(wk);
+        this.updateWallVisual(wk, t, entry.wall, entry.edge, wc, wy, smoothTime, dt, activeFloor);
+      }
+
       if (t.station && !CORE_STATIONS.has(t.station)) {
         const stationMeta = STATION_META[t.station as StationKind];
-        if (stationMeta?.isWall) {
-          seenWalls.add(k);
-          this.updateWallVisual(k, t, wc, wy, smoothTime, dt, activeFloor);
+        if (isWallKind(t.station)) {
+          // Legacy station-wall data is already rendered above via getEdgeWallEntries fallback.
           continue;
         }
         seenStations.add(k);
@@ -959,6 +978,8 @@ export class WorldRenderExtension {
               ? fastFrame
               : animFrame
             : 0;
+        const ori = buildRotationQuarter(Number.isFinite(t.stationRotation) ? t.stationRotation : 0);
+        const yaw = ori * (Math.PI / 2);
         const stState = {
           phase: t.stationState,
           frame: stFrame,
@@ -973,6 +994,7 @@ export class WorldRenderExtension {
           isFlower: t.crop?.isFlower,
           isTree: t.crop?.isTree,
           rotation: t.stationRotation,
+          facing: ori,
           filled:
             t.stationCount > 0 ||
             t.stationFuel > 20 ||
@@ -985,8 +1007,9 @@ export class WorldRenderExtension {
         const matKey =
           t.station === 'sail'
             ? `st_sail_${stState.frame}_${stState.toggle ? 1 : 0}`
-            : `st_${t.station}_${stState.phase}_${stState.frame}_${stState.toggle ? 1 : 0}_${stState.growth !== undefined ? (stState.growth < 0.35 ? 0 : stState.growth < 0.85 ? 1 : 2) : 'n'}_${stState.wet ? 1 : 0}_${stState.filled ? 1 : 0}`;
+            : `st_${t.station}_${stState.phase}_${stState.frame}_${stState.toggle ? 1 : 0}_${stState.growth !== undefined ? (stState.growth < 0.35 ? 0 : stState.growth < 0.85 ? 1 : 2) : 'n'}_${stState.wet ? 1 : 0}_${stState.filled ? 1 : 0}_${ori}`;
         const mat = this.getSpriteMat(matKey, tex, baseOp);
+        const isFlatStation = STATION_FLAT_ART.has(t.station);
 
         let sm = this.stationMeshes.get(k);
         if (!sm) {
@@ -996,9 +1019,9 @@ export class WorldRenderExtension {
         } else {
           sm.material = mat;
         }
-        const yPos = wy + (t.floor === 1 ? 3.2 : 1.05);
+        const yPos = wy + (t.floor === 1 ? 3.2 : isFlatStation ? 0.18 : 1.05);
         sm.position.set(wc.x, yPos, wc.z);
-        sm.scale.setScalar(1);
+        sm.scale.set(1, 1, 1);
         let sailAngle = 0;
         if (t.station === 'sail') {
           const targetAngle = normalizeAngle(Number.isFinite(t.stationRotation) ? t.stationRotation : -Math.PI / 2);
@@ -1006,16 +1029,22 @@ export class WorldRenderExtension {
           sailAngle = prevAngle === undefined ? targetAngle : dampSmoothAngle(prevAngle, targetAngle, dt, 18);
           this.sailVisualAngles.set(k, sailAngle);
         }
-        if (this.camera) {
+        if (isFlatStation) {
+          setFlatStationQuaternion(sm, yaw);
+        } else if (this.camera) {
           sm.quaternion.copy(this.camera.quaternion);
           if (t.station === 'streamer') sm.rotateZ(snap.nav.windAngle * 0.2);
           else if (t.station === 'sail') sm.rotateZ(-sailAngle);
+          const mirror = STATION_DIRECTIONAL_ART.has(t.station) ? 1 : stationMirrorScale(ori);
+          sm.scale.set(mirror, 1, 1);
         } else {
           sm.rotation.set(
             -0.55,
             0,
             t.station === 'streamer' ? snap.nav.windAngle * 0.25 : t.station === 'sail' ? -sailAngle : 0
           );
+          const mirror = STATION_DIRECTIONAL_ART.has(t.station) ? 1 : stationMirrorScale(ori);
+          sm.scale.set(mirror, 1, 1);
         }
         if (t.station === 'sail') {
           // Clear instant 2.5D state feedback: unfurled sail swells wider and flutters, furled sits compact.
@@ -1339,6 +1368,7 @@ export class WorldRenderExtension {
     // 6. Fishing Bobbers & Lines + Player Wearable Equipment Overlays!
     const seenFishers = new Set<string>();
     const seenPlayerEq = new Set<string>();
+    const playerUprightScaleY = this.camera ? uprightBillboardScaleY(this.camera) : 1;
     for (const p of snap.players) {
       const pt = playerTransforms?.get(p.id);
       const px = pt ? pt.x : p.x;
@@ -1404,8 +1434,10 @@ export class WorldRenderExtension {
         m.material = this.getSpriteMat(`eq_${eq.itemId}`, tex);
         const zLayer = slotName === 'back' || slotName === 'accessory' ? -0.06 : 0.06 + i * 0.01;
         m.position.set(px, baseY, pz + zLayer);
-        if (this.camera) m.quaternion.copy(this.camera.quaternion);
-        m.scale.set(pFacing >= 0 ? 1 : -1, 1, 1);
+        // Match the player's upright vertical billboard so equipment stays aligned and never
+        // depth-clips through adjacent walls.
+        m.quaternion.identity();
+        m.scale.set(pFacing >= 0 ? 1 : -1, playerUprightScaleY, 1);
       }
     }
     for (const [id, fb] of this.bobberMeshes.entries()) {
@@ -1526,21 +1558,38 @@ export class WorldRenderExtension {
 
       if (isStation) {
         const st = bp.itemId as StationKind;
+        const meta = STATION_META[st];
+        const ori = buildRotationQuarter(bp.rotation);
+        const yaw = ori * (Math.PI / 2);
+        const isWallBp = Boolean(meta?.isWall);
+        const isFlatBp = STATION_FLAT_ART.has(st);
         const tex =
-          bpCoreMap[st] ?? getStationTexture(st, { phase: 'idle', frame: 0, toggle: st === 'sail' });
+          isWallBp
+            ? getStationTexture(st, { phase: 'idle', frame: 0, toggle: false, wallFace: 0 })
+            : (bpCoreMap[st] ?? getStationTexture(st, { phase: 'idle', frame: 0, toggle: st === 'sail', facing: ori }));
         if (vis.spriteMat.map !== tex) {
           vis.spriteMat.map = tex;
           vis.spriteMat.needsUpdate = true;
         }
         vis.spriteMesh.visible = true;
         vis.spriteMat.opacity = (0.44 + Math.sin(smoothTime * 3.8 + i) * 0.08) * upperAlpha;
-        if (st === 'net' || st === 'netAdv') {
-          vis.spriteMesh.position.set(0, 0.06, 0);
-          vis.spriteMesh.rotation.set(-Math.PI / 2, 0, bp.rotation);
+        if (isWallBp) {
+          const edgeOff = TILE_SIZE * 0.5;
+          vis.spriteMesh.position.set(
+            Math.round(Math.sin(yaw)) * edgeOff,
+            1.0,
+            Math.round(Math.cos(yaw)) * edgeOff
+          );
+          vis.spriteMesh.rotation.set(0, yaw, 0);
+          vis.spriteMesh.scale.set(1, st === 'fence' ? 0.48 : 1.0, 1);
+        } else if (isFlatBp) {
+          vis.spriteMesh.position.set(0, 0.04, 0);
+          setFlatStationQuaternion(vis.spriteMesh, yaw);
+          vis.spriteMesh.scale.set(1, 1, 1);
         } else {
           vis.spriteMesh.position.set(0, 0.92, 0);
           if (this.camera) vis.spriteMesh.quaternion.copy(this.camera.quaternion);
-          const flipX = Math.cos(bp.rotation) < -0.1 ? -1 : 1;
+          const flipX = STATION_DIRECTIONAL_ART.has(st) ? 1 : stationMirrorScale(ori);
           vis.spriteMesh.scale.set(flipX, 1, 1);
         }
       } else {

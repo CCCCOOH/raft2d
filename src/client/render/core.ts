@@ -2,9 +2,11 @@ import * as THREE from 'three';
 import {
   BUILD_COSTS,
   COSTS,
+  DEBRIS_PICKUP_RADIUS,
   DEMOLISH_CONFIG,
   ECONOMY_CONFIG,
   HOOK_STATS,
+  ITEMS,
   MAX_RAFT_RADIUS,
   PERF_CONFIG,
   PLAYER_SPEED_DIVING,
@@ -38,6 +40,19 @@ import {
   canPlayerContributeToBlueprint,
   formatBlueprintProgressText,
 } from '../../shared/systems/blueprints';
+import { hasElevatedSupport } from '../../shared/systems/building';
+import {
+  distanceToWallSegment,
+  findWallEdgeNearPoint,
+  getEdgeWall,
+  getEdgeWallEntries,
+  getWallSegmentCenter,
+  isWallKind,
+  nearestTileEdge,
+  wallRotationFromEdge,
+  WALL_EDGE_NORMALS,
+} from '../../shared/systems/walls';
+import type { EdgeWallEntry } from '../../shared/systems/walls';
 import {
   SHARK_RAFT_MARGIN,
   evaluateSharkNoSwim,
@@ -49,6 +64,7 @@ import { keybindings } from '../../shared/keybindings';
 import type {
   BuildMode,
   DebrisItem,
+  FloorLevel,
   GameEvent,
   GameSnapshot,
   ItemId,
@@ -75,7 +91,14 @@ import {
   type SpriteLibrary,
 } from '../sprites';
 import type { PlayerRenderTransform } from './worldExtension';
+import { buildRotationQuarter } from '../../shared/systems/blueprints';
+import {
+  STATION_DIRECTIONAL_ART,
+  setFlatStationQuaternion,
+  stationMirrorScale,
+} from './stationOrientation';
 import { sampleGroundInfo } from './groundHeight';
+import { uprightBillboardScaleY } from './uprightBillboard';
 
 interface TileVisual {
   group: THREE.Group;
@@ -175,6 +198,9 @@ export interface HoverInfo {
   isRepair: boolean;
   isDemolish: boolean;
   isBlueprint?: boolean;
+  /** Resolved wall edge / rotation for wall previews & edge-targeted demolish. */
+  edge?: 0 | 1 | 2 | 3;
+  rotation?: number;
   badgeText: string;
   badgeKind: 'ok' | 'warn' | 'missing' | 'blueprint';
   deficitsText: string;
@@ -246,6 +272,10 @@ export class GameRenderer {
   private ghostTileMat: THREE.MeshBasicMaterial;
   private ghostSpriteMesh: THREE.Mesh;
   private ghostSpriteMat: THREE.MeshBasicMaterial;
+  private ghostArrowMesh: THREE.Mesh;
+  private ghostArrowMat: THREE.MeshBasicMaterial;
+  private ghostSpriteGeoUpright!: THREE.BufferGeometry;
+  private ghostSpriteGeoFlat!: THREE.BufferGeometry;
   private aimArcLine: THREE.Line;
   private aimArcGeo: THREE.BufferGeometry;
   private aimRing: THREE.Mesh;
@@ -345,6 +375,21 @@ export class GameRenderer {
   private stationGeo = (() => {
     const g = new THREE.PlaneGeometry(1.85, 2.02);
     g.translate(0, 1.0, 0);
+    return g;
+  })();
+  private stationFlatGeo = (() => {
+    const g = new THREE.PlaneGeometry(1.85, 2.02);
+    g.rotateX(-Math.PI / 2);
+    return g;
+  })();
+  private ghostFlatGeo = (() => {
+    const g = new THREE.PlaneGeometry(1.75, 1.9);
+    g.rotateX(-Math.PI / 2);
+    return g;
+  })();
+  private ghostArrowGeo = (() => {
+    const g = new THREE.ConeGeometry(0.16, 0.44, 4);
+    g.rotateX(Math.PI / 2);
     return g;
   })();
   private badgeGeo = new THREE.PlaneGeometry(0.76, 0.76);
@@ -451,6 +496,7 @@ export class GameRenderer {
       this.tileGeo,
       this.tileFoamGeo,
       this.stationGeo,
+      this.stationFlatGeo,
       this.badgeGeo,
       this.warnRingGeo,
       this.playerBodyGeo,
@@ -550,7 +596,17 @@ export class GameRenderer {
       side: THREE.DoubleSide,
     });
     this.ghostSpriteMesh = new THREE.Mesh(gsGeo, this.ghostSpriteMat);
-    this.ghostGroup.add(this.ghostTileMesh, this.ghostSpriteMesh);
+    this.ghostSpriteGeoUpright = gsGeo;
+    this.ghostSpriteGeoFlat = this.ghostFlatGeo;
+    this.ghostArrowMat = new THREE.MeshBasicMaterial({
+      color: PALETTE.good,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+    });
+    this.ghostArrowMesh = new THREE.Mesh(this.ghostArrowGeo, this.ghostArrowMat);
+    this.ghostArrowMesh.visible = false;
+    this.ghostGroup.add(this.ghostTileMesh, this.ghostSpriteMesh, this.ghostArrowMesh);
     this.ghostGroup.visible = false;
     this.scene.add(this.ghostGroup);
 
@@ -586,7 +642,7 @@ export class GameRenderer {
     );
     this.aimRing.visible = false;
     this.scene.add(this.aimRing);
-    this.sharedGeometries.push(gGeo, gsGeo, this.aimArcGeo, ringGeo);
+    this.sharedGeometries.push(gGeo, gsGeo, this.ghostFlatGeo, this.ghostArrowGeo, this.aimArcGeo, ringGeo);
 
     this.hoverBadgeEl = document.createElement('div');
     this.hoverBadgeEl.className = 'hover-cost-badge';
@@ -1415,11 +1471,21 @@ export class GameRenderer {
     localPlayer: PlayerState | undefined,
     clientX: number,
     clientY: number,
-    buildMode: BuildMode
+    buildMode: BuildMode,
+    buildRotation = 0
   ): HoverInfo {
     const wp = this.screenToWorld(clientX, clientY);
     const { gx, gz } = worldToTile(wp.x, wp.z);
     const isCreative = snapshot.difficulty === 'creative';
+    const wallBuildMode =
+      buildMode !== 'none' &&
+      buildMode !== 'demolish' &&
+      buildMode !== 'paint' &&
+      buildMode !== 'tile' &&
+      buildMode !== 'triangleTile' &&
+      buildMode !== 'elevatedTile' &&
+      buildMode !== 'armor' &&
+      Boolean(STATION_META[buildMode as StationKind]?.isWall);
     const targetFloor =
       buildMode === 'elevatedTile' ||
       (buildMode !== 'none' &&
@@ -1447,9 +1513,69 @@ export class GameRenderer {
     let deficitsText = '';
     let reasonText = '';
 
-    const bpAtTarget = (snapshot.blueprints ?? []).find(
-      (bp) => bp.status === 'active' && bp.gridX === gx && bp.gridY === gz && bp.floor === targetFloor
-    );
+    const tileAtTarget = (tx: number, tz: number, fl: FloorLevel): TileState | undefined =>
+      snapshot.tiles.find((t) => t.gx === tx && t.gz === tz && t.floor === fl);
+
+    const isTileEdgeOccupied = (edge: number): boolean => {
+      const own = tileAtTarget(gx, gz, targetFloor);
+      if (getEdgeWall(own, edge as 0 | 1 | 2 | 3)) return true;
+      const n = WALL_EDGE_NORMALS[edge as 0 | 1 | 2 | 3];
+      const nb = tileAtTarget(gx + n.nx, gz + n.nz, targetFloor);
+      return Boolean(getEdgeWall(nb, ((edge + 2) % 4) as 0 | 1 | 2 | 3));
+    };
+
+    // Wall placement auto-snaps to the nearest FREE tile edge under the pointer so corners form
+    // continuous L-shaped walls without needing manual rotation.
+    let hoverEdge: 0 | 1 | 2 | 3 | undefined;
+    let hoverRotation = buildRotation;
+    if (wallBuildMode) {
+      const wc0 = tileToWorld(gx, gz);
+      const dx0 = wp.x - wc0.x;
+      const dz0 = wp.z - wc0.z;
+      if (Math.hypot(dx0, dz0) < 0.22) {
+        hoverEdge = buildRotationQuarter(buildRotation);
+      } else {
+        const edges = [0, 1, 2, 3] as const;
+        const ranked = edges
+          .map((e) => ({ e, d: distanceToWallSegment(gx, gz, e, wp.x, wp.z), occ: isTileEdgeOccupied(e) }))
+          .sort((a, b) => Number(a.occ) - Number(b.occ) || a.d - b.d);
+        hoverEdge = ranked[0].e;
+      }
+      hoverRotation = wallRotationFromEdge(hoverEdge);
+    }
+
+    // Edge-targeted demolish: compare pointer closeness to existing wall segments vs center station.
+    let demoWall: EdgeWallEntry | null = null;
+    if (buildMode === 'demolish') {
+      const targetTile = tileAtTarget(gx, gz, targetFloor);
+      if (targetTile) {
+        const entries = getEdgeWallEntries(targetTile);
+        if (entries.length > 0) {
+          let best: EdgeWallEntry = entries[0];
+          let bestD = Infinity;
+          for (const entry of entries) {
+            const d = distanceToWallSegment(targetTile.gx, targetTile.gz, entry.edge, wp.x, wp.z);
+            if (d < bestD) {
+              bestD = d;
+              best = entry;
+            }
+          }
+          const centerD = Math.hypot(wc.x - wp.x, wc.z - wp.z);
+          if (!targetTile.station || bestD < centerD) demoWall = best;
+        }
+      }
+    }
+
+    const bpAtTarget = (snapshot.blueprints ?? []).find((bp) => {
+      if (bp.status !== 'active' || bp.gridX !== gx || bp.gridY !== gz || bp.floor !== targetFloor) return false;
+      if (wallBuildMode && hoverEdge !== undefined) {
+        return isWallKind(bp.itemId) && buildRotationQuarter(bp.rotation) === hoverEdge;
+      }
+      if (buildMode === 'demolish' && demoWall) {
+        return !isWallKind(bp.itemId) || buildRotationQuarter(bp.rotation) === demoWall.edge;
+      }
+      return true;
+    });
 
     if (buildMode === 'demolish') {
       isDemolish = true;
@@ -1463,6 +1589,14 @@ export class GameRenderer {
       } else if (!inReach) {
         reasonText = '距离太远，无法拆除';
         badgeText = reasonText;
+      } else if (demoWall) {
+        const w = demoWall.wall;
+        validBuild = true;
+        badgeKind = 'warn';
+        hoverEdge = demoWall.edge;
+        const refund = computeDemolishRefund(COSTS[w.kind]);
+        badgeText = `拆除${STATION_META[w.kind].short} (返${formatRefundText(refund)})`;
+        hoverRotation = wallRotationFromEdge(demoWall.edge);
       } else if (existing.station) {
         if (
           (existing.station === 'storageSmall' ||
@@ -1481,6 +1615,12 @@ export class GameRenderer {
           const refund = computeDemolishRefund(COSTS[existing.station]);
           badgeText = `拆除返还 ${formatRefundText(refund)}`;
         }
+      } else if (
+        existing.floor === 0 &&
+        snapshot.tiles.some((t) => t.floor === 1 && t.gx === gx && t.gz === gz)
+      ) {
+        reasonText = '请先拆除上方 2F 楼板';
+        badgeText = reasonText;
       } else if (
         existing.floor === 0 &&
         snapshot.tiles.filter((t) => t.floor === 0).length <= DEMOLISH_CONFIG.minTileCount
@@ -1582,12 +1722,24 @@ export class GameRenderer {
         }
       } else {
         const defs = isCreative ? [] : computeCostDeficits(inv, COSTS[buildMode]);
+        const tileMap = new Map(
+          snapshot.tiles.map((t) => [tileKey(t.gx, t.gz, t.floor), t] as const)
+        );
         if (!inReach) {
           reasonText = '距离太远，无法建造';
           badgeText = '距离太远';
         } else if (buildMode === 'armor' && (!existingBase || existingBase.armored)) {
           reasonText = existingBase?.armored ? '该格已加固防鲨' : '需指向现有 1F 地基';
           badgeText = reasonText;
+        } else if (buildMode === 'elevatedTile' && existing) {
+          reasonText = '此处已有 2F 楼板';
+          badgeText = reasonText;
+        } else if (buildMode === 'elevatedTile' && !existingBase) {
+          reasonText = '2F 楼板下方必须有 1F 地基，不可悬空搭建';
+          badgeText = '需下方 1F 地基';
+        } else if (buildMode === 'elevatedTile' && !hasElevatedSupport(tileMap, gx, gz)) {
+          reasonText = '2F 楼板需立柱/墙体/楼梯或相邻 2F 支撑';
+          badgeText = '缺少 2F 支撑';
         } else if (
           buildMode === 'triangleTile' &&
           wouldTileOverlapIsland(gx, gz, snapshot.nav, snapshot.islands)
@@ -1603,6 +1755,38 @@ export class GameRenderer {
           badgeText = `可放置 ${labelMap[buildMode]}`;
         } else {
           validBuild = true;
+          isBlueprint = true;
+          deficitsText = formatDeficitsShort(defs);
+          badgeKind = 'blueprint';
+          badgeText = `缺 ${deficitsText} · 左键放蓝图`;
+        }
+      }
+    } else if (wallBuildMode) {
+      const meta = STATION_META[buildMode as StationKind];
+      const unlocked =
+        isCreative || isBlueprintUnlocked(meta.blueprint, snapshot.researched, snapshot.unlockedBlueprints);
+      if (!unlocked) {
+        reasonText = `${meta.name} 尚未解锁`;
+        badgeText = '需先研究/剧情解锁';
+      } else if (!existing) {
+        reasonText = targetFloor === 1 ? '需建在 2F 楼板上' : '墙体必须放在木筏地基边缘';
+        badgeText = targetFloor === 1 ? '需 2F 楼板' : '需放在木筏上';
+      } else if (!inReach) {
+        reasonText = '距离太远，无法建造';
+        badgeText = '距离太远';
+      } else if (hoverEdge !== undefined && isTileEdgeOccupied(hoverEdge)) {
+        reasonText = '该格边已有墙体';
+        badgeText = '该边缘已有墙体';
+      } else if (bpAtTarget) {
+        reasonText = '该格边已有规划蓝图';
+        badgeText = '已有蓝图 · E 补料 / X 取消';
+      } else {
+        const defs = isCreative ? [] : computeCostDeficits(inv, COSTS[buildMode]);
+        validBuild = true;
+        if (defs.length === 0) {
+          badgeKind = 'ok';
+          badgeText = `可放置 ${meta.short}`;
+        } else {
           isBlueprint = true;
           deficitsText = formatDeficitsShort(defs);
           badgeKind = 'blueprint';
@@ -1652,6 +1836,8 @@ export class GameRenderer {
       isRepair,
       isDemolish,
       isBlueprint,
+      edge: hoverEdge,
+      rotation: hoverRotation,
       badgeText,
       badgeKind,
       deficitsText,
@@ -1986,14 +2172,23 @@ export class GameRenderer {
           } else vis.stationMat.map = this.sprites.stations.smelterReady;
         }
 
+        const stationOri = buildRotationQuarter(Number.isFinite(tile.stationRotation) ? tile.stationRotation : 0);
         if (isFlatNet) {
+          if (vis.stationSprite.geometry !== this.stationFlatGeo) {
+            vis.stationSprite.geometry = this.stationFlatGeo;
+          }
           vis.stationSprite.position.set(0, 0.18, 0);
-          vis.stationSprite.rotation.set(-Math.PI / 2, 0, 0);
-          vis.stationSprite.translateY(-1.0);
+          setFlatStationQuaternion(vis.stationSprite, stationOri * (Math.PI / 2));
+          vis.stationSprite.scale.set(1, 1, 1);
         } else {
+          if (vis.stationSprite.geometry !== this.stationGeo) {
+            vis.stationSprite.geometry = this.stationGeo;
+          }
           vis.stationSprite.position.set(0, 0.14, 0);
           vis.stationSprite.quaternion.copy(this.camera.quaternion);
           vis.stationSprite.rotateZ(Math.sin(t * 1.4 + tile.seed) * 0.035);
+          const mirror = STATION_DIRECTIONAL_ART.has(tile.station) ? 1 : stationMirrorScale(stationOri);
+          vis.stationSprite.scale.set(mirror, 1, 1);
         }
 
         // Ready floating badge or shark target alert badge
@@ -2170,6 +2365,7 @@ export class GameRenderer {
     const alivePlayers = new Set<string>();
     this.playerTransforms.clear();
     const yBlend = 1 - Math.exp(-dt * 14);
+    const playerUprightScaleY = uprightBillboardScaleY(this.camera);
     for (const p of snapshot.players) {
       alivePlayers.add(p.id);
       const vis = this.getOrCreatePlayerVisual(p);
@@ -2240,6 +2436,9 @@ export class GameRenderer {
 
       const hop = isMoving && !p.downed ? Math.abs(Math.sin(effWalkPhase)) * 0.14 : 0;
       vis.group.position.set(vis.renderX, vis.renderY + hop, vis.renderZ);
+      // Upright vertical body plane (no camera-pitch tilt) so walls never depth-clip the head;
+      // Y compensation preserves exact on-screen sprite height.
+      vis.group.scale.set(1, playerUprightScaleY, 1);
       this.playerTransforms.set(p.id, {
         x: vis.renderX,
         y: vis.renderY + hop,
@@ -2249,8 +2448,8 @@ export class GameRenderer {
         inWater: effInWater,
       });
 
-      // Billboard facing camera with Don't Starve paper sway!
-      vis.spritePivot.quaternion.copy(this.camera.quaternion);
+      // Upright billboard with Don't Starve paper sway (yaw fixed to camera = 0, no pitch tilt).
+      vis.spritePivot.quaternion.identity();
       const charSet = this.sprites.characters[p.charIndex % this.sprites.characters.length];
       if (p.hitFlash > 0) {
         vis.bodyMat.map = charSet.flash;
@@ -2672,44 +2871,81 @@ export class GameRenderer {
                 : PALETTE.good
               : PALETTE.danger;
       this.ghostTileMat.color.set(ghostColor);
-      this.ghostTileMesh.rotation.y = buildRotation;
+      const effectiveRotation = hover.rotation ?? buildRotation;
+      const ghostOri = buildRotationQuarter(effectiveRotation);
+      const ghostYaw = ghostOri * (Math.PI / 2);
 
-      if (
+      const isStationGhost =
         buildMode !== 'tile' &&
         buildMode !== 'demolish' &&
         buildMode !== 'triangleTile' &&
         buildMode !== 'elevatedTile' &&
         buildMode !== 'armor' &&
-        buildMode !== 'paint'
-      ) {
-        const previewMap: Partial<Record<StationKind, THREE.CanvasTexture>> = {
-          grill: this.sprites.stations.grillIdle,
-          purifier: this.sprites.stations.purifierIdle,
-          researchTable: this.sprites.stations.researchTable,
-          net: this.sprites.stations.netIdle,
-          smelter: this.sprites.stations.smelterIdle,
-          storageSmall: this.sprites.stations.storageSmall,
-          grillAdv: this.sprites.stations.grillAdvIdle,
-          purifierAdv: this.sprites.stations.purifierAdvIdle,
-        };
-        const tex =
-          previewMap[buildMode] ??
-          getStationTexture(buildMode, { phase: 'idle', frame: 0, toggle: buildMode === 'sail' });
+        buildMode !== 'paint';
+      const wallGhost = isStationGhost && Boolean(STATION_META[buildMode as StationKind]?.isWall);
+      if (wallGhost) {
+        const edgeOff = TILE_SIZE * 0.5;
+        this.ghostTileMesh.scale.set(0.95, 1, 0.14);
+        this.ghostTileMesh.position.set(
+          Math.round(Math.sin(ghostYaw)) * edgeOff,
+          0.16,
+          Math.round(Math.cos(ghostYaw)) * edgeOff
+        );
+      } else {
+        this.ghostTileMesh.scale.set(1, 1, 1);
+        this.ghostTileMesh.position.set(0, 0.16, 0);
+      }
+      this.ghostTileMesh.rotation.y = ghostYaw;
+      this.ghostArrowMesh.visible = isStationGhost && !wallGhost;
+      if (isStationGhost) {
+        this.ghostArrowMat.color.set(ghostColor);
+        this.ghostArrowMesh.position.set(
+          Math.sin(ghostYaw) * 0.68,
+          0.2,
+          Math.cos(ghostYaw) * 0.68
+        );
+        this.ghostArrowMesh.rotation.y = ghostYaw;
+      }
+
+      if (isStationGhost) {
+        const stationKind = buildMode as StationKind;
+        const meta = STATION_META[stationKind];
+        const wallLike = Boolean(meta?.isWall);
+        const flatLike = stationKind === 'net' || stationKind === 'netAdv';
+        const tex = getStationTexture(stationKind, {
+          phase: 'idle',
+          frame: 0,
+          toggle: stationKind === 'sail',
+          wallFace: wallLike ? 0 : undefined,
+          facing: wallLike ? 0 : ghostOri,
+        });
         this.ghostSpriteMesh.visible = Boolean(tex);
         if (tex) this.ghostSpriteMat.map = tex;
         this.ghostSpriteMat.color.set(
           hover.isBlueprint ? '#9be2ff' : hover.validBuild ? '#c4ebb2' : '#eb9f96'
         );
         this.ghostSpriteMat.opacity = hover.isBlueprint ? 0.56 : 0.72;
-        if (buildMode === 'net' || buildMode === 'netAdv') {
-          this.ghostSpriteMesh.position.set(0, 0.2, 0);
-          this.ghostSpriteMesh.rotation.set(-Math.PI / 2, 0, buildRotation);
+        this.ghostSpriteMesh.geometry = flatLike
+          ? this.ghostSpriteGeoFlat
+          : this.ghostSpriteGeoUpright;
+        if (wallLike) {
+          const edgeOff = TILE_SIZE * 0.5;
+          this.ghostSpriteMesh.position.set(
+            Math.round(Math.sin(ghostYaw)) * edgeOff,
+            0,
+            Math.round(Math.cos(ghostYaw)) * edgeOff
+          );
+          this.ghostSpriteMesh.rotation.set(0, ghostYaw, 0);
+          this.ghostSpriteMesh.scale.set(1, stationKind === 'fence' ? 0.48 : 1.05, 1);
+        } else if (flatLike) {
+          this.ghostSpriteMesh.position.set(0, 0.04, 0);
+          setFlatStationQuaternion(this.ghostSpriteMesh, ghostYaw);
           this.ghostSpriteMesh.scale.set(1, 1, 1);
-          this.ghostSpriteMesh.translateY(-1.0);
         } else {
           this.ghostSpriteMesh.position.set(0, 0, 0);
           this.ghostSpriteMesh.quaternion.copy(this.camera.quaternion);
-          this.ghostSpriteMesh.scale.set(Math.cos(buildRotation) < -0.1 ? -1 : 1, 1, 1);
+          const mirror = STATION_DIRECTIONAL_ART.has(stationKind) ? 1 : stationMirrorScale(ghostOri);
+          this.ghostSpriteMesh.scale.set(mirror, 1, 1);
         }
       } else {
         this.ghostSpriteMesh.visible = false;
@@ -2847,6 +3083,16 @@ export class GameRenderer {
     const groundAt = (x: number, z: number, floor: 0 | 1 = 0): number =>
       sampleGroundInfo(snapshot, x, z, time, { floor, nav: smoothNav }).y;
     const hasMeat = countItemInSlots(me.inventory, 'rawMeat') > 0;
+    const pTile = worldToTile(me.x, me.z);
+    let hasBaseHere = false;
+    let hasUpperHere = false;
+    for (const t of snapshot.tiles) {
+      if (t.gx !== pTile.gx || t.gz !== pTile.gz) continue;
+      if (t.floor === 0) hasBaseHere = true;
+      else hasUpperHere = true;
+    }
+    // Stairs can only be used while standing on a valid deck tile with both 1F + 2F present.
+    const canUseStairs = !me.inWater && !me.diving && !me.downed && hasBaseHere && hasUpperHere;
 
     let bestScore = Infinity;
     let bestX = 0;
@@ -2970,12 +3216,14 @@ export class GameRenderer {
       }
     }
 
+    const hadHigherPriorityPrompt = bestLabel !== '';
+
     // Score nearby active Ghost Blueprints (priority E contribute prompt with live X/Y progress!)
     if (bestLabel === '' && !me.diving) {
       const bps = snapshot.blueprints ?? [];
       for (let i = 0; i < bps.length; i++) {
         const bp = bps[i];
-        if (bp.status !== 'active') continue;
+        if (bp.status !== 'active' || bp.floor !== (me.floor ?? 0)) continue;
         const wc = tileToWorld(bp.gridX, bp.gridY);
         const dx = wc.x - me.x;
         const dz = wc.z - me.z;
@@ -3001,6 +3249,11 @@ export class GameRenderer {
     if (bestLabel === '') {
       for (const tile of snapshot.tiles) {
         if (!tile.station) continue;
+        if (tile.station === 'stairs') {
+          if (!canUseStairs) continue;
+        } else if (tile.floor !== (me.floor ?? 0)) {
+          continue;
+        }
         const wc = tileToWorld(tile.gx, tile.gz);
         const dx = wc.x - me.x;
         const dz = wc.z - me.z;
@@ -3159,6 +3412,62 @@ export class GameRenderer {
           bestLabel = label;
           bestMuted = muted;
         }
+      }
+
+      // Edge-based wall doors (open/close prompt)
+      if (bestLabel === '' && !me.diving) {
+        for (const tile of snapshot.tiles) {
+          if (tile.floor !== (me.floor ?? 0)) continue;
+          for (const entry of getEdgeWallEntries(tile)) {
+            if (entry.wall.kind !== 'wallDoor') continue;
+            const seg = getWallSegmentCenter(tile.gx, tile.gz, entry.edge);
+            const dx = seg.cx - me.x;
+            const dz = seg.cz - me.z;
+            const d = Math.hypot(dx, dz);
+            if (d > INTERACT_BADGE_RANGE) continue;
+            const align = d > 0.05 ? (dx * aimDx + dz * aimDz) / d : 1;
+            const score = d - align * 0.55;
+            if (score < bestScore) {
+              bestScore = score;
+              bestX = seg.cx;
+              bestZ = seg.cz;
+              bestY = groundAt(seg.cx, seg.cz, tile.floor) + 2.05;
+              bestLabel = entry.wall.toggle ? '关门' : '开门';
+              bestMuted = false;
+            }
+          }
+        }
+      }
+    }
+
+    // Score nearby E-pickup debris / dropped items (competes with station prompts, never steals animal/island priority)
+    if (!hadHigherPriorityPrompt && !me.diving) {
+      for (const d of snapshot.debris) {
+        if (d.hookedBy) continue;
+        if (d.grounded && (d.floor ?? 0) !== (me.floor ?? 0)) continue;
+        const dx = d.x - me.x;
+        const dz = d.z - me.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist > DEBRIS_PICKUP_RADIUS) continue;
+        const align = dist > 0.05 ? (dx * aimDx + dz * aimDz) / dist : 1;
+        const score = dist - align * 0.35;
+        if (score >= bestScore) continue;
+        const qty = Math.max(1, Math.floor(d.qty ?? 1));
+        const name = d.itemId
+          ? ITEMS[d.itemId]?.name ?? d.itemId
+          : d.kind === 'barrel'
+            ? '漂流木桶'
+            : d.kind === 'crate'
+              ? '补给箱'
+              : ITEMS[d.kind as ItemId]?.name ?? d.kind;
+        bestScore = score;
+        bestX = d.x;
+        bestZ = d.z;
+        bestY = d.grounded
+          ? groundAt(d.x, d.z, d.floor ?? 0) + 1.15
+          : sampleWaveHeight(d.x, d.z, time) + 0.95;
+        bestLabel = `拾取 ${name} ×${qty}`;
+        bestMuted = false;
       }
     }
 
@@ -3430,6 +3739,7 @@ export class GameRenderer {
     this.scene.remove(this.sharkPlayerWarnRing);
     this.ghostTileMat.dispose();
     this.ghostSpriteMat.dispose();
+    this.ghostArrowMat.dispose();
     (this.aimArcLine.material as THREE.Material).dispose();
     (this.aimRing.material as THREE.Material).dispose();
     this.ocean.material.dispose();

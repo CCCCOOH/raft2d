@@ -1,5 +1,6 @@
 import { tileKey, tileToWorld, worldToTile } from '../constants.js';
 import { LIVESTOCK } from '../data/index.js';
+import { tileHasBlockingWall } from './walls.js';
 import type { AnimalEntity, IslandEntity, LivestockKind, TileState } from '../types.js';
 
 let nextAnimalId = 1;
@@ -43,14 +44,7 @@ export function spawnAnimalsForIsland(island: IslandEntity): AnimalEntity[] {
 function isAnimalWalkableTile(tiles: Map<string, TileState>, gx: number, gz: number): boolean {
   const t = tiles.get(tileKey(gx, gz, 0));
   if (!t) return false;
-  if (
-    t.station === 'fence' ||
-    t.station === 'wallWood' ||
-    t.station === 'wallWindow' ||
-    (t.station === 'wallDoor' && !t.stationToggle)
-  ) {
-    return false;
-  }
+  if (tileHasBlockingWall(t)) return false;
   return true;
 }
 

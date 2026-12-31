@@ -11,6 +11,8 @@ import { countItemInSlots, insertIntoSlots } from '../src/shared/data/index.js';
 import { stepEnemies } from '../src/shared/systems/combat.js';
 import { stepLivestock } from '../src/shared/systems/livestock.js';
 import { stepPowerAndAutomation } from '../src/shared/systems/power.js';
+import { getEdgeWall, getEdgeWallEntries } from '../src/shared/systems/walls.js';
+import { hasElevatedSupport, validateBuildPlacement } from '../src/shared/systems/building.js';
 import type { EnemyEntity } from '../src/shared/types.js';
 
 // ---------------------------------------------------------------------------
@@ -141,10 +143,9 @@ test('Walls/closed doors block movement, open doors allow passage, and 2F requir
   sim.startGame();
   const p = sim.addPlayer('p1', '建筑师', 0);
 
-  // Place closed wallDoor on (0, 0) and player on (-1, 0)
+  // Place closed wallDoor on (0, 0) -X edge and player on (-1, 0)
   const doorTile = sim.tiles.get(tileKey(0, 0, 0))!;
-  doorTile.station = 'wallDoor';
-  doorTile.stationToggle = false;
+  doorTile.edgeWalls = [null, null, null, { kind: 'wallDoor', toggle: false }];
 
   const startPos = tileToWorld(-1, 0);
   p.x = startPos.x;
@@ -164,29 +165,129 @@ test('Walls/closed doors block movement, open doors allow passage, and 2F requir
   assert.ok(p.x < 0.1, `Closed door must block player movement (got x=${p.x})`);
 
   // Open door -> now player can walk right through!
-  doorTile.stationToggle = true;
+  doorTile.edgeWalls![3]!.toggle = true;
   for (let i = 0; i < 20; i++) sim.step(0.05);
   assert.ok(p.x > 0.5, `Open door must allow player passage (got x=${p.x})`);
 
   // 2F floor toggle denied without nearby stairs
   const upper = { ...doorTile, gx: 0, gz: 0, floor: 1 as const, station: null };
+  const upperAtStairs = { ...doorTile, gx: -1, gz: 0, floor: 1 as const, station: null };
   sim.tiles.set(tileKey(0, 0, 1), upper);
+  sim.tiles.set(tileKey(-1, 0, 1), upperAtStairs);
   const c0 = tileToWorld(0, 0);
   p.x = c0.x;
   p.z = c0.z;
   sim.handleAction('p1', { type: 'action', action: 'toggleFloor' });
   assert.equal(p.floor, 0, 'Cannot teleport to 2F without standing beside stairs');
 
-  // Place stairs on (-1, 0) and move near stairs -> toggleFloor succeeds!
+  // Place stairs on (-1, 0) and move near stairs (supported 2F directly above) -> toggleFloor succeeds!
   sim.tiles.get(tileKey(-1, 0, 0))!.station = 'stairs';
+  sim.setInput('p1', {
+    mx: 0,
+    mz: 0,
+    aimX: startPos.x,
+    aimZ: startPos.z,
+    selectedHotbar: 0,
+    buildMode: 'none',
+    hookHeld: false,
+    interactHeld: false,
+  });
   p.x = startPos.x;
   p.z = startPos.z;
+  sim.step(0.05);
   sim.handleAction('p1', { type: 'action', action: 'toggleFloor' });
-  assert.equal(p.floor, 1, 'Standing beside stairs allows ascending to 2F');
+  assert.equal(p.floor, 1, 'Standing beside stairs on supported 2F allows ascending to 2F');
 
   // Walk off 2F edge (no 2F tile at (-1, 0)) -> automatically drops to 1F!
+  sim.tiles.delete(tileKey(-1, 0, 1));
   sim.step(0.05);
   assert.equal(p.floor, 0, 'Stepping off 2F edge drops player back to 1F');
+});
+
+test('Floor system: orphan 2F slabs are non-walkable, water cannot reach 2F, and 1F under 2F is protected', () => {
+  const sim = new RaftSimulation('FLOR', 707, 'peaceful');
+  sim.startGame();
+  const p = sim.addPlayer('p1', '楼层测试', 0);
+
+  // 2F slab at (1, 0) without any 1F foundation beneath (orphan over water)
+  const base = sim.tiles.get(tileKey(0, 0, 0))!;
+  const orphan = { ...base, gx: 1, gz: 0, floor: 1 as const, station: null };
+  sim.tiles.set(tileKey(1, 0, 1), orphan);
+
+  // Build validation must reject 2F without 1F below
+  assert.equal(hasElevatedSupport(sim.tiles, 1, 0), false, 'Orphan 2F has no structural 1F support');
+  const rejected = validateBuildPlacement(sim.tiles, 2, 0, 'elevatedTile', 0);
+  assert.equal(rejected.ok, false, '2F over open water must be rejected');
+  // 1F exists at (-1,0) but no pillar/wall/stairs/adjacent 2F -> also rejected until supported
+  const rejectedNoSupport = validateBuildPlacement(sim.tiles, -1, 0, 'elevatedTile', 0);
+  assert.equal(rejectedNoSupport.ok, false, '2F requires pillar/wall/stairs/adjacent 2F support');
+
+  // Player on supported 2F at (0,0) cannot walk onto orphan 2F at (1,0)
+  sim.tiles.set(tileKey(0, 0, 1), { ...base, gx: 0, gz: 0, floor: 1 as const, station: null });
+  const c0 = tileToWorld(0, 0);
+  p.x = c0.x;
+  p.z = c0.z;
+  p.floor = 1;
+  p.inWater = false;
+  sim.setInput('p1', {
+    mx: 1,
+    mz: 0,
+    aimX: c0.x + 3,
+    aimZ: c0.z,
+    selectedHotbar: 0,
+    buildMode: 'none',
+    hookHeld: false,
+    interactHeld: false,
+  });
+  for (let i = 0; i < 30; i++) sim.step(0.05);
+  assert.equal(p.floor, 1, 'Player keeps standing on supported 2F');
+  assert.ok(p.x < tileToWorld(1, 0).x - 0.5, `Must not step onto orphan 2F slab (x=${p.x})`);
+
+  // Player in water next to a stairs tile cannot ascend to 2F (neither V nor E)
+  sim.tiles.get(tileKey(0, 0, 0))!.station = 'stairs';
+  sim.tiles.set(tileKey(1, 0, 0), { ...base, gx: 1, gz: 0, floor: 0 as const, station: null });
+  sim.tiles.set(tileKey(1, 0, 1), { ...base, gx: 1, gz: 0, floor: 1 as const, station: null });
+  p.floor = 0;
+  p.x = tileToWorld(2, 0).x;
+  p.z = tileToWorld(2, 0).z;
+  sim.setInput('p1', {
+    mx: 0,
+    mz: 0,
+    aimX: p.x,
+    aimZ: p.z,
+    selectedHotbar: 0,
+    buildMode: 'none',
+    hookHeld: false,
+    interactHeld: false,
+  });
+  sim.step(0.05);
+  assert.equal(p.inWater, true, 'Player beside raft is swimming in water');
+  sim.handleAction('p1', { type: 'action', action: 'toggleFloor' });
+  assert.equal(p.floor, 0, 'Swimmer cannot use V to reach 2F');
+  sim.handleAction('p1', { type: 'action', action: 'interact' });
+  assert.equal(p.floor, 0, 'Swimmer cannot use E on stairs to reach 2F');
+
+  // Standing on 1F stairs with 2F directly above -> can ascend and descend
+  p.x = c0.x;
+  p.z = c0.z;
+  sim.step(0.05);
+  assert.equal(p.inWater, false, 'Player standing on 1F deck');
+  sim.handleAction('p1', { type: 'action', action: 'toggleFloor' });
+  assert.equal(p.floor, 1, 'Deck player beside stairs with supported 2F can ascend');
+  sim.handleAction('p1', { type: 'action', action: 'toggleFloor' });
+  assert.equal(p.floor, 0, 'Can descend back to 1F');
+
+  // Demolishing 1F foundation under 2F is blocked until 2F is removed
+  assert.equal(sim.tiles.has(tileKey(0, 0, 1)), true);
+  sim.handleAction('p1', { type: 'action', action: 'demolish', gx: 0, gz: 0, floor: 0 });
+  assert.equal(sim.tiles.has(tileKey(0, 0, 0)), true, '1F foundation under 2F cannot be demolished');
+  assert.equal(sim.tiles.has(tileKey(0, 0, 1)), true);
+
+  // Legacy save with orphan 2F is sanitized on load
+  const save = sim.exportSave();
+  save.tiles.push({ ...base, gx: 6, gz: 6, floor: 1 as const, station: null });
+  assert.equal(sim.loadSave(save), true);
+  assert.equal(sim.tiles.has(tileKey(6, 6, 1)), false, 'Orphan 2F slab removed on save load');
 });
 
 test('Steering wheel 90-degree rotation rotates debris, shark, enemies, and projectiles with world', () => {
@@ -567,4 +668,65 @@ test('Story island consoles enforce puzzle & boss prerequisites (no instant skip
   });
   assert.equal(balboa.completed, true, 'Balboa completes once vine & all 3 relays are done');
   assert.ok(sim.story.completedIslands.includes('balboa'));
+});
+
+test('Edge walls: corners hold multiple walls per tile, shared edge dedupes, collision hugs the wall plane', () => {
+  const sim = new RaftSimulation('EDGEWALL', 707, 'creative');
+  sim.startGame();
+  const p = sim.addPlayer('p1', '木匠', 0);
+  const b = (gx: number, gz: number, buildMode: string, rotation: number) =>
+    sim.handleAction('p1', { type: 'action', action: 'build', gx, gz, buildMode, rotation, floor: 0 } as never);
+
+  // Add neighbor tile (1,0) so shared-edge duplication can be tested.
+  b(1, 0, 'tile', 0);
+  assert.ok(sim.tiles.has(tileKey(1, 0, 0)));
+
+  // Place an L-shaped corner: two walls on adjacent edges of the SAME tile (0,0).
+  b(0, 0, 'wallWood', 0); // edge 0 (+Z)
+  b(0, 0, 'wallDoor', Math.PI / 2); // edge 1 (+X)
+  const corner = sim.tiles.get(tileKey(0, 0, 0))!;
+  const walls = getEdgeWallEntries(corner);
+  assert.equal(walls.length, 2, 'same tile must support walls on two adjacent edges (corner)');
+  assert.equal(getEdgeWall(corner, 0)?.kind, 'wallWood');
+  assert.equal(getEdgeWall(corner, 1)?.kind, 'wallDoor');
+
+  // Duplicate on same edge is rejected.
+  b(0, 0, 'wallWood', 0);
+  assert.equal(getEdgeWallEntries(corner).length, 2, 'duplicate wall edge must be rejected');
+
+  // Same physical edge from the neighbor tile's opposite edge (-X = edge 3) is rejected too.
+  b(1, 0, 'wallWood', Math.PI * 1.5);
+  assert.equal(getEdgeWallEntries(sim.tiles.get(tileKey(1, 0, 0))!).length, 0, 'shared edge duplicate must be rejected');
+
+  // Targeted edge demolish removes only the chosen edge.
+  sim.handleAction('p1', { type: 'action', action: 'demolish', gx: 0, gz: 0, floor: 0, edge: 0 });
+  assert.equal(getEdgeWall(corner, 0), null, 'targeted edge demolish removes that wall');
+  assert.equal(getEdgeWall(corner, 1)?.kind, 'wallDoor', 'other corner wall remains intact');
+
+  // Collision follows the wall plane: walk along the tile center row past a +Z-edge wall (no block),
+  // but walking into the +X-edge closed door is blocked right at the plane + body clearance.
+  corner.edgeWalls![0] = { kind: 'wallWood', toggle: false };
+  corner.edgeWalls![1] = { kind: 'wallDoor', toggle: false };
+  const rowStart = tileToWorld(-1, 0);
+  p.x = rowStart.x;
+  p.z = rowStart.z;
+  sim.setInput('p1', {
+    mx: 1,
+    mz: 0,
+    aimX: rowStart.x + 4,
+    aimZ: rowStart.z,
+    selectedHotbar: 0,
+    buildMode: 'none',
+    hookHeld: false,
+    interactHeld: false,
+  });
+  for (let i = 0; i < 20; i++) sim.step(0.05);
+  // +X wall/door plane of tile (0,0) is at x=2; player center stops at x <= 2 - 0.58.
+  assert.ok(p.x <= 1.425, `closed edge door must block at wall plane not tile center (got x=${p.x})`);
+  assert.ok(p.x > 1.1, `player should be able to walk to the wall plane (got x=${p.x})`);
+
+  // Opening the edge door lets the player pass through the same tile interior.
+  corner.edgeWalls![1]!.toggle = true;
+  for (let i = 0; i < 20; i++) sim.step(0.05);
+  assert.ok(p.x > 2.1, `open edge door must allow passage (got x=${p.x})`);
 });

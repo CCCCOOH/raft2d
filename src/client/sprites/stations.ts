@@ -14,6 +14,7 @@ export interface StationVisualState {
   filled?: boolean; // net / tank / battery indicator
   rotation?: number; // radians (sail direction etc.)
   wallFace?: 0 | 1 | 2 | 3; // 0=front, 1=right side, 2=back, 3=left side
+  facing?: 0 | 1 | 2 | 3; // discrete build rotation for directional station sprites
 }
 
 export type StationDrawer = (b: PixelBuffer, s: StationVisualState) => void;
@@ -170,6 +171,42 @@ function drawWallFamily(b: PixelBuffer, kind: WallSpriteKind, s: StationVisualSt
   b.rect(5, 19, 26, 2, PALETTE.woodLight);
   b.set(7, 20, PALETTE.nail);
   b.set(28, 20, PALETTE.nail);
+}
+
+type FenceFace = 0 | 1 | 2 | 3;
+
+/**
+ * Four-direction fence sprite family: front/back show horizontal rails with two posts,
+ * left/right show the narrow end-on profile so edge-aligned fences read cleanly.
+ */
+function drawFenceFamily(b: PixelBuffer, s: StationVisualState): void {
+  const face = (s.wallFace ?? s.facing ?? 0) as FenceFace;
+  if (face === 1 || face === 3) {
+    woodPlanks(b, 13, 6, 10, 31, 4);
+    const shade = face === 3 ? PALETTE.woodDark : PALETTE.woodMid;
+    b.rect(13, 6, 3, 31, shade);
+    b.rect(11, 4, 14, 4, PALETTE.woodLight);
+    b.rect(11, 33, 14, 4, PALETTE.woodDark);
+    b.rect(15, 17, 6, 5, PALETTE.woodHi);
+    return;
+  }
+  const isBack = face === 2;
+  woodPlanks(b, 4, 12, 6, 25, 3);
+  woodPlanks(b, 26, 12, 6, 25, 3);
+  const railHi = isBack ? PALETTE.woodMid : PALETTE.woodHi;
+  const railMid = isBack ? PALETTE.woodDark : PALETTE.woodLight;
+  box(b, 3, 18, 30, 4, railHi, railMid, PALETTE.woodDark);
+  box(b, 3, 28, 30, 4, railHi, railMid, PALETTE.woodDark);
+  if (isBack) {
+    b.line(8, 20, 28, 30, PALETTE.woodDark, 1);
+    b.set(7, 19, PALETTE.nail);
+    b.set(29, 29, PALETTE.nail);
+  } else {
+    b.set(7, 19, PALETTE.nail);
+    b.set(29, 19, PALETTE.nail);
+    b.set(7, 29, PALETTE.nail);
+    b.set(29, 29, PALETTE.nail);
+  }
 }
 
 export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
@@ -508,13 +545,40 @@ export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
     b.rect(11, 2, 14, 4, PALETTE.woodLight);
     b.rect(11, 33, 14, 4, PALETTE.woodDark);
   },
-  stairs: (b) => {
+  stairs: (b, s) => {
+    const face = s.facing ?? 0;
+    if (face === 1 || face === 3) {
+      // Side profile: steps climb toward the facing edge (right / left)
+      const flip = face === 3;
+      b.line(5, 36, 31, 36, PALETTE.woodDark, 2);
+      for (let i = 0; i < 6; i++) {
+        const h = 5 + i * 5;
+        const x = flip ? 28 - i * 4 : 4 + i * 4;
+        box(b, x, 36 - h, 5, h, PALETTE.woodHi, PALETTE.woodLight, PALETTE.woodDark);
+      }
+      b.line(flip ? 32 : 4, 5, flip ? 4 : 32, 5, PALETTE.woodLight, 2);
+      return;
+    }
+    // Front (face 0) climbs up-screen; face 2 shows reverse / underside treads
+    const reverse = face === 2;
     b.line(5, 36, 11, 6, PALETTE.woodDark, 3);
     b.line(31, 36, 25, 6, PALETTE.woodDark, 3);
     for (let i = 0; i < 6; i++) {
       const y = 32 - i * 5;
       const inset = i;
-      box(b, 6 + inset, y, 24 - inset * 2, 4, PALETTE.woodHi, PALETTE.woodLight, PALETTE.woodDark);
+      box(
+        b,
+        6 + inset,
+        y,
+        24 - inset * 2,
+        4,
+        reverse ? PALETTE.woodMid : PALETTE.woodHi,
+        reverse ? PALETTE.woodDark : PALETTE.woodLight,
+        PALETTE.woodDark
+      );
+    }
+    if (reverse) {
+      b.line(10, 30, 26, 10, PALETTE.woodDark, 1);
     }
   },
   ziplinePost: (b) => {
@@ -523,12 +587,7 @@ export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
     b.ellipse(18, 13, 3.5, 3.5, '#d4ab4e');
     b.line(4, 10, 32, 10, PALETTE.ropeHi, 1);
   },
-  fence: (b) => {
-    woodPlanks(b, 5, 16, 5, 21, 3);
-    woodPlanks(b, 26, 16, 5, 21, 3);
-    box(b, 3, 20, 30, 4, PALETTE.woodHi, PALETTE.woodLight, PALETTE.woodDark);
-    box(b, 3, 28, 30, 4, PALETTE.woodHi, PALETTE.woodLight, PALETTE.woodDark);
-  },
+  fence: (b, s) => drawFenceFamily(b, s),
 
   // Farming, Cooking & Beekeeping
   plotSmall: (b, s) => drawPlotStation(b, s, 22, false),
@@ -613,9 +672,17 @@ export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
   },
 
   // Pipes, Power & Economy
-  fuelPipe: (b) => {
-    box(b, 2, 25, 32, 8, '#e0be5a', '#b89444', '#755c24');
-    b.rect(14, 23, 8, 12, PALETTE.ironMid);
+  fuelPipe: (b, s) => {
+    const vertical = (s.facing ?? 0) === 1 || (s.facing ?? 0) === 3;
+    if (vertical) {
+      box(b, 14, 2, 8, 34, '#e0be5a', '#b89444', '#755c24');
+      b.rect(12, 15, 12, 8, PALETTE.ironMid);
+      b.rect(15, 17, 6, 4, PALETTE.ironHi);
+    } else {
+      box(b, 2, 25, 32, 8, '#e0be5a', '#b89444', '#755c24');
+      b.rect(14, 23, 8, 12, PALETTE.ironMid);
+      b.rect(16, 24, 4, 6, PALETTE.ironHi);
+    }
   },
   biofuelTank: (b, s) => {
     box(b, 7, 10, 22, 26, '#e0c05c', '#c4a641', '#7d6824');
@@ -623,9 +690,17 @@ export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
     if (s.filled) b.rect(12, 18, 12, 9, '#f0cf6e');
     b.rect(14, 7, 8, 4, PALETTE.ironMid);
   },
-  waterPipe: (b) => {
-    box(b, 2, 25, 32, 8, PALETTE.waterLight, PALETTE.waterMid, PALETTE.waterDark);
-    b.rect(14, 23, 8, 12, PALETTE.ironHi);
+  waterPipe: (b, s) => {
+    const vertical = (s.facing ?? 0) === 1 || (s.facing ?? 0) === 3;
+    if (vertical) {
+      box(b, 14, 2, 8, 34, PALETTE.waterLight, PALETTE.waterMid, PALETTE.waterDark);
+      b.rect(12, 15, 12, 8, PALETTE.ironHi);
+      b.rect(15, 17, 6, 4, PALETTE.waterHi);
+    } else {
+      box(b, 2, 25, 32, 8, PALETTE.waterLight, PALETTE.waterMid, PALETTE.waterDark);
+      b.rect(14, 23, 8, 12, PALETTE.ironHi);
+      b.rect(16, 24, 4, 6, PALETTE.waterHi);
+    }
   },
   waterTank: (b, s) => {
     box(b, 7, 10, 22, 26, PALETTE.waterLight, PALETTE.waterMid, PALETTE.waterDark);
@@ -743,7 +818,7 @@ export function getStationTexture(kind: StationKind, state: StationVisualState):
         : state.growth < 0.85
           ? '1'
           : '2';
-  const faceBin = state.wallFace ?? 0;
+  const faceBin = state.wallFace ?? state.facing ?? 0;
   // Sail orientation is rendered continuously in 3D; only unfold/furl and bulge frame vary its texture.
   const cacheKey =
     kind === 'sail'

@@ -66,7 +66,7 @@ export const KEY_ACTIONS: ReadonlyArray<KeyActionDef> = [
   { id: 'zoomOut', label: '视角拉远', group: 'movement', defaultKey: '-', secondaryHint: '滚轮下' },
 
   // Actions & Panels
-  { id: 'interact', label: '交互 / 开箱', group: 'actions', defaultKey: 'e' },
+  { id: 'interact', label: '交互 / 开箱 / 拾取', group: 'actions', defaultKey: 'e' },
   { id: 'eatFood', label: '快捷进食', group: 'actions', defaultKey: 'f' },
   { id: 'dropItem', label: '丢弃物品', group: 'actions', defaultKey: 'g' },
   { id: 'inventory', label: '背包与装备', group: 'actions', defaultKey: 'tab' },

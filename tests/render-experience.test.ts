@@ -15,6 +15,8 @@ import {
   renderElevatedFloorBuffer,
 } from '../src/client/sprites/world.js';
 import { sampleGroundInfo } from '../src/client/render/groundHeight.js';
+import { uprightBillboardScaleY } from '../src/client/render/uprightBillboard.js';
+import { addEdgeWall, removeEdgeWall } from '../src/shared/systems/walls.js';
 import {
   LIGHT_CAPACITY_HIGH,
   LIGHT_CAPACITY_LOW_SPEC,
@@ -32,6 +34,11 @@ import {
   shortestAngleDelta,
 } from '../src/client/prediction.js';
 import type { GameSnapshot, IslandEntity, TileState } from '../src/shared/types.js';
+import {
+  STATION_INTERACT_RANGE,
+  pickInteractableStation,
+  type InteractableStationTile,
+} from '../src/client/interaction.js';
 
 function pixelHash(data: Uint8ClampedArray): number {
   let h = 2166136261;
@@ -201,14 +208,16 @@ test('R5-B authoritative dropItem: deduct, spawn, pickup return, expiry cleanup,
   assert.equal(dropped.floor, 0);
   assert.ok((dropped.expireAt ?? 0) > sim.time + 170);
 
-  // Fresh drops have anti-instant-repickup grace; after it expires near pickup returns exact quantity
+  // Grounded drops never auto-absorb: standing on them must wait for explicit E interaction
   p.x = dropped.x;
   p.z = dropped.z;
   sim.step(0.05);
   assert.equal(sim.debris.some((d) => d.id === dropped.id), true, 'fresh drop must not instantly re-pickup');
   sim.time += 1;
   sim.step(0.05);
-  assert.equal(sim.debris.some((d) => d.id === dropped.id), false, 'grounded drop should be picked up nearby');
+  assert.equal(sim.debris.some((d) => d.id === dropped.id), true, 'grounded drop must wait for E pickup, never auto-absorb');
+  sim.handleAction('p1', { type: 'action', action: 'interact' });
+  assert.equal(sim.debris.some((d) => d.id === dropped.id), false, 'pressing E near grounded drop must pick it up');
   assert.equal(countItem(p.inventory, 'wood'), totalWoodBefore, 'pickup must return exact dropped quantity');
 
   // Modal/container open guard rejects silent/denied without consuming items
@@ -239,6 +248,102 @@ test('R5-B authoritative dropItem: deduct, spawn, pickup return, expiry cleanup,
   p.z = -50;
   sim.step(0.05);
   assert.equal(sim.debris.some((d) => d.id === floating.id), false, 'expired drop must be removed');
+});
+
+test('R5-C floating debris requires E pickup and never auto-absorbs at raft edge', () => {
+  const sim = new RaftSimulation('DRPE', 22, 'normal');
+  sim.startGame();
+  const p = sim.addPlayer('p1', '捞手', 0);
+  sim.debris = [];
+  const tile = Array.from(sim.tiles.values())[0];
+  const wc = tileToWorld(tile.gx, tile.gz);
+  p.x = wc.x;
+  p.z = wc.z;
+  p.floor = 0;
+  p.inWater = false;
+  const floating = {
+    id: 9999,
+    kind: 'wood' as const,
+    x: p.x + 0.9,
+    z: p.z,
+    vx: 0,
+    vz: 0,
+    rot: 0,
+    swayPhase: 0,
+    scale: 1,
+    hookedBy: null,
+    spawnBounce: 0,
+  };
+  const woodBefore = countItem(p.inventory, 'wood');
+  sim.debris.push(floating);
+  sim.step(0.05);
+  assert.equal(sim.debris.some((d) => d.id === floating.id), true, 'floating debris must not auto-absorb near deck edge');
+  assert.equal(countItem(p.inventory, 'wood'), woodBefore, 'inventory must stay untouched before E');
+  sim.handleAction('p1', { type: 'action', action: 'interact' });
+  assert.equal(sim.debris.some((d) => d.id === floating.id), false, 'E near floating debris must collect it');
+  assert.equal(countItem(p.inventory, 'wood'), woodBefore + 1, 'collected floating wood must enter inventory');
+});
+
+test('R4-B directional station sprites provide distinct fence/stairs/pipe facings', () => {
+  for (const kind of ['fence', 'stairs', 'fuelPipe', 'waterPipe'] as const) {
+    const hashes = new Set<number>();
+    for (const facing of [0, 1, 2, 3] as const) {
+      const buf = renderStationBuffer(kind, { phase: 'idle', frame: 0, toggle: false, facing });
+      assert.ok(countOpaque(buf.data) > 200, `${kind} facing ${facing} must be non-empty`);
+      hashes.add(pixelHash(buf.data));
+    }
+    assert.ok(hashes.size >= (kind === 'fuelPipe' || kind === 'waterPipe' ? 2 : 3), `${kind} must show distinct facings`);
+  }
+});
+
+test('R4-C player collision keeps body clearance from walls and solid stations (no model clipping)', () => {
+  const sim = new RaftSimulation('CLIP', 4242, 'creative');
+  sim.startGame();
+  const p = sim.addPlayer('p1', '贴墙测试', 0);
+  const wallTile = sim.tiles.get(tileKey(0, 0, 0))!;
+  // Edge 3 (-X) wall plane sits exactly on tile (0,0)'s x=0 boundary.
+  addEdgeWall(wallTile, 3, 'wallWood');
+  const start = tileToWorld(-1, 0);
+  p.x = start.x;
+  p.z = start.z;
+  sim.setInput('p1', {
+    mx: 1,
+    mz: 0,
+    aimX: start.x + 4,
+    aimZ: start.z,
+    selectedHotbar: 0,
+    buildMode: 'none',
+    hookHeld: false,
+    interactHeld: false,
+  });
+  for (let i = 0; i < 30; i++) sim.step(0.05);
+  // Wall plane at x=0 + body clearance 0.58 => player center stays <= -0.58.
+  assert.ok(p.x <= -0.575, `player body must not overlap wall plane (got x=${p.x})`);
+
+  // A wall on +Z edge must NOT block the whole tile interior (collision matches thin edge plane).
+  removeEdgeWall(wallTile, 3);
+  addEdgeWall(wallTile, 0, 'wallWood');
+  p.x = start.x;
+  p.z = start.z;
+  for (let i = 0; i < 30; i++) sim.step(0.05);
+  assert.ok(p.x > 0.5, `edge wall must not block tile center walkway (got x=${p.x})`);
+  removeEdgeWall(wallTile, 0);
+
+  // Solid station (chest) must block and keep sprite clearance too.
+  wallTile.station = 'storageSmall';
+  p.x = start.x;
+  p.z = start.z;
+  for (let i = 0; i < 30; i++) sim.step(0.05);
+  assert.ok(p.x <= -0.23, `player must not walk through solid station (got x=${p.x})`);
+
+  // Clean rainy noon stays below the darkness threshold so lights never paint daytime haze.
+  const rainyNoon = sampleAmbient(
+    { ...sim.snapshot().clock, timeOfDay: 0.5, rainIntensity: 1, fogIntensity: 1 } as ReturnType<
+      typeof sim.snapshot
+    >['clock'],
+    0
+  );
+  assert.ok(rainyNoon.darkness <= 0.06, `rainy noon must stay clean daylight (darkness=${rainyNoon.darkness})`);
 });
 
 test('R6 light collection reads SSOT metadata, crops by capacity, clamps intensity, grades day/night', () => {
@@ -346,4 +451,42 @@ test('R7 sail optimistic rotation: shortest wrap path, no rebound during partial
   const next = dampAngleRad(from, 0, 0.016, 18);
   const step = shortestAngleDelta(normalizeAngleRad(from), next);
   assert.ok(step > 0 && step < Math.PI / 4, 'damped angle must travel shortest path toward 0 deg');
+});
+
+test('R4-D upright billboard compensation preserves height and puts character depth on its ground plane', () => {
+  const pitch = -0.74;
+  const q = new (class {
+    x = Math.sin(pitch / 2);
+    y = 0;
+    z = 0;
+    w = Math.cos(pitch / 2);
+  })();
+  const scaleY = uprightBillboardScaleY({ quaternion: q } as never);
+  // cos(pitch) = 1 - 2*qx^2; scale must compensate that foreshortening.
+  const expected = 1 / Math.abs(1 - 2 * q.x * q.x);
+  assert.ok(Math.abs(scaleY - expected) < 1e-6, `scaleY mismatch: ${scaleY} vs ${expected}`);
+  assert.ok(scaleY > 1.2 && scaleY < 1.8, `unexpected pitch compensation (${scaleY})`);
+});
+
+test('R4-E E-key station target picks aimed research table even when another station is nearby', () => {
+  // Tile (0,0) center is (1,1); tile (1,0) center is (3,1); player at (2,1) is 1 unit from both.
+  const tiles: InteractableStationTile[] = [
+    { gx: 0, gz: 0, station: 'researchTable' },
+    { gx: 1, gz: 0, station: 'grill' },
+  ];
+  // Both stations are inside the old 2.45 blanket block radius, but aiming at research table must win.
+  const aimedAtResearch = pickInteractableStation(tiles, 2, 1, Math.PI, STATION_INTERACT_RANGE);
+  assert.equal(aimedAtResearch?.station, 'researchTable');
+  const aimedAtGrill = pickInteractableStation(tiles, 2, 1, 0, STATION_INTERACT_RANGE);
+  assert.equal(aimedAtGrill?.station, 'grill');
+});
+
+test('R4-F E-key station target ignores wall station tiles and out-of-range stations', () => {
+  const tiles: InteractableStationTile[] = [
+    { gx: 0, gz: 0, station: 'wallWood' },
+    { gx: 4, gz: 0, station: 'researchTable' },
+  ];
+  assert.equal(pickInteractableStation(tiles, 1, 1, 0, STATION_INTERACT_RANGE), null);
+  const nearWallOnly: InteractableStationTile[] = [{ gx: 0, gz: 0, station: 'wallDoor' }];
+  assert.equal(pickInteractableStation(nearWallOnly, 1, 1, 0, STATION_INTERACT_RANGE), null);
 });

@@ -1,5 +1,7 @@
-import { CONTAINER_CONFIG, DT_FIXED, sanitizeRoomCode, tileToWorld } from '../shared/constants';
+import { CONTAINER_CONFIG, DT_FIXED, STATION_META, sanitizeRoomCode, tileToWorld } from '../shared/constants';
 import { HOTBAR_ACTION_IDS, keybindings, normalizeKeyToken } from '../shared/keybindings';
+import { buildFacingLabel } from '../shared/systems/blueprints';
+import { STATION_INTERACT_RANGE, pickInteractableStation } from './interaction';
 import { RaftSimulation } from '../shared/simulation';
 import type {
   BuildMode,
@@ -578,6 +580,16 @@ function setBuildMode(mode: BuildMode): void {
   network.sendSetBuildMode(mode);
 }
 
+function rotateBuildStep(): void {
+  if (buildMode !== 'none' && STATION_META[buildMode as keyof typeof STATION_META]?.isWall) {
+    ui.showToast('墙体自动贴齐鼠标所指格边（同一格四边均可分别放置）', 'info');
+    return;
+  }
+  buildRotation = (buildRotation + Math.PI / 2) % (Math.PI * 2);
+  uiDirty = true;
+  ui.showToast(`建造朝向：${buildFacingLabel(buildRotation)} (${Math.round((buildRotation * 180) / Math.PI)}°)`, 'info');
+}
+
 const extPanels = new ExtendedUIPanels(network, {
   onPickBuildMode: (mode) => {
     setBuildMode(mode);
@@ -680,6 +692,7 @@ const ui = new GameUI(
       ui.closeAllModals();
     },
     onCancelBuildMode: () => setBuildMode('none'),
+    onRotateBuild: () => rotateBuildStep(),
     onInvMove: (from, fromIdx, to, toIdx) => network.sendInvMove(from, fromIdx, to, toIdx),
     onInvSplit: (from, fromIdx) => network.sendInvSplit(from, fromIdx),
     onInvQuickTransfer: (from, fromIdx) => network.sendInvQuickTransfer(from, fromIdx),
@@ -1622,8 +1635,7 @@ window.addEventListener('keydown', (e) => {
       buildMode !== 'demolish' &&
       buildMode !== 'paint'
     ) {
-      buildRotation = (buildRotation + Math.PI / 2) % (Math.PI * 2);
-      ui.showToast(`已旋转角度 ${Math.round((buildRotation * 180) / Math.PI)}°`, 'info');
+      rotateBuildStep();
     }
   } else if (k === keybindings.get('buildTile')) {
     if (!isAnyModalOpen()) {
@@ -1665,17 +1677,15 @@ window.addEventListener('keydown', (e) => {
             return;
           }
         }
-        const nearRT = latestSnapshot.tiles.some((t) => {
-          if (t.station !== 'researchTable') return false;
-          const wc = tileToWorld(t.gx, t.gz);
-          return Math.hypot(wc.x - me.x, wc.z - me.z) <= 2.4;
-        });
-        const nearOther = latestSnapshot.tiles.some((t) => {
-          if (!t.station || t.station === 'researchTable') return false;
-          const wc = tileToWorld(t.gx, t.gz);
-          return Math.hypot(wc.x - me.x, wc.z - me.z) <= 2.45;
-        });
-        if (nearRT && !nearOther) {
+        const targetStation = pickInteractableStation(
+          latestSnapshot.tiles,
+          me.x,
+          me.z,
+          me.aimAngle,
+          STATION_INTERACT_RANGE,
+          me.floor ?? 0
+        );
+        if (targetStation?.station === 'researchTable') {
           ui.openHandbook('research');
           uiDirty = true;
           return;
@@ -1767,12 +1777,26 @@ sceneCanvas.addEventListener('pointerdown', (e) => {
   const me = latestSnapshot.players.find((p) => p.id === network.playerId);
 
   if (buildMode !== 'none') {
-    const hover = renderer.computeHover(latestSnapshot, me, pointerX, pointerY, buildMode);
+    const hover = renderer.computeHover(latestSnapshot, me, pointerX, pointerY, buildMode, buildRotation);
     if (hover.validBuild) {
       if (buildMode === 'demolish') {
-        network.sendAction('demolish', { gx: hover.gx, gz: hover.gz, aimX: wp.x, aimZ: wp.z });
+        network.sendAction('demolish', {
+          gx: hover.gx,
+          gz: hover.gz,
+          edge: hover.edge,
+          aimX: wp.x,
+          aimZ: wp.z,
+        });
       } else {
-        network.sendBuild(hover.gx, hover.gz, buildMode, wp.x, wp.z, buildRotation, me?.floor ?? 0);
+        network.sendBuild(
+          hover.gx,
+          hover.gz,
+          buildMode,
+          wp.x,
+          wp.z,
+          hover.rotation ?? buildRotation,
+          me?.floor ?? 0
+        );
       }
     } else {
       sound.playReject();
@@ -1871,7 +1895,7 @@ function frame(now: number): void {
       !modalOpen &&
       buildMode !== 'none'
     ) {
-      hover = renderer.computeHover(latestSnapshot, me, pointerX, pointerY, buildMode);
+      hover = renderer.computeHover(latestSnapshot, me, pointerX, pointerY, buildMode, buildRotation);
     }
 
     const aimWorld = renderer.screenToWorld(pointerX, pointerY);
@@ -1984,7 +2008,8 @@ function frame(now: number): void {
         selectedHotbar,
         buildMode,
         inLobbyModal,
-        overlayBlocking
+        overlayBlocking,
+        buildRotation
       );
     }
 

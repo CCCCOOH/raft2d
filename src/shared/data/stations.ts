@@ -75,7 +75,7 @@ export const STATION_META: Record<StationKind, StationMetaEntry> = {
   pillar: { name: '立柱', short: '立柱', group: 'build', uiCategory: 'storage', searchKeywords: ['柱', '支撑', 'pillar'], desc: '支撑 2F 楼板的木立柱' },
   stairs: { name: '楼梯', short: '楼梯', group: 'build', uiCategory: 'storage', searchKeywords: ['梯', '楼', 'stairs'], desc: '上下往返 1F / 2F 楼层', walkable: true },
   ziplinePost: { name: '滑索柱', short: '滑索', group: 'build', uiCategory: 'storage', searchKeywords: ['滑', '索', 'zipline'], desc: '2F 跨区域高速滑索', blueprint: 'ziplineTool', floorReq: 1 },
-  fence: { name: '木围栏', short: '围栏', group: 'build', uiCategory: 'storage', searchKeywords: ['栏', '围', 'fence'], desc: '圈养牧场牲畜' },
+  fence: { name: '木围栏', short: '围栏', group: 'build', uiCategory: 'storage', searchKeywords: ['栏', '围', 'fence'], desc: '圈养牧场牲畜（可按 R 旋转朝向）', isWall: true },
 
   // Farming, Cooking & Beekeeping
   plotSmall: { name: '小型种植盆', short: '小盆', group: 'farm', uiCategory: 'survival', searchKeywords: ['种', '菜', '花', 'plot'], desc: '种植土豆/甜菜/鲜花' },

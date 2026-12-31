@@ -27,6 +27,8 @@ export const PLAYER_RADIUS = 0.42;
 
 export const HOOK_SWIM_PICKUP_RADIUS = 1.15;
 export const RAFT_EDGE_PICKUP_RADIUS = 1.18;
+/** Unified E-key pickup radius for floating/grounded debris and dropped items. */
+export const DEBRIS_PICKUP_RADIUS = 1.65;
 export const SPEAR_ARC_HALF_WIDTH = 1.6;
 export const REVIVE_TIME = 2.2;
 export const REVIVE_RADIUS = 2.1;

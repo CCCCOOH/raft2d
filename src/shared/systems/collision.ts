@@ -9,7 +9,8 @@ import {
   tileToWorld,
   worldToTile,
 } from '../constants.js';
-import { ISLAND_COLLISION_CONFIG, getPlayerSwimBonus } from '../gameConfig.js';
+import { ISLAND_COLLISION_CONFIG, STATION_META, getPlayerSwimBonus } from '../gameConfig.js';
+import { distanceToWallSegment, getEdgeWallEntries } from './walls.js';
 import type {
   DebrisItem,
   FloorLevel,
@@ -490,6 +491,7 @@ export function findSafeIslandPerchPoint(
   return null;
 }
 
+/** Legacy single-wall-per-tile station check (new walls live in TileState.edgeWalls). */
 export function isBlockingStationTile(tile: TileState | undefined): boolean {
   if (!tile || !tile.station) return false;
   if (tile.station === 'wallWood' || tile.station === 'wallWindow' || tile.station === 'fence') {
@@ -501,6 +503,49 @@ export function isBlockingStationTile(tile: TileState | undefined): boolean {
   return false;
 }
 
+/**
+ * Visual body clearance from a wall plane.
+ * Walls are thin tile-edge segments (1.84m wide, 0.12m thick), so collision uses a capsule around the
+ * exact edge segment instead of blocking the whole 2m tile square — matching the rendered wall plane.
+ */
+export const WALL_BLOCK_MARGIN = 0.58;
+
+/** Circle solid radius for non-walkable stations (prevents player sprite clipping through buildings). */
+export const STATION_SOLID_RADIUS = 0.82;
+
+/** Maximum penetration depth (0 = clean) of the player body circle into nearby blocking wall edges. */
+function wallPenetrationDepth(
+  x: number,
+  z: number,
+  floor: FloorLevel,
+  _curGx: number,
+  _curGz: number,
+  getTile: (gx: number, gz: number, floor: FloorLevel) => TileState | undefined
+): number {
+  const { gx: cgx, gz: cgz } = worldToTile(x, z);
+  let maxPen = 0;
+  for (let gx = cgx - 1; gx <= cgx + 1; gx++) {
+    for (let gz = cgz - 1; gz <= cgz + 1; gz++) {
+      const tile = getTile(gx, gz, floor);
+      if (!tile) continue;
+      const entries = getEdgeWallEntries(tile);
+      for (let i = 0; i < entries.length; i++) {
+        const w = entries[i].wall;
+        if (w.kind === 'wallDoor' && w.toggle) continue;
+        const d = distanceToWallSegment(gx, gz, entries[i].edge, x, z);
+        const pen = WALL_BLOCK_MARGIN - d;
+        if (pen > maxPen) maxPen = pen;
+      }
+    }
+  }
+  return maxPen;
+}
+
+/**
+ * True when the player body circle overlaps a blocking wall/door/fence edge (with visual body clearance).
+ * Shared by server authority and client prediction; walls on all nearby tiles are checked so the
+ * character sprite never clips into wall planes or closed doors.
+ */
 export function isPositionBlockedByWallShared(
   x: number,
   z: number,
@@ -509,21 +554,47 @@ export function isPositionBlockedByWallShared(
   curGz: number,
   getTile: (gx: number, gz: number, floor: FloorLevel) => TileState | undefined
 ): boolean {
-  const r = PLAYER_RADIUS * 0.72;
-  const sampleOffsets: ReadonlyArray<[number, number]> = [
-    [0, 0],
-    [r, 0],
-    [-r, 0],
-    [0, r],
-    [0, -r],
-  ];
-  for (let i = 0; i < sampleOffsets.length; i++) {
-    const [ox, oz] = sampleOffsets[i];
-    const { gx, gz } = worldToTile(x + ox, z + oz);
-    if (gx === curGx && gz === curGz) continue;
-    if (isBlockingStationTile(getTile(gx, gz, floor))) return true;
+  return wallPenetrationDepth(x, z, floor, curGx, curGz, getTile) > 0.0001;
+}
+
+/**
+ * Resolve solid non-walkable station colliders (chests, grills, smelters, tanks, turbines...)
+ * as world-space circles centered on their host tile, so players slide smoothly around them and
+ * never render through building models. Walkable station metadata (net/pipe/stairs/door) is exempt.
+ */
+function resolveSolidStationCollisions(
+  x: number,
+  z: number,
+  floor: FloorLevel,
+  getTile: (gx: number, gz: number, floor: FloorLevel) => TileState | undefined
+): { x: number; z: number } {
+  const { gx: cgx, gz: cgz } = worldToTile(x, z);
+  const minSep = STATION_SOLID_RADIUS + PLAYER_RADIUS;
+  for (let gx = cgx - 1; gx <= cgx + 1; gx++) {
+    for (let gz = cgz - 1; gz <= cgz + 1; gz++) {
+      const t = getTile(gx, gz, floor);
+      if (!t || !t.station) continue;
+      if (isBlockingStationTile(t)) continue;
+      const meta = STATION_META[t.station];
+      if (!meta || meta.walkable) continue;
+      const c = tileToWorld(gx, gz);
+      let dx = x - c.x;
+      let dz = z - c.z;
+      let d2 = dx * dx + dz * dz;
+      if (d2 >= minSep * minSep) continue;
+      if (d2 < 1e-6) {
+        dx = 0;
+        dz = 1;
+        d2 = 1;
+      }
+      const d = Math.sqrt(d2);
+      const nx = dx / d;
+      const nz = dz / d;
+      x = c.x + nx * (minSep + 0.005);
+      z = c.z + nz * (minSep + 0.005);
+    }
   }
-  return false;
+  return { x, z };
 }
 
 export interface PlayerMoveStepInput {
@@ -571,9 +642,18 @@ export function resolvePlayerMovementShared(inp: PlayerMoveStepInput): PlayerMov
   let floor = inp.floor;
   let diving = inp.diving;
 
+  // Walkability SSOT: a 2F tile is only standable while its supporting 1F foundation exists.
   const tileAt = (px: number, pz: number, fl: FloorLevel) => {
     const { gx, gz } = worldToTile(px, pz);
-    return inp.getTile(gx, gz, fl);
+    const tile = inp.getTile(gx, gz, fl);
+    if (!tile) return undefined;
+    if (fl === 1 && !inp.getTile(gx, gz, 0)) return undefined;
+    return tile;
+  };
+  // A 2F slab missing its 1F foundation below is an invalid orphan: never allow stepping onto it.
+  const isOrphanUpperAt = (px: number, pz: number): boolean => {
+    const { gx, gz } = worldToTile(px, pz);
+    return Boolean(inp.getTile(gx, gz, 1)) && !inp.getTile(gx, gz, 0);
   };
 
   if (floor === 1 && !tileAt(x, z, 1)) {
@@ -607,13 +687,32 @@ export function resolvePlayerMovementShared(inp: PlayerMoveStepInput): PlayerMov
     const nextX = Math.max(-260, Math.min(260, x + mx * speedBase * inp.dt));
     const nextZ = Math.max(-260, Math.min(260, z + mz * speedBase * inp.dt));
 
-    if (!isPositionBlockedByWallShared(nextX, z, floor, curCoords.gx, curCoords.gz, inp.getTile)) {
+    // Allow escaping if already touching/overlapping a blocking tile (e.g. legacy save, teleported by boat rotate),
+    // otherwise strictly reject moves that increase penetration so walls slide cleanly with zero clipping.
+    const penBefore = wallPenetrationDepth(x, z, floor, curCoords.gx, curCoords.gz, inp.getTile);
+    const penX = wallPenetrationDepth(nextX, z, floor, curCoords.gx, curCoords.gz, inp.getTile);
+    const blockedUpperX = floor === 1 && isOrphanUpperAt(nextX, z);
+    const canStepX =
+      !blockedUpperX &&
+      (penX <= 0.0001 || (penBefore > 0.0001 ? penX <= penBefore + 0.0001 : penX < penBefore - 0.0001));
+    if (canStepX) {
       x = nextX;
       vx = mx * speedBase;
     }
-    if (!isPositionBlockedByWallShared(x, nextZ, floor, curCoords.gx, curCoords.gz, inp.getTile)) {
+    const penNow = wallPenetrationDepth(x, z, floor, curCoords.gx, curCoords.gz, inp.getTile);
+    const penZ = wallPenetrationDepth(x, nextZ, floor, curCoords.gx, curCoords.gz, inp.getTile);
+    const blockedUpperZ = floor === 1 && isOrphanUpperAt(x, nextZ);
+    const canStepZ =
+      !blockedUpperZ &&
+      (penZ <= 0.0001 || (penNow > 0.0001 ? penZ <= penNow + 0.0001 : penZ < penNow - 0.0001));
+    if (canStepZ) {
       z = nextZ;
       vz = mz * speedBase;
+    }
+    if (moved) {
+      const resolved = resolveSolidStationCollisions(x, z, floor, inp.getTile);
+      x = resolved.x;
+      z = resolved.z;
     }
   }
 

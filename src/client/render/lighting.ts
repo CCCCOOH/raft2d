@@ -62,6 +62,12 @@ export interface ScreenPoint {
   visible: boolean;
 }
 
+/**
+ * Four-beat day/night grading inspired by Don't Starve:
+ * - Clean neutral noon (zero multiply tint when clear)
+ * - Crisp warm amber dawn/dusk bands
+ * - Deep blue-violet night that relies on carved warm light pools, not screen haze
+ */
 const TOD_KEYS: ReadonlyArray<{
   t: number;
   r: number;
@@ -70,14 +76,14 @@ const TOD_KEYS: ReadonlyArray<{
   darkness: number;
   warmth: number;
 }> = [
-  { t: 0.0, r: 32, g: 48, b: 82, darkness: 0.78, warmth: 0 },
-  { t: 0.18, r: 32, g: 48, b: 82, darkness: 0.78, warmth: 0 },
-  { t: 0.26, r: 152, g: 118, b: 104, darkness: 0.34, warmth: 0.65 },
-  { t: 0.34, r: 255, g: 252, b: 244, darkness: 0, warmth: 0 },
-  { t: 0.68, r: 255, g: 246, b: 230, darkness: 0, warmth: 0.12 },
-  { t: 0.76, r: 196, g: 132, b: 92, darkness: 0.28, warmth: 0.8 },
-  { t: 0.86, r: 42, g: 56, b: 88, darkness: 0.7, warmth: 0 },
-  { t: 1.0, r: 32, g: 48, b: 82, darkness: 0.78, warmth: 0 },
+  { t: 0.0, r: 34, g: 48, b: 86, darkness: 0.8, warmth: 0 },
+  { t: 0.19, r: 34, g: 48, b: 86, darkness: 0.8, warmth: 0 },
+  { t: 0.26, r: 170, g: 132, b: 112, darkness: 0.3, warmth: 0.68 },
+  { t: 0.34, r: 255, g: 255, b: 250, darkness: 0, warmth: 0 },
+  { t: 0.68, r: 255, g: 250, b: 238, darkness: 0, warmth: 0.06 },
+  { t: 0.76, r: 214, g: 142, b: 104, darkness: 0.24, warmth: 0.85 },
+  { t: 0.86, r: 40, g: 54, b: 92, darkness: 0.74, warmth: 0 },
+  { t: 1.0, r: 34, g: 48, b: 86, darkness: 0.8, warmth: 0 },
 ];
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -129,13 +135,15 @@ export function sampleAmbient(clock: WorldClockState, time = 0): AmbientSample {
   let bl = lerp(a.b, b.b, f);
   let darkness = lerp(a.darkness, b.darkness, f);
   const warmth = lerp(a.warmth, b.warmth, f);
-  const rainDim = clamp(clock.rainIntensity, 0, 1) * 0.12;
-  const fogDim = clamp(clock.fogIntensity, 0, 1) * 0.1;
-  const dim = 1 - rainDim - fogDim;
+  // Weather darkening is kept subtle so a rainy noon stays clean daylight (rain/fog are drawn by AtmosphereOverlay
+  // as crisp pixel veil bands instead of a muddy full-screen multiply wash).
+  const rain = clamp(clock.rainIntensity, 0, 1);
+  const fog = clamp(clock.fogIntensity, 0, 1);
+  const dim = 1 - rain * 0.05 - fog * 0.04;
   r *= dim;
   g *= dim;
   bl *= dim;
-  darkness = clamp(darkness + rainDim * 0.4 + fogDim * 0.35, 0, 0.88);
+  darkness = clamp(darkness + rain * 0.03 + fog * 0.02, 0, 0.88);
   const lightning = sampleLightning(clock, time);
   if (lightning > 0) {
     const flash = lightning * 0.85;
@@ -392,15 +400,10 @@ export class LightingSystem {
       return;
     }
     const ambient = sampleAmbient(snap.clock, snap.time);
-    const lights = collectLightSources(snap, me, {
-      lowSpec: this.lowSpec,
-      highSpec: !this.lowSpec && this.highSpec,
-      focusX: me?.x ?? 0,
-      focusZ: me?.z ?? 0,
-    });
-    const hasDarkness = ambient.darkness > 0.02;
-    if (!hasDarkness && lights.length === 0 && ambient.lightning < 0.01) {
-      // Zero-cost daytime fast path: no fullscreen redraw, hide lightmap layers completely.
+    const lightning = ambient.lightning;
+    // Clean-day fast path: lights are invisible in daylight and NEVER paint warm blobs over a clear/rainy noon.
+    const hasDarkness = ambient.darkness > 0.06;
+    if (!hasDarkness && lightning < 0.015) {
       if (this.visible) {
         this.setVisible(false);
         this.lastAmbientKey = '';
@@ -410,53 +413,106 @@ export class LightingSystem {
     }
     this.setVisible(true);
 
+    // Warm light pools fade in smoothly as dusk falls (Don't Starve lights only read once darkness is real).
+    const nightFactor = clamp((ambient.darkness - 0.06) / 0.42, 0, 1);
+    const fx = me?.x ?? 0;
+    const fz = me?.z ?? 0;
+    const lights =
+      hasDarkness && nightFactor > 0.01
+        ? collectLightSources(snap, me, {
+            lowSpec: this.lowSpec,
+            highSpec: !this.lowSpec && this.highSpec,
+            focusX: fx,
+            focusZ: fz,
+          })
+        : [];
+    const scale = this.lowSpec ? LIGHTMAP_SCALE_LOW_SPEC : LIGHTMAP_SCALE_NORMAL;
     const w = this.multiplyCanvas.width;
     const h = this.multiplyCanvas.height;
-    const scale = this.lowSpec ? LIGHTMAP_SCALE_LOW_SPEC : LIGHTMAP_SCALE_NORMAL;
-    // Clamp projected coordinates to CSS window size; all lights are in local screen space.
     const sw = window.innerWidth;
     const sh = window.innerHeight;
+    const projected = projectLights(lights, project, sw, sh, scale, snap.time);
 
-    // 1) Multiply ambient pass (compress full-screen clear/repaint only when ambient actually changes or lights exist)
-    const ambientKey = `${ambient.r},${ambient.g},${ambient.b},${ambient.lightning > 0.01 ? 'L' : ''}`;
+    // 1) Multiply ambient pass with carved warm light pools + clean stepped vignette
     mctx.globalCompositeOperation = 'source-over';
     mctx.clearRect(0, 0, w, h);
-    mctx.fillStyle = `rgb(${ambient.r},${ambient.g},${ambient.b})`;
-    mctx.fillRect(0, 0, w, h);
+    if (hasDarkness) {
+      mctx.fillStyle = `rgb(${ambient.r},${ambient.g},${ambient.b})`;
+      mctx.fillRect(0, 0, w, h);
 
-    // 2) Glow pass (warm screen-blend pools)
-    gctx.globalCompositeOperation = 'source-over';
-    gctx.clearRect(0, 0, w, h);
+      for (let i = 0; i < projected.length; i++) {
+        const l = projected[i];
+        const intensity = clamp(l.intensity * nightFactor, 0, 1.35);
+        if (intensity <= 0.02) continue;
+        const [r, g, b] = l.color;
+        // Brighten the multiply map toward near-neutral warm so scene detail stays crisp inside the pool.
+        const cr = Math.min(255, Math.round(r + (255 - r) * 0.58));
+        const cg = Math.min(255, Math.round(g + (255 - g) * 0.52));
+        const cb = Math.min(255, Math.round(b + (255 - b) * 0.5));
+        const a = clamp(0.94 * intensity, 0, 0.96);
+        const grad = mctx.createRadialGradient(l.sx, l.sy, 0, l.sx, l.sy, l.radiusPx);
+        // Quantized alpha bands -> crisp pixel-art stepped light rings (no muddy wide blur).
+        grad.addColorStop(0, `rgba(${cr},${cg},${cb},${a.toFixed(3)})`);
+        grad.addColorStop(0.2, `rgba(${cr},${cg},${Math.round(cb * 0.95)},${(a * 0.9).toFixed(3)})`);
+        grad.addColorStop(0.46, `rgba(${Math.min(255, Math.round(r + 18))},${Math.min(255, Math.round(g * 0.96))},${b},${(a * 0.64).toFixed(3)})`);
+        grad.addColorStop(0.64, `rgba(${Math.round(r * 0.86)},${Math.round(g * 0.8)},${Math.round(b * 0.74)},${(a * 0.38).toFixed(3)})`);
+        grad.addColorStop(0.8, `rgba(${Math.round(r * 0.72)},${Math.round(g * 0.62)},${Math.round(b * 0.52)},${(a * 0.17).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        mctx.fillStyle = grad;
+        mctx.beginPath();
+        mctx.arc(l.sx, l.sy, l.radiusPx, 0, Math.PI * 2);
+        mctx.fill();
+      }
 
-    const projected = projectLights(lights, project, sw, sh, scale, snap.time);
-    for (let i = 0; i < projected.length; i++) {
-      const l = projected[i];
-      const [r, g, b] = l.color;
-      const alpha = Math.min(1, 0.72 * l.intensity);
-      // Brighten ambient multiply canvas toward warm light color at source center
-      const grad = mctx.createRadialGradient(l.sx, l.sy, 0, l.sx, l.sy, l.radiusPx);
-      grad.addColorStop(0, `rgba(${Math.min(255, r + 30)},${Math.min(255, g + 24)},${Math.min(255, b + 18)},${alpha.toFixed(3)})`);
-      grad.addColorStop(0.42, `rgba(${r},${g},${b},${(alpha * 0.55).toFixed(3)})`);
-      grad.addColorStop(1, 'rgba(0,0,0,0)');
-      mctx.globalCompositeOperation = 'source-over';
-      mctx.fillStyle = grad;
-      mctx.beginPath();
-      mctx.arc(l.sx, l.sy, l.radiusPx, 0, Math.PI * 2);
-      mctx.fill();
-
-      // Screen-blend warm halo layer
-      const ga = Math.min(0.62, 0.46 * l.intensity);
-      const glow = gctx.createRadialGradient(l.sx, l.sy, 0, l.sx, l.sy, l.radiusPx * 0.85);
-      glow.addColorStop(0, `rgba(${r},${g},${b},${ga.toFixed(3)})`);
-      glow.addColorStop(0.5, `rgba(${Math.round(r * 0.85)},${Math.round(g * 0.72)},${Math.round(b * 0.5)},${(ga * 0.42).toFixed(3)})`);
-      glow.addColorStop(1, 'rgba(0,0,0,0)');
-      gctx.fillStyle = glow;
-      gctx.beginPath();
-      gctx.arc(l.sx, l.sy, l.radiusPx * 0.85, 0, Math.PI * 2);
-      gctx.fill();
+      // Don't Starve style edge vignette: darkness presses in around the player, keeping center clean.
+      const focusY = me?.floor === 1 ? 3.2 : 1.0;
+      const fp = project(fx, focusY, fz);
+      const cx = fp.visible ? fp.sx * scale : w * 0.5;
+      const cy = fp.visible ? fp.sy * scale : h * 0.5;
+      const maxR = Math.hypot(w, h) * 0.74;
+      const vig = clamp(nightFactor, 0, 1);
+      if (vig > 0.01) {
+        const vg = mctx.createRadialGradient(cx, cy, maxR * 0.4, cx, cy, maxR);
+        vg.addColorStop(0, 'rgba(3,6,14,0)');
+        vg.addColorStop(0.62, `rgba(3,6,14,${(vig * 0.24).toFixed(3)})`);
+        vg.addColorStop(0.82, `rgba(3,6,14,${(vig * 0.56).toFixed(3)})`);
+        vg.addColorStop(1, `rgba(3,6,14,${(vig * 0.88).toFixed(3)})`);
+        mctx.fillStyle = vg;
+        mctx.fillRect(0, 0, w, h);
+      }
+    } else {
+      // Lightning-only frame: neutral multiply map, flash handled on the screen layer below.
+      mctx.fillStyle = '#ffffff';
+      mctx.fillRect(0, 0, w, h);
     }
 
-    this.lastAmbientKey = ambientKey;
+    // 2) Glow pass: only a tight warm halo at night plus storm lightning flash (zero daytime haze)
+    gctx.globalCompositeOperation = 'source-over';
+    gctx.clearRect(0, 0, w, h);
+    if (lightning > 0.015) {
+      gctx.fillStyle = `rgba(204,224,255,${(lightning * 0.4).toFixed(3)})`;
+      gctx.fillRect(0, 0, w, h);
+    }
+    if (hasDarkness && nightFactor > 0.01) {
+      for (let i = 0; i < projected.length; i++) {
+        const l = projected[i];
+        const intensity = clamp(l.intensity * nightFactor, 0, 1.35);
+        if (intensity <= 0.02) continue;
+        const [r, g, b] = l.color;
+        const haloR = l.radiusPx * (0.26 + 0.07 * intensity);
+        const ga = clamp(0.16 * intensity, 0, 0.2);
+        const glow = gctx.createRadialGradient(l.sx, l.sy, 0, l.sx, l.sy, haloR);
+        glow.addColorStop(0, `rgba(${Math.min(255, r + 24)},${Math.min(255, g + 20)},${Math.min(255, b + 12)},${ga.toFixed(3)})`);
+        glow.addColorStop(0.6, `rgba(${r},${g},${b},${(ga * 0.34).toFixed(3)})`);
+        glow.addColorStop(1, 'rgba(0,0,0,0)');
+        gctx.fillStyle = glow;
+        gctx.beginPath();
+        gctx.arc(l.sx, l.sy, haloR, 0, Math.PI * 2);
+        gctx.fill();
+      }
+    }
+
+    this.lastAmbientKey = `${ambient.r},${ambient.g},${ambient.b},${lightning > 0.01 ? 'L' : ''}`;
     this.lastTod = snap.clock.timeOfDay;
   }
 
