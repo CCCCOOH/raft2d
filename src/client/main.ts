@@ -10,6 +10,15 @@ import type {
   SurfaceZone,
 } from '../shared/types';
 import { GameNetwork } from './network';
+import {
+  AccountClient,
+  fetchProfileSnapshot,
+  fetchSessionProfile,
+  logoutAccount,
+  patchAccountProfile,
+} from './auth/accountClient';
+import type { AccountProfile, AuthSession } from '../shared/account';
+import { AuthGateUI } from './ui/authGate';
 import { LocalPlayerPredictor, type PredictedLocalState } from './prediction';
 import { GameRenderer, type HoverInfo } from './render';
 import { userSettings, type UserSettings } from './settings';
@@ -29,37 +38,32 @@ import {
   type AppViewState,
 } from './ui';
 
-const PROFILE_STORAGE_KEY = 'raft2d_player_profile_v1';
+const accountClient = new AccountClient();
+let appBootstrapped = false;
+let profileSyncTimer: number | null = null;
 
 function loadSavedProfile(): { name?: string; charIndex?: number } {
-  try {
-    const raw = window.localStorage.getItem(PROFILE_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as { name?: unknown; charIndex?: unknown };
-    return {
-      name:
-        typeof parsed.name === 'string' && parsed.name.trim()
-          ? parsed.name.trim().slice(0, 10)
-          : undefined,
-      charIndex:
-        typeof parsed.charIndex === 'number' && Number.isInteger(parsed.charIndex)
-          ? parsed.charIndex
-          : undefined,
-    };
-  } catch {
-    return {};
+  const cached = accountClient.readCachedProfile(window.localStorage);
+  if (cached) {
+    return { name: cached.displayName, charIndex: cached.charIndex };
   }
+  return {};
 }
 
 function saveProfile(name: string, charIndex: number): void {
-  try {
-    window.localStorage.setItem(
-      PROFILE_STORAGE_KEY,
-      JSON.stringify({ name: name.slice(0, 10), charIndex })
-    );
-  } catch {
-    // Ignore storage quota / privacy errors
+  const current = accountClient.profile;
+  if (current) {
+    accountClient.hydrateProfile(window.localStorage, {
+      ...current,
+      displayName: name.slice(0, 12),
+      charIndex,
+    });
   }
+  if (profileSyncTimer !== null) window.clearTimeout(profileSyncTimer);
+  profileSyncTimer = window.setTimeout(() => {
+    profileSyncTimer = null;
+    void syncProfileToServer(name, charIndex);
+  }, 350);
 }
 
 function readUrlRoomCode(): string {
@@ -183,11 +187,8 @@ const roomChat = new RoomChatUI({
 });
 
 const network = new GameNetwork({
-  onWelcome: ({ playerId, playerToken, roomCode, worldName, lastSavedAt, debugAllowed, chatHistory, roomInfo }) => {
+  onWelcome: ({ playerId, roomCode, worldName, lastSavedAt, debugAllowed, chatHistory, roomInfo }) => {
     network.playerId = playerId;
-    if (playerToken) {
-      titleScreen.setIdentityReady(playerToken);
-    }
     predictor.reset();
     lastTrackedSurface = null;
     lastTrackedInWater = null;
@@ -274,6 +275,12 @@ const network = new GameNetwork({
       message: '已多次尝试重连均未成功。房间可能已关闭或网络异常，你的云存档已在服务端安全保留。',
       allowRetry: false,
     });
+  },
+  onProfileSync: (profile: AccountProfile) => {
+    handleProfileSyncFromServer(profile);
+  },
+  onAuthRequired: (code: string, message: string) => {
+    handleAuthLost(code, message);
   },
   onError: (msg, code, roomId) => {
     const failedJoin = pendingJoin;
@@ -409,6 +416,10 @@ function openLobbyView(
   bannerError?: string,
   extra?: { openCreateMode?: 'new' | 'continue'; returnToTitleOnCreateClose?: boolean }
 ): void {
+  if (!accountClient.session) {
+    authGate.open('login');
+    return;
+  }
   stopPlayerMovement();
   ui.closeAllModals();
   extPanels.closeAll();
@@ -551,9 +562,10 @@ const ui = new GameUI(
       saveProfile(name, charIndex);
       serverBrowser.syncProfile(name, charIndex);
       titleScreen.syncProfile(name, charIndex);
-      void network.ensureIdentity(name, charIndex);
       if (network.connected && network.roomCode) {
         network.updateProfile(name, charIndex);
+      } else {
+        void syncProfileToServer(name, charIndex);
       }
     },
     onSelectHotbar: (idx) => selectHotbar(idx),
@@ -735,7 +747,10 @@ const titleScreen = new TitleScreenUI(
       saveProfile(name, charIndex);
       ui.setProfile(name, charIndex);
       serverBrowser.syncProfile(name, charIndex);
-      void network.ensureIdentity(name, charIndex);
+      void syncProfileToServer(name, charIndex);
+    },
+    onSwitchAccount: () => {
+      void handleSwitchAccount();
     },
   },
   initialName,
@@ -767,9 +782,10 @@ const serverBrowser = new ServerBrowserUI(
       saveProfile(name, charIndex);
       ui.setProfile(name, charIndex);
       titleScreen.syncProfile(name, charIndex);
-      void network.ensureIdentity(name, charIndex);
       if (network.connected && network.roomCode) {
         network.updateProfile(name, charIndex);
+      } else {
+        void syncProfileToServer(name, charIndex);
       }
     },
     onReturnToCurrentRoom: () => {
@@ -811,18 +827,146 @@ function applyUserSettings(s: UserSettings): void {
 applyUserSettings(userSettings.get());
 const unsubUserSettings = userSettings.subscribe(applyUserSettings);
 
-async function bootstrapEntry(): Promise<void> {
-  network.ensureConnected();
-  const idRes = await network.ensureIdentity(initialName, initialChar);
-  if (idRes.ok) {
-    titleScreen.setIdentityReady(idRes.identity.token);
+function applyProfileToClientUI(profile: AccountProfile): void {
+  const name = profile.displayName;
+  const charIndex = profile.charIndex;
+  ui.setProfile(name, charIndex);
+  titleScreen.syncProfile(name, charIndex);
+  serverBrowser.syncProfile(name, charIndex);
+  titleScreen.setAccount(profile);
+}
+
+function handleProfileSyncFromServer(profile: AccountProfile): void {
+  if (!accountClient.handleProfileSync(profile)) return;
+  accountClient.hydrateProfile(window.localStorage, profile);
+  applyProfileToClientUI(profile);
+}
+
+async function hydrateProfileFromServer(): Promise<AccountProfile | null> {
+  const token = accountClient.getToken();
+  if (!token) return null;
+  const snapshot = await fetchProfileSnapshot(token);
+  if (!snapshot.ok) {
+    if (snapshot.code === 'SESSION_INVALID' || snapshot.code === 'AUTH_REQUIRED') {
+      handleAuthLost(snapshot.code, snapshot.error);
+    }
+    return null;
   }
+  accountClient.hydrateProfile(window.localStorage, snapshot.profile);
+  applyProfileToClientUI(snapshot.profile);
+  return snapshot.profile;
+}
+
+async function syncProfileToServer(name: string, charIndex: number): Promise<void> {
+  const token = accountClient.getToken();
+  if (!token) return;
+  const res = await patchAccountProfile(token, {
+    displayName: name,
+    charIndex,
+    version: accountClient.profile?.version,
+  });
+  if (res.ok) {
+    handleProfileSyncFromServer(res.profile);
+    return;
+  }
+  if (res.code === 'PROFILE_VERSION_CONFLICT' && res.profile) {
+    handleProfileSyncFromServer(res.profile);
+    return;
+  }
+  if (res.code === 'SESSION_INVALID' || res.code === 'AUTH_REQUIRED') {
+    handleAuthLost(res.code, res.error);
+  }
+}
+
+function handleAuthLost(code: string, message: string): void {
+  stopPlayerMovement();
+  const knownEmail = accountClient.profile?.email ?? '';
+  accountClient.clearSession(window.localStorage);
+  network.clearSessionToken();
+  serverBrowser.resetAccountCache();
+  cachedCloudWorlds = [];
+  clearLocalSessionState();
+  clearUrlRoomCode();
+  titleScreen.close();
+  serverBrowser.close();
+  pauseMenu.close();
+  extPanels.hideAll();
+  roomChat.setVisible(false);
+  ui.setLobbyHidden(true);
+  ui.setHudHidden(true);
+  titleScreen.setAccount(null);
+  appBootstrapped = false;
+  authGate.open(code === 'EMAIL_NOT_VERIFIED' ? 'verify' : 'login', knownEmail);
+  ui.showToast(message, 'error');
+}
+
+async function handleSwitchAccount(): Promise<void> {
+  stopPlayerMovement();
+  if (network.roomCode) {
+    await network.saveAndLeave();
+  }
+  const token = accountClient.getToken();
+  if (token) await logoutAccount(token);
+  accountClient.clearSession(window.localStorage);
+  network.clearSessionToken();
+  serverBrowser.resetAccountCache();
+  cachedCloudWorlds = [];
+  clearLocalSessionState();
+  clearUrlRoomCode();
+  titleScreen.close();
+  serverBrowser.close();
+  pauseMenu.close();
+  extPanels.hideAll();
+  roomChat.setVisible(false);
+  ui.setLobbyHidden(true);
+  ui.setHudHidden(true);
+  titleScreen.setAccount(null);
+  appBootstrapped = false;
+  authGate.open('login');
+}
+
+async function handleAuthenticated(
+  session: AuthSession,
+  profile: AccountProfile,
+  switchedHint: boolean
+): Promise<void> {
+  const activeBefore = accountClient.getActiveUserId();
+  const didSwitch = activeBefore !== null && activeBefore !== profile.userId;
+  if (didSwitch || switchedHint) {
+    stopPlayerMovement();
+    if (network.roomCode) {
+      await network.saveAndLeave();
+    }
+    accountClient.clearAccountCache(window.localStorage);
+    serverBrowser.resetAccountCache();
+    cachedCloudWorlds = [];
+    clearLocalSessionState();
+    clearUrlRoomCode();
+    titleScreen.close();
+    serverBrowser.close();
+    pauseMenu.close();
+    extPanels.hideAll();
+    roomChat.setVisible(false);
+    ui.setLobbyHidden(true);
+    ui.setHudHidden(true);
+  }
+  accountClient.applySession(session, window.localStorage);
+  network.setSessionToken(session.token);
+  applyProfileToClientUI(profile);
+  await continueAfterAuth();
+}
+
+async function continueAfterAuth(): Promise<void> {
+  network.ensureConnected();
+  await hydrateProfileFromServer();
   void refreshCloudWorldsForUI();
 
-  if (!initialUrlRoom) {
+  if (!initialUrlRoom || appBootstrapped) {
+    appBootstrapped = true;
     openTitleView();
     return;
   }
+  appBootstrapped = true;
 
   // Direct ?room=XXXX compatibility: inspect room before connecting
   const lookup = await network.fetchRoom(initialUrlRoom);
@@ -844,7 +988,6 @@ async function bootstrapEntry(): Promise<void> {
       serverBrowser.openPasswordPrompt(room);
       return;
     }
-    // Public active room -> join into room lobby card (preserving #lobby-start-btn)
     appView = 'playing';
     inLobbyModal = true;
     ui.setRoomInfo(room);
@@ -861,7 +1004,7 @@ async function bootstrapEntry(): Promise<void> {
     return;
   }
 
-  // Direct ?room=XXXX not active yet -> preserve legacy direct-link create/join compatibility
+  // Direct ?room=XXXX not active yet -> preserve direct-link create/join compatibility
   appView = 'playing';
   inLobbyModal = true;
   ui.setRoomCode(initialUrlRoom);
@@ -874,6 +1017,29 @@ async function bootstrapEntry(): Promise<void> {
   network.connectAndJoin(initialUrlRoom, prof.name, prof.charIndex, false, undefined, {
     createIfMissing: true,
   });
+}
+
+const authGate = new AuthGateUI({
+  onAuthenticated: async (session, profile, switched) => {
+    await handleAuthenticated(session, profile, switched);
+  },
+});
+
+async function bootstrapEntry(): Promise<void> {
+  const stored = accountClient.loadSession(window.localStorage);
+  if (stored) {
+    const alive = await fetchSessionProfile(stored.token);
+    if (alive.ok) {
+      accountClient.hydrateProfile(window.localStorage, alive.profile);
+      network.setSessionToken(stored.token);
+      applyProfileToClientUI(alive.profile);
+      await continueAfterAuth();
+      return;
+    }
+    accountClient.clearSession(window.localStorage);
+    network.clearSessionToken();
+  }
+  authGate.open('login');
 }
 
 void bootstrapEntry();

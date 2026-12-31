@@ -30,3 +30,6 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Local relational database files (accounts / profiles / matches)
+data/**/*.sqlite*

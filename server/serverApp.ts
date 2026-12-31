@@ -10,7 +10,6 @@ import {
   ROOM_IDLE_TIMEOUT_MS,
   TICK_RATE,
   defaultWorldName,
-  sanitizePlayerToken,
   sanitizeRoomCode,
   sanitizeWorldId,
 } from '../src/shared/constants.js';
@@ -26,12 +25,26 @@ import type {
 } from '../src/shared/types.js';
 import { CloudSaveStore, generateWorldId } from './cloudSaveStore.js';
 import { RoomRegistry, type ManagedRoom } from './roomRegistry.js';
+import { openDatabase, type Db } from './db/database.js';
+import { AccountService, profilePatchFromInput } from './auth/accountService.js';
+import { AccountStore } from './accountStore.js';
+import { resolveMailerFromEnv, type Mailer } from './mailer.js';
+import {
+  accountStorageKey,
+  sanitizeCharIndex,
+  sanitizeDisplayName,
+} from '../src/shared/account.js';
+import type { AccountProfile, AuthErrorCode } from '../src/shared/account.js';
+import { phaseToRoomStatus } from '../src/shared/rooms.js';
 
 export interface ClientConn {
   id: string;
   ws: WebSocket;
   roomCode: string | null;
   playerToken: string | null;
+  userId: number | null;
+  accountKey: string | null;
+  authToken: string | null;
   alive: boolean;
   lastChatAt: number;
 }
@@ -52,6 +65,17 @@ export interface RaftServerOptions {
   lowSpecMode?: boolean;
   broadcastEvery?: number;
   wsDeflate?: boolean;
+  databasePath?: string;
+  mailer?: Mailer;
+  codeTtlMs?: number;
+  resendCooldownMs?: number;
+  maxCodeAttempts?: number;
+  authRateLimitWindowMs?: number;
+  codeSendLimit?: number;
+  ipRateLimit?: number;
+  loginMaxFailures?: number;
+  loginLockMs?: number;
+  sessionTtlMs?: number;
 }
 
 export interface RaftServerInstance {
@@ -59,6 +83,9 @@ export interface RaftServerInstance {
   wss: WebSocketServer;
   registry: RoomRegistry<ClientConn>;
   cloudStore: CloudSaveStore;
+  db: Db;
+  accounts: AccountService;
+  accountStore: AccountStore;
   start: () => Promise<{ port: number }>;
   close: () => Promise<void>;
 }
@@ -146,12 +173,59 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(JSON.stringify(body));
 }
 
-function extractRequestToken(req: http.IncomingMessage, reqUrl: URL, bodyToken?: unknown): string {
-  const headerVal = req.headers['x-player-token'];
-  const fromHeader = Array.isArray(headerVal) ? headerVal[0] : headerVal;
-  const fromQuery = reqUrl.searchParams.get('token') ?? '';
-  const raw = typeof bodyToken === 'string' && bodyToken ? bodyToken : fromHeader || fromQuery;
-  return sanitizePlayerToken(raw || '');
+const SESSION_TOKEN_RE = /^st_[A-Za-z0-9_-]{20,128}$/;
+
+function cleanSessionToken(raw: unknown): string {
+  const token = String(raw ?? '').trim();
+  return SESSION_TOKEN_RE.test(token) ? token : '';
+}
+
+function headerValue(req: http.IncomingMessage, name: string): string {
+  const val = req.headers[name];
+  return Array.isArray(val) ? String(val[0] ?? '') : String(val ?? '');
+}
+
+function extractSessionToken(
+  req: http.IncomingMessage,
+  reqUrl: URL,
+  bodyToken?: unknown
+): string {
+  const authHeader = headerValue(req, 'authorization').trim();
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    const token = cleanSessionToken(authHeader.slice(7));
+    if (token) return token;
+  }
+  const fromSessionHeader = cleanSessionToken(headerValue(req, 'x-session-token'));
+  if (fromSessionHeader) return fromSessionHeader;
+  const fromPlayerHeader = cleanSessionToken(headerValue(req, 'x-player-token'));
+  if (fromPlayerHeader) return fromPlayerHeader;
+  const fromBody = cleanSessionToken(bodyToken);
+  if (fromBody) return fromBody;
+  return cleanSessionToken(reqUrl.searchParams.get('token') ?? '');
+}
+
+function extractSocketToken(req: http.IncomingMessage): string {
+  const rawUrl = req.url || '/ws';
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    const fromQuery = cleanSessionToken(parsed.searchParams.get('token') ?? '');
+    if (fromQuery) return fromQuery;
+  } catch {
+    // ignore malformed URL
+  }
+  const authHeader = headerValue(req, 'authorization').trim();
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    const token = cleanSessionToken(authHeader.slice(7));
+    if (token) return token;
+  }
+  const fromSession = cleanSessionToken(headerValue(req, 'x-session-token'));
+  if (fromSession) return fromSession;
+  return '';
+}
+
+function requestIp(req: http.IncomingMessage): string {
+  const forwarded = headerValue(req, 'x-forwarded-for').split(',')[0]?.trim();
+  return forwarded || req.socket.remoteAddress || 'local';
 }
 
 export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstance {
@@ -186,6 +260,253 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     enabled: ENABLE_DISK_SAVES,
     maxBackups: 2,
   });
+
+  const DB_PATH =
+    opts.databasePath ??
+    process.env.DATABASE_PATH ??
+    (ENABLE_DISK_SAVES ? path.join(SAVE_DIR, 'raft2d.sqlite') : ':memory:');
+  const db = openDatabase({ path: DB_PATH });
+  const mailerResolution = opts.mailer
+    ? { mailer: opts.mailer, reason: '使用注入的邮件发送器' }
+    : resolveMailerFromEnv(process.env);
+  const accounts = new AccountService({
+    db,
+    mailer: mailerResolution.mailer,
+    mailerReason: mailerResolution.reason,
+    codeTtlMs: opts.codeTtlMs,
+    resendCooldownMs: opts.resendCooldownMs,
+    maxCodeAttempts: opts.maxCodeAttempts,
+    codeSendLimit: opts.codeSendLimit,
+    rateLimitWindowMs: opts.authRateLimitWindowMs,
+    ipRateLimit: opts.ipRateLimit,
+    loginMaxFailures: opts.loginMaxFailures,
+    loginLockMs: opts.loginLockMs,
+    sessionTtlMs: opts.sessionTtlMs,
+  });
+  const accountStore = new AccountStore(db);
+  const userConnections = new Map<number, Set<ClientConn>>();
+
+  function registerUserConnection(conn: ClientConn): void {
+    if (conn.userId === null) return;
+    let set = userConnections.get(conn.userId);
+    if (!set) {
+      set = new Set();
+      userConnections.set(conn.userId, set);
+    }
+    set.add(conn);
+  }
+
+  function unregisterUserConnection(conn: ClientConn): void {
+    if (conn.userId === null) return;
+    const set = userConnections.get(conn.userId);
+    if (!set) return;
+    set.delete(conn);
+    if (set.size === 0) userConnections.delete(conn.userId);
+  }
+
+  function notifyProfileSync(userId: number, profile: AccountProfile): void {
+    const set = userConnections.get(userId);
+    if (!set) return;
+    const payload = JSON.stringify({ type: 'profileSync', profile } satisfies ServerMessage);
+    for (const conn of set) {
+      if (conn.ws.readyState === WebSocket.OPEN) {
+        conn.ws.send(payload);
+      }
+    }
+  }
+
+  function authFailure(
+    res: http.ServerResponse,
+    status: number,
+    code: AuthErrorCode,
+    error: string,
+    extra?: Record<string, unknown>
+  ): void {
+    sendJson(res, status, { ok: false, code, error, ...(extra ?? {}) });
+  }
+
+  function requireVerifiedRequest(
+    req: http.IncomingMessage,
+    reqUrl: URL,
+    res: http.ServerResponse,
+    bodyToken?: unknown
+  ): { userId: number; accountKey: string; profile: AccountProfile; token: string } | null {
+    const token = extractSessionToken(req, reqUrl, bodyToken);
+    if (!token) {
+      authFailure(res, 401, 'AUTH_REQUIRED', '请先登录已完成邮箱验证的账号');
+      return null;
+    }
+    const resolution = accounts.resolveToken(token);
+    if (resolution.state === 'unverified') {
+      authFailure(res, 403, 'EMAIL_NOT_VERIFIED', '邮箱尚未验证，请先完成邮箱验证码校验');
+      return null;
+    }
+    if (resolution.state !== 'ok') {
+      authFailure(res, 401, 'SESSION_INVALID', '登录状态已失效，请重新登录');
+      return null;
+    }
+    return {
+      userId: resolution.userId,
+      accountKey: accountStorageKey(resolution.userId),
+      profile: resolution.profile,
+      token,
+    };
+  }
+
+  function persistRoom(room: Room, now = Date.now()): void {
+    const hostUserId = Number(room.hostUserId);
+    if (!Number.isInteger(hostUserId) || hostUserId <= 0) return;
+    try {
+      accountStore.saveRoom({
+        code: room.code,
+        worldId: room.worldId,
+        worldName: room.worldName,
+        title: room.title,
+        description: room.description,
+        passwordHash: room.passwordHash,
+        maxPlayers: room.maxPlayers,
+        difficulty: room.sim.difficulty,
+        hostUserId,
+        status: phaseToRoomStatus(room.sim.phase),
+        day: Math.max(1, room.sim.clock.day),
+        createdAt: room.createdAt,
+        updatedAt: now,
+      });
+    } catch (err) {
+      console.error(`[AccountStore] Failed to persist room ${room.code}:`, err);
+    }
+  }
+
+  function persistRoomProgress(room: Room, now = Date.now()): void {
+    const hostUserId = Number(room.hostUserId);
+    if (!Number.isInteger(hostUserId) || hostUserId <= 0) return;
+    try {
+      accountStore.updateRoomState(room.code, {
+        status: phaseToRoomStatus(room.sim.phase),
+        day: Math.max(1, room.sim.clock.day),
+        worldName: room.worldName,
+        title: room.title,
+        updatedAt: now,
+      });
+    } catch (err) {
+      console.error(`[AccountStore] Failed to update room ${room.code}:`, err);
+    }
+  }
+
+  function pickSeatIndex(room: Room, userId: number): number {
+    try {
+      const members = accountStore.listRoomMembers(room.code);
+      const used = new Set<number>();
+      for (const m of members) {
+        if (m.userId !== userId) used.add(m.seatIndex);
+      }
+      for (let i = 0; i < room.maxPlayers; i++) {
+        if (!used.has(i)) return i;
+      }
+      return members.length % Math.max(1, room.maxPlayers);
+    } catch {
+      return 0;
+    }
+  }
+
+  function persistRoomMember(
+    room: Room,
+    userId: number | null,
+    name: string,
+    charIndex: number,
+    connected: boolean,
+    now = Date.now()
+  ): void {
+    if (userId === null || !Number.isInteger(userId) || userId <= 0) return;
+    let existing: ReturnType<AccountStore['findRoomMember']> = null;
+    try {
+      existing = accountStore.findRoomMember(room.code, userId);
+    } catch {
+      existing = null;
+    }
+    const seatIndex = existing ? existing.seatIndex : pickSeatIndex(room, userId);
+    const isHost = room.hostUserId === String(userId);
+    try {
+      accountStore.upsertRoomMember({
+        roomCode: room.code,
+        userId,
+        seatIndex,
+        charIndex,
+        displayName: name,
+        isHost,
+        connected,
+        now,
+      });
+    } catch (err) {
+      console.error(`[AccountStore] Failed to persist member ${userId} in room ${room.code}:`, err);
+    }
+  }
+
+  function closeRoomRecord(room: Room): void {
+    const hostUserId = Number(room.hostUserId);
+    if (!Number.isInteger(hostUserId) || hostUserId <= 0) return;
+    try {
+      persistRoom(room, Date.now());
+      accountStore.closeRoom(room.code, Date.now());
+    } catch (err) {
+      console.error(`[AccountStore] Failed to close room ${room.code}:`, err);
+    }
+  }
+
+  function settleRoomMatch(room: Room, now: number): void {
+    if (room.matchSettled) return;
+    room.matchSettled = true;
+    const outcome: 'gameover' | 'victory' = room.sim.phase === 'victory' ? 'victory' : 'gameover';
+    const participants: Array<{
+      userId: string;
+      displayName: string;
+      charIndex: number;
+      won: boolean;
+      dayReached: number;
+      survivedSec: number;
+    }> = [];
+    const seen = new Set<number>();
+    for (const [clientId, client] of room.clients.entries()) {
+      const conn = client as unknown as ClientConn;
+      if (conn.userId === null || conn.userId === undefined || seen.has(conn.userId)) continue;
+      seen.add(conn.userId);
+      const player = room.sim.players.get(clientId);
+      const profile = accounts.loadProfile(conn.userId);
+      participants.push({
+        userId: String(conn.userId),
+        displayName: player?.name || profile?.displayName || '幸存者',
+        charIndex: player?.charIndex ?? profile?.charIndex ?? 0,
+        won: outcome === 'victory',
+        dayReached: Math.max(1, room.sim.clock.day),
+        survivedSec: Math.max(1, Math.round((now - room.startedAt) / 1000)),
+      });
+    }
+    if (participants.length === 0) return;
+    try {
+      const settled = accountStore.settleMatch(
+        {
+          roomCode: room.code,
+          worldId: room.worldId,
+          worldName: room.worldName,
+          difficulty: room.sim.difficulty,
+          outcome,
+          dayReached: Math.max(1, room.sim.clock.day),
+          durationSec: Math.max(1, Math.round((now - room.startedAt) / 1000)),
+          startedAt: room.startedAt,
+          endedAt: now,
+          participants,
+        },
+        now
+      );
+      for (const profile of settled.profiles) {
+        notifyProfileSync(Number(profile.userId), profile);
+      }
+    } catch (err) {
+      room.matchSettled = false;
+      console.error(`[AccountStore] Failed to settle match for room ${room.code}:`, err);
+    }
+    persistRoomProgress(room, now);
+  }
 
   const gzipAssetCache = new Map<string, { mtimeMs: number; buf: Buffer }>();
 
@@ -295,7 +616,10 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     idleTimeoutMs: ROOM_IDLE_MS,
     loadDiskSave: (code) => cloudStore.tryLoadLegacyRoomSave(code),
     onBeforePrune: (room) => {
-      saveRoomToDiskSync(room as unknown as Room);
+      const managed = room as unknown as Room;
+      saveRoomToDiskSync(managed);
+      persistRoomProgress(managed, Date.now());
+      closeRoomRecord(managed);
     },
   });
 
@@ -373,9 +697,17 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     if (!conn.roomCode) return {};
     const prevCode = conn.roomCode;
     conn.roomCode = null;
-    const res = registry.detachClient(prevCode, conn.id, Date.now());
+    const now = Date.now();
+    const res = registry.detachClient(prevCode, conn.id, now);
     if (!res) return {};
     const { room, leavingName, leavingPlayerSave } = res;
+    if (conn.userId !== null) {
+      try {
+        accountStore.setMemberConnected(room.code, conn.userId, false, now);
+      } catch (err) {
+        console.error(`[AccountStore] Failed to mark member detached:`, err);
+      }
+    }
 
     if (!optsRemove?.silent && leavingName && room.clients.size > 0) {
       broadcastChat(room, {
@@ -435,41 +767,210 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       return;
     }
 
-    // Player Identity Token Issuance & Profile Sync (Zero-friction cloud save auth)
-    if (reqUrl.pathname === '/api/identity' && method === 'POST') {
+    // Account Authentication & Email Verification API
+    if (reqUrl.pathname === '/api/auth/register' && method === 'POST') {
       try {
         const body = (await readJsonBody(req)) as {
-          token?: string;
-          name?: string;
-          charIndex?: number;
+          email?: string;
+          password?: string;
+          displayName?: string;
         };
-        const reqToken = extractRequestToken(req, reqUrl, body?.token);
-        const profile = cloudStore.resolveOrCreateIdentity(
-          reqToken || undefined,
-          body?.name,
-          body?.charIndex,
-          Date.now()
-        );
-        sendJson(res, 200, { ok: true, identity: profile });
+        const result = await accounts.register({
+          email: String(body?.email ?? ''),
+          password: String(body?.password ?? ''),
+          displayName: String(body?.displayName ?? ''),
+          ip: requestIp(req),
+        });
+        if (!result.ok) {
+          authFailure(res, result.status, result.code, result.error, {
+            retryAfterMs: result.retryAfterMs,
+          });
+          return;
+        }
+        sendJson(res, 201, {
+          ok: true,
+          requiresVerification: true,
+          email: result.email,
+          expiresAt: result.expiresAt,
+        });
       } catch {
-        sendJson(res, 400, { ok: false, code: 'INVALID_ROOM_CONFIG', error: '身份请求格式无效' });
+        authFailure(res, 400, 'INVALID_REQUEST', '注册请求格式无效');
       }
       return;
     }
 
-    // Cloud World Slots REST API
-    if (reqUrl.pathname === '/api/worlds' && method === 'GET') {
-      const token = extractRequestToken(req, reqUrl);
-      if (!token) {
-        sendJson(res, 400, {
-          ok: false,
-          code: 'INVALID_PLAYER_TOKEN',
-          error: '缺少有效的玩家身份令牌',
+    if (reqUrl.pathname === '/api/auth/verify-email' && method === 'POST') {
+      try {
+        const body = (await readJsonBody(req)) as { email?: string; code?: string };
+        const result = accounts.verifyEmail({
+          email: String(body?.email ?? ''),
+          code: String(body?.code ?? ''),
+          ip: requestIp(req),
+          userAgent: headerValue(req, 'user-agent'),
         });
+        if (!result.ok) {
+          authFailure(res, result.status, result.code, result.error, {
+            retryAfterMs: result.retryAfterMs,
+            attemptsRemaining: result.attemptsRemaining,
+          });
+          return;
+        }
+        const accountKey = accountStorageKey(result.profile.userId);
+        cloudStore.resolveOrCreateIdentity(
+          accountKey,
+          result.profile.displayName,
+          result.profile.charIndex,
+          Date.now()
+        );
+        sendJson(res, 200, { ok: true, session: result.session, profile: result.profile });
+      } catch {
+        authFailure(res, 400, 'INVALID_REQUEST', '邮箱验证请求格式无效');
+      }
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/auth/resend-code' && method === 'POST') {
+      try {
+        const body = (await readJsonBody(req)) as { email?: string };
+        const result = await accounts.resendVerification({
+          email: String(body?.email ?? ''),
+          ip: requestIp(req),
+        });
+        if (!result.ok) {
+          authFailure(res, result.status, result.code, result.error, {
+            retryAfterMs: result.retryAfterMs,
+          });
+          return;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          requiresVerification: true,
+          email: result.email,
+          expiresAt: result.expiresAt,
+        });
+      } catch {
+        authFailure(res, 400, 'INVALID_REQUEST', '验证码重发请求格式无效');
+      }
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/auth/login' && method === 'POST') {
+      try {
+        const body = (await readJsonBody(req)) as { email?: string; password?: string };
+        const result = accounts.login({
+          email: String(body?.email ?? ''),
+          password: String(body?.password ?? ''),
+          ip: requestIp(req),
+          userAgent: headerValue(req, 'user-agent'),
+        });
+        if (!result.ok) {
+          authFailure(res, result.status, result.code, result.error, {
+            retryAfterMs: result.retryAfterMs,
+          });
+          return;
+        }
+        const accountKey = accountStorageKey(result.profile.userId);
+        cloudStore.resolveOrCreateIdentity(
+          accountKey,
+          result.profile.displayName,
+          result.profile.charIndex,
+          Date.now()
+        );
+        sendJson(res, 200, { ok: true, session: result.session, profile: result.profile });
+      } catch {
+        authFailure(res, 400, 'INVALID_REQUEST', '登录请求格式无效');
+      }
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/auth/logout' && method === 'POST') {
+      const token = extractSessionToken(req, reqUrl);
+      if (token) accounts.logout(token);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (
+      (reqUrl.pathname === '/api/auth/session' || reqUrl.pathname === '/api/auth/me') &&
+      method === 'GET'
+    ) {
+      const token = extractSessionToken(req, reqUrl);
+      if (!token) {
+        authFailure(res, 401, 'AUTH_REQUIRED', '请先登录账号');
         return;
       }
+      const resolution = accounts.resolveToken(token);
+      if (resolution.state === 'unverified') {
+        authFailure(res, 403, 'EMAIL_NOT_VERIFIED', '邮箱尚未验证，请先完成邮箱验证码校验');
+        return;
+      }
+      if (resolution.state !== 'ok') {
+        authFailure(res, 401, 'SESSION_INVALID', '登录状态已失效，请重新登录');
+        return;
+      }
+      sendJson(res, 200, { ok: true, profile: resolution.profile });
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/profile' && method === 'GET') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      const history = accountStore.listMatchHistory(auth.userId, 20).map((m) => ({
+        id: m.id,
+        roomCode: m.roomCode,
+        worldId: m.worldId,
+        worldName: m.worldName,
+        difficulty: m.difficulty,
+        outcome: m.outcome,
+        dayReached: m.dayReached,
+        durationSec: m.durationSec,
+        endedAt: m.endedAt,
+      }));
+      sendJson(res, 200, { ok: true, profile: auth.profile, matchHistory: history });
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/profile' && method === 'PATCH') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      try {
+        const body = (await readJsonBody(req)) as {
+          displayName?: string;
+          charIndex?: number;
+          version?: number;
+        };
+        const patch = profilePatchFromInput(body, auth.profile);
+        const expectedVersion =
+          typeof body?.version === 'number' && Number.isFinite(body.version)
+            ? Math.floor(body.version)
+            : undefined;
+        const updated = accountStore.updateProfile(auth.userId, patch, expectedVersion, Date.now());
+        if (!updated.ok) {
+          authFailure(res, 409, 'PROFILE_VERSION_CONFLICT', '档案已在其他设备更新，请刷新后重试', {
+            profile: updated.profile,
+          });
+          return;
+        }
+        cloudStore.resolveOrCreateIdentity(
+          auth.accountKey,
+          updated.profile.displayName,
+          updated.profile.charIndex,
+          Date.now()
+        );
+        notifyProfileSync(auth.userId, updated.profile);
+        sendJson(res, 200, { ok: true, profile: updated.profile });
+      } catch {
+        authFailure(res, 400, 'INVALID_REQUEST', '档案更新请求格式无效');
+      }
+      return;
+    }
+
+    // Cloud World Slots REST API (account-bound)
+    if (reqUrl.pathname === '/api/worlds' && method === 'GET') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
       const activeMap = registry.getActiveWorldRoomMap(Date.now());
-      const worlds = cloudStore.listWorldsForOwner(token, activeMap);
+      const worlds = cloudStore.listWorldsForOwner(auth.accountKey, activeMap);
       sendJson(res, 200, { ok: true, worlds, serverTime: Date.now() });
       return;
     }
@@ -477,15 +978,9 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     if (reqUrl.pathname.startsWith('/api/worlds/') && method === 'PATCH') {
       const rawWorldId = decodeURIComponent(reqUrl.pathname.slice('/api/worlds/'.length));
       const worldId = sanitizeWorldId(rawWorldId);
-      const token = extractRequestToken(req, reqUrl);
-      if (!token) {
-        sendJson(res, 400, {
-          ok: false,
-          code: 'INVALID_PLAYER_TOKEN',
-          error: '缺少有效的玩家身份令牌',
-        });
-        return;
-      }
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      const token = auth.accountKey;
       try {
         const body = (await readJsonBody(req)) as { name?: string };
         const renamed = cloudStore.renameWorld(worldId, token, body?.name ?? '', Date.now());
@@ -503,6 +998,7 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
         if (activeRoom) {
           activeRoom.worldName = renamed.meta.name;
           activeRoom.updatedAt = Date.now();
+          persistRoomProgress(activeRoom, Date.now());
           broadcastRoomInfo(activeRoom);
         }
         const activeMap = registry.getActiveWorldRoomMap(Date.now());
@@ -519,15 +1015,9 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     if (reqUrl.pathname.startsWith('/api/worlds/') && method === 'DELETE') {
       const rawWorldId = decodeURIComponent(reqUrl.pathname.slice('/api/worlds/'.length));
       const worldId = sanitizeWorldId(rawWorldId);
-      const token = extractRequestToken(req, reqUrl);
-      if (!token) {
-        sendJson(res, 400, {
-          ok: false,
-          code: 'INVALID_PLAYER_TOKEN',
-          error: '缺少有效的玩家身份令牌',
-        });
-        return;
-      }
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      const token = auth.accountKey;
       const activeRoom = registry.findRoomByWorldId(worldId, Date.now());
       if (activeRoom) {
         if (activeRoom.clients.size > 0) {
@@ -551,8 +1041,10 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       return;
     }
 
-    // Room Browser REST API (authoritative, never exposes passwords)
+    // Room Browser REST API (authoritative, never exposes passwords; verified accounts only)
     if (reqUrl.pathname === '/api/rooms' && method === 'GET') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
       const q = reqUrl.searchParams.get('q') || undefined;
       const hideFull =
         reqUrl.searchParams.get('hideFull') === '1' ||
@@ -566,13 +1058,18 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     }
 
     if (reqUrl.pathname === '/api/rooms' && method === 'POST') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
       try {
         const body = (await readJsonBody(req)) as CreateRoomRequest;
-        const reqToken = extractRequestToken(req, reqUrl, body?.playerToken);
         const now = Date.now();
-        const identity = reqToken
-          ? cloudStore.resolveOrCreateIdentity(reqToken, body?.hostName, undefined, now)
-          : null;
+        const hostName = sanitizeDisplayName(body?.hostName, auth.profile.displayName);
+        const identity = cloudStore.resolveOrCreateIdentity(
+          auth.accountKey,
+          hostName,
+          auth.profile.charIndex,
+          now
+        );
 
         if (body?.worldId) {
           const safeWorldId = sanitizeWorldId(body.worldId);
@@ -597,6 +1094,7 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
           const created = registry.createRoom(
             {
               ...body,
+              hostName,
               difficulty: loaded.payload.difficulty,
               playerToken: identity.token,
               startImmediately: body.startImmediately ?? true,
@@ -606,6 +1104,7 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
               worldId: loaded.meta.worldId,
               worldName: loaded.meta.name,
               ownerToken: loaded.meta.ownerToken,
+              hostUserId: String(auth.userId),
               savePayload: loaded.payload,
             }
           );
@@ -624,6 +1123,8 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
             return;
           }
 
+          persistRoom(created.room, now);
+          persistRoomMember(created.room, auth.userId, hostName, auth.profile.charIndex, false, now);
           sendJson(res, 201, {
             ok: true,
             room: created.summary,
@@ -632,22 +1133,24 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
           return;
         }
 
-        // Creating a brand-new world
+        // Creating a brand-new world (owned by the authenticated account)
         const newWorldId = generateWorldId();
-        const ownerToken = identity?.token || '';
+        const ownerToken = identity.token;
         const desiredWorldName =
           (body?.worldName || body?.title || '').trim() ||
-          defaultWorldName(body?.hostName, body?.roomId);
+          defaultWorldName(hostName, body?.roomId);
         const created = registry.createRoom(
           {
             ...body,
-            playerToken: ownerToken || undefined,
+            hostName,
+            playerToken: ownerToken,
           },
           now,
           {
             worldId: newWorldId,
             worldName: desiredWorldName,
             ownerToken,
+            hostUserId: String(auth.userId),
           }
         );
 
@@ -657,17 +1160,17 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
           return;
         }
 
-        if (ownerToken) {
-          cloudStore.createWorldRecord({
-            worldId: created.room.worldId,
-            name: created.room.worldName,
-            ownerToken,
-            difficulty: created.room.sim.difficulty,
-            savePayload: created.room.sim.exportSave(),
-            now,
-          });
-          created.room.lastSavedAt = now;
-        }
+        cloudStore.createWorldRecord({
+          worldId: created.room.worldId,
+          name: created.room.worldName,
+          ownerToken,
+          difficulty: created.room.sim.difficulty,
+          savePayload: created.room.sim.exportSave(),
+          now,
+        });
+        created.room.lastSavedAt = now;
+        persistRoom(created.room, now);
+        persistRoomMember(created.room, auth.userId, hostName, auth.profile.charIndex, false, now);
 
         sendJson(res, 201, { ok: true, room: registry.toPublicSummary(created.room) });
       } catch (err) {
@@ -681,6 +1184,8 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     }
 
     if (reqUrl.pathname.startsWith('/api/rooms/') && method === 'GET') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
       const rawId = decodeURIComponent(reqUrl.pathname.slice('/api/rooms/'.length));
       const summary = registry.getPublicSummary(rawId, Date.now());
       if (!summary) {
@@ -755,6 +1260,17 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
   const wss = new WebSocketServer({
     server,
     path: '/ws',
+    verifyClient: (info, cb) => {
+      const token = extractSocketToken(info.req);
+      const resolution = accounts.resolveToken(token);
+      if (resolution.state === 'ok') {
+        cb(true);
+      } else if (resolution.state === 'unverified') {
+        cb(false, 403, 'EMAIL_NOT_VERIFIED');
+      } else {
+        cb(false, 401, 'AUTH_REQUIRED');
+      }
+    },
     perMessageDeflate: WS_DEFLATE_ENABLED
       ? {
           zlibDeflateOptions: { level: 1 },
@@ -770,14 +1286,34 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
   wss.on('connection', (ws, req) => {
     req.socket?.setNoDelay?.(true);
 
+    const socketToken = extractSocketToken(req);
+    const socketResolution = accounts.resolveToken(socketToken);
+    if (socketResolution.state !== 'ok') {
+      send(ws, {
+        type: 'error',
+        code: socketResolution.state === 'unverified' ? 'EMAIL_NOT_VERIFIED' : 'AUTH_REQUIRED',
+        message: '请先登录并完成邮箱验证',
+      });
+      try {
+        ws.close(socketResolution.state === 'unverified' ? 4403 : 4401);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
     const conn: ClientConn = {
       id: crypto.randomUUID().slice(0, 8),
       ws,
       roomCode: null,
       playerToken: null,
+      userId: socketResolution.userId,
+      accountKey: accountStorageKey(socketResolution.userId),
+      authToken: socketToken,
       alive: true,
       lastChatAt: 0,
     };
+    registerUserConnection(conn);
 
     ws.on('pong', () => {
       conn.alive = true;
@@ -822,10 +1358,24 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
 
       if (msg.type === 'join') {
         const now = Date.now();
+        if (conn.userId === null || !conn.accountKey) {
+          send(ws, { type: 'error', code: 'AUTH_REQUIRED', message: '请先登录并完成邮箱验证' });
+          return;
+        }
+        const liveProfile = accounts.loadProfile(conn.userId);
+        if (!liveProfile || !liveProfile.emailVerified) {
+          send(ws, { type: 'error', code: 'EMAIL_NOT_VERIFIED', message: '邮箱尚未验证' });
+          try {
+            ws.close(4403);
+          } catch {
+            // ignore
+          }
+          return;
+        }
         const identity = cloudStore.resolveOrCreateIdentity(
-          msg.playerToken,
-          msg.name,
-          msg.charIndex,
+          conn.accountKey,
+          liveProfile.displayName,
+          liveProfile.charIndex,
           now
         );
         conn.playerToken = identity.token;
@@ -837,9 +1387,10 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
           {
             password: msg.password,
             createIfMissing: msg.createIfMissing === true,
-            hostName: msg.name,
+            hostName: sanitizeDisplayName(msg.name, liveProfile.displayName),
             difficulty: msg.difficulty,
             playerToken: identity.token,
+            hostUserId: String(conn.userId),
           },
           now
         );
@@ -859,7 +1410,25 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
           void removeClientFromRoom(conn, { awaitSave: false });
         }
 
-        // Seamless refresh/rejoin: if same playerToken has a stale open socket in this room,
+        // Seat recovery: reuse the persisted seat / profile of this account in this room.
+        let savedMember: ReturnType<AccountStore['findRoomMember']> = null;
+        try {
+          savedMember = accountStore.findRoomMember(room.code, conn.userId);
+        } catch {
+          savedMember = null;
+        }
+        const joinName = sanitizeDisplayName(
+          msg.name || savedMember?.displayName || liveProfile.displayName,
+          liveProfile.displayName
+        );
+        const joinCharIndex =
+          Number.isInteger(msg.charIndex) && msg.charIndex >= 0 && msg.charIndex <= 3
+            ? sanitizeCharIndex(msg.charIndex, liveProfile.charIndex)
+            : savedMember
+              ? savedMember.charIndex
+              : liveProfile.charIndex;
+
+        // Seamless refresh/rejoin: if the same account has a stale open socket in this room,
         // flush its live state and replace it cleanly without leaving a ghost avatar.
         let restoredSave: PlayerWorldSave | null = null;
         const dup = registry.findClientByToken(room, identity.token, conn.id);
@@ -891,18 +1460,26 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
           room,
           conn.id,
           conn,
-          msg.name,
-          msg.charIndex,
+          joinName,
+          joinCharIndex,
           now,
           identity.token,
-          restoredSave
+          restoredSave,
+          { hostUserId: String(conn.userId) }
         );
+
+        // Persist room host ownership & seat for reconnect recovery.
+        persistRoom(room, now);
+        persistRoomMember(room, conn.userId, joinName, joinCharIndex, true, now);
 
         if (msg.difficulty && room.sim.phase === 'lobby' && room.hostId === conn.id) {
           room.sim.setDifficulty(msg.difficulty);
         }
         if (msg.startIfLobby && room.sim.phase === 'lobby') {
           room.sim.startGame(msg.difficulty ?? room.sim.difficulty);
+          room.startedAt = now;
+          room.matchSettled = false;
+          persistRoomProgress(room, now);
         }
 
         // Ensure fallback-created rooms also have an initial cloud world record for their owner
@@ -933,6 +1510,7 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
           debugAllowed: ENABLE_DEBUG_TOOLS,
           chatHistory: room.chatHistory,
           roomInfo: summary,
+          profile: accounts.loadProfile(conn.userId) ?? liveProfile,
         });
 
         const snap = room.sim.snapshot();
@@ -961,9 +1539,29 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       if (msg.type === 'saveNow') {
         void saveRoomNow(room, [], true);
       } else if (msg.type === 'updateProfile') {
-        registry.updateMemberProfile(room, conn.id, msg.name, msg.charIndex, Date.now());
-        if (conn.playerToken) {
-          cloudStore.resolveOrCreateIdentity(conn.playerToken, msg.name, msg.charIndex, Date.now());
+        const now = Date.now();
+        const name = sanitizeDisplayName(msg.name);
+        const charIndex = sanitizeCharIndex(msg.charIndex, 0);
+        registry.updateMemberProfile(room, conn.id, name, charIndex, now);
+        if (conn.userId !== null) {
+          const updated = accountStore.updateProfile(
+            conn.userId,
+            { displayName: name, charIndex },
+            undefined,
+            now
+          );
+          if (updated.ok) {
+            notifyProfileSync(conn.userId, updated.profile);
+            if (conn.accountKey) {
+              cloudStore.resolveOrCreateIdentity(
+                conn.accountKey,
+                updated.profile.displayName,
+                updated.profile.charIndex,
+                now
+              );
+            }
+          }
+          persistRoomMember(room, conn.userId, name, charIndex, true, now);
         }
         broadcastRoomInfo(room);
       } else if (msg.type === 'setDifficulty') {
@@ -975,18 +1573,27 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       } else if (msg.type === 'startGame') {
         room.sim.startGame(msg.difficulty);
         room.updatedAt = Date.now();
+        room.startedAt = Date.now();
+        room.matchSettled = false;
+        persistRoomProgress(room, room.updatedAt);
         void saveRoomNow(room, [], true);
         broadcastFullState(room);
         broadcastRoomInfo(room);
       } else if (msg.type === 'restartGame') {
         room.sim.restartGame(msg.difficulty);
         room.updatedAt = Date.now();
+        room.startedAt = Date.now();
+        room.matchSettled = false;
+        persistRoomProgress(room, room.updatedAt);
         void saveRoomNow(room, [], true);
         broadcastFullState(room);
         broadcastRoomInfo(room);
       } else if (msg.type === 'loadSave') {
         if (room.sim.loadSave(msg.saveData)) {
           room.updatedAt = Date.now();
+          room.startedAt = room.updatedAt;
+          room.matchSettled = false;
+          persistRoomProgress(room, room.updatedAt);
           void saveRoomNow(room, [], true);
           broadcastFullState(room);
           broadcastRoomInfo(room);
@@ -1070,10 +1677,12 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
 
     ws.on('close', () => {
       void removeClientFromRoom(conn, { awaitSave: false });
+      unregisterUserConnection(conn);
     });
 
     ws.on('error', () => {
       void removeClientFromRoom(conn, { awaitSave: false });
+      unregisterUserConnection(conn);
     });
   });
 
@@ -1126,6 +1735,15 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       if (room.sim.clock.day !== prevDay || room.sim.phase !== prevPhase) {
         room.updatedAt = now;
         markRoomDirtyForSave(room, now);
+        if (room.sim.phase !== prevPhase) {
+          persistRoomProgress(room, now);
+        }
+        if (
+          prevPhase === 'playing' &&
+          (room.sim.phase === 'gameover' || room.sim.phase === 'victory')
+        ) {
+          settleRoomMatch(room, now);
+        }
         broadcastRoomInfo(room);
       }
 
@@ -1173,6 +1791,8 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     clearInterval(heartbeatTimer);
     for (const room of registry.rooms.values()) {
       saveRoomToDiskSync(room);
+      persistRoomProgress(room, Date.now());
+      closeRoomRecord(room);
     }
     for (const client of wss.clients) {
       client.terminate();
@@ -1180,7 +1800,12 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await cloudStore.flushAll();
+    try {
+      db.close();
+    } catch {
+      // ignore double close
+    }
   };
 
-  return { server, wss, registry, cloudStore, start, close };
+  return { server, wss, registry, cloudStore, db, accounts, accountStore, start, close };
 }

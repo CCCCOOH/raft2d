@@ -1,3 +1,5 @@
+import type { AccountProfile } from './account.js';
+
 export type DifficultyId = 'creative' | 'peaceful' | 'easy' | 'normal' | 'hard';
 
 export type WeatherKind = 'clear' | 'windy' | 'rain' | 'fog';
@@ -1215,6 +1217,21 @@ export interface PlayerIdentityProfile {
   lastSeenAt: number;
 }
 
+export interface AccountProfileSnapshot {
+  profile: AccountProfile;
+  matchHistory?: Array<{
+    id: number;
+    roomCode: string;
+    worldId: string;
+    worldName: string;
+    difficulty: string;
+    outcome: string;
+    dayReached: number;
+    durationSec: number;
+    endedAt: number;
+  }>;
+}
+
 export type CloudSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
 
 export interface ClientInput {
@@ -1328,7 +1345,10 @@ export type RoomErrorCode =
   | 'WORLD_IN_USE'
   | 'INVALID_WORLD_NAME'
   | 'INVALID_PLAYER_TOKEN'
-  | 'REPLACED_BY_NEW_SESSION';
+  | 'REPLACED_BY_NEW_SESSION'
+  | 'AUTH_REQUIRED'
+  | 'SESSION_INVALID'
+  | 'EMAIL_NOT_VERIFIED';
 
 export interface RoomPublicSummary {
   roomId: string;
@@ -1404,7 +1424,9 @@ export type ServerMessage =
       debugAllowed?: boolean;
       chatHistory?: ChatMessage[];
       roomInfo?: RoomPublicSummary;
+      profile?: AccountProfile;
     }
+  | { type: 'profileSync'; profile: AccountProfile }
   | { type: 'roomInfo'; room: RoomPublicSummary }
   | { type: 'roomList'; rooms: RoomPublicSummary[]; serverTime: number }
   | { type: 'leftRoom'; savedAt?: number }

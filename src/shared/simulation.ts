@@ -1974,7 +1974,7 @@ export class RaftSimulation {
       kind: 'eat',
       x: p.x,
       z: p.z,
-      text: `${ITEMS[id].name}${def.bonusHunger ? ' ★黄金饱食' : def.bonusThirst ? ' ★黄金水分' : ''}`,
+      text: `${ITEMS[id].name}${def.bonusHunger ? ' (黄金饱食)' : def.bonusThirst ? ' (黄金水分)' : ''}`,
       color: def.bonusHunger || def.bonusThirst ? '#f0cf6e' : '#e0b86c',
       playerId: p.id,
     });
@@ -2428,7 +2428,7 @@ export class RaftSimulation {
           kind: 'storyUnlock',
           x: p.x,
           z: p.z,
-          text: `★ 完成 ${isl.name}! 解锁${res.unlockedCharName ? ` ${res.unlockedCharName} 与` : ''}新蓝图`,
+          text: `完成 ${isl.name}! 解锁${res.unlockedCharName ? ` ${res.unlockedCharName} 与` : ''}新蓝图`,
           color: '#f0cf6e',
           playerId: p.id,
         });
@@ -2612,7 +2612,7 @@ export class RaftSimulation {
       kind: 'sleepSkip',
       x: p.x,
       z: p.z,
-      text: `☀ 第 ${this.clock.day} 天到来`,
+      text: `第 ${this.clock.day} 天到来`,
       color: '#f0cf7d',
       playerId: p.id,
     });
@@ -2901,7 +2901,7 @@ export class RaftSimulation {
               kind: 'bossSpawn',
               x: lx,
               z: lz,
-              text: `⚠ ${ENEMIES[ch.bossKind].name} 现身!`,
+              text: `警告：${ENEMIES[ch.bossKind].name} 现身!`,
               color: '#e06c5c',
             });
           }
@@ -5679,7 +5679,7 @@ export class RaftSimulation {
           kind: 'windup',
           x: tx,
           z: tz,
-          text: s.targetPlayerId ? '⚠ 鲨鱼扑咬!' : '⚠ 鲨鱼准备啃船!',
+          text: s.targetPlayerId ? '警告：鲨鱼扑咬!' : '警告：鲨鱼准备啃船!',
           color: '#e0895c',
         });
       }
@@ -5886,7 +5886,7 @@ export class RaftSimulation {
         kind: 'pickup',
         x: px,
         z: pz,
-        text: '🛠 已发放测试物资包',
+        text: '已发放测试物资包',
         color: '#f0cf6e',
         playerId: p.id,
       });
@@ -6049,7 +6049,7 @@ export class RaftSimulation {
         kind: 'radarPing',
         x: px,
         z: pz,
-        text: `🏝 已对齐「${target?.name ?? '目标岛屿'}」(${dist}m 前方)`,
+        text: `已对齐「${target?.name ?? '目标岛屿'}」(${dist}m 前方)`,
         color: '#8fd4c4',
         playerId,
       });

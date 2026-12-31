@@ -56,11 +56,11 @@ export class DebugModifierPanel {
     this.toggleBtn = document.createElement('button');
     this.toggleBtn.type = 'button';
     this.toggleBtn.className = 'ink-btn debug-toggle-btn';
-    this.toggleBtn.textContent = '🛠 Debug ▾';
+    this.toggleBtn.textContent = 'Debug v';
     this.toggleBtn.addEventListener('click', () => {
       this.expanded = !this.expanded;
       this.body.classList.toggle('hidden', !this.expanded);
-      this.toggleBtn.textContent = this.expanded ? '🛠 Debug ▴' : '🛠 Debug ▾';
+      this.toggleBtn.textContent = this.expanded ? 'Debug ^' : 'Debug v';
     });
 
     this.body = document.createElement('div');
@@ -86,7 +86,7 @@ export class DebugModifierPanel {
     sec1.className = 'dbg-section';
     const h1 = document.createElement('div');
     h1.className = 'dbg-title';
-    h1.textContent = '🏝 一键跳至临近岛屿';
+    h1.textContent = '一键跳至临近岛屿';
 
     const rowDist = document.createElement('div');
     rowDist.className = 'dbg-row';
@@ -146,7 +146,7 @@ export class DebugModifierPanel {
     const warpBtn = document.createElement('button');
     warpBtn.type = 'button';
     warpBtn.className = 'ink-btn primary dbg-full-btn';
-    warpBtn.textContent = '🚀 一键跳至临近岛屿（校准航向/水流）';
+    warpBtn.textContent = '一键跳至临近岛屿（校准航向/水流）';
     warpBtn.addEventListener('click', () => {
       this.cb.onSendDebug({
         kind: 'warpNearIsland',
@@ -164,7 +164,7 @@ export class DebugModifierPanel {
     sec2.className = 'dbg-section';
     const h2 = document.createElement('div');
     h2.className = 'dbg-title';
-    h2.textContent = '⚙ 常用调试辅助';
+    h2.textContent = '常用调试辅助';
 
     const grid = document.createElement('div');
     grid.className = 'dbg-btn-grid';
@@ -178,23 +178,23 @@ export class DebugModifierPanel {
       return b;
     };
 
-    this.anchorBtn = mkBtn('⚓ 一键抛锚', () => this.cb.onSendDebug({ kind: 'toggleAnchor' }));
-    const resetSharkBtn = mkBtn('🦈 重置冷却', () => this.cb.onSendDebug({ kind: 'resetSharkCooldown' }));
-    const triggerSharkBtn = mkBtn('🦈 测试咬船', () => this.cb.onSendDebug({ kind: 'triggerSharkAttack' }));
-    const matsBtn = mkBtn('🪵 刷基础材料', () => this.cb.onSendDebug({ kind: 'giveStarterMats' }));
-    const debrisBtn = mkBtn('🌊 刷漂浮物波', () => this.cb.onSendDebug({ kind: 'spawnDebrisWave' }));
-    this.godBtn = mkBtn('🛡 无敌: 关', () => this.cb.onSendDebug({ kind: 'toggleGodMode' }));
-    this.lockBtn = mkBtn('🍖 锁饥渴: 关', () => this.cb.onSendDebug({ kind: 'toggleLockVitals' }));
-    this.lowSpecBtn = mkBtn('📉 低配降载: 关', () => {
+    this.anchorBtn = mkBtn('一键抛锚', () => this.cb.onSendDebug({ kind: 'toggleAnchor' }));
+    const resetSharkBtn = mkBtn('重置冷却', () => this.cb.onSendDebug({ kind: 'resetSharkCooldown' }));
+    const triggerSharkBtn = mkBtn('测试咬船', () => this.cb.onSendDebug({ kind: 'triggerSharkAttack' }));
+    const matsBtn = mkBtn('刷基础材料', () => this.cb.onSendDebug({ kind: 'giveStarterMats' }));
+    const debrisBtn = mkBtn('刷漂浮物波', () => this.cb.onSendDebug({ kind: 'spawnDebrisWave' }));
+    this.godBtn = mkBtn('无敌: 关', () => this.cb.onSendDebug({ kind: 'toggleGodMode' }));
+    this.lockBtn = mkBtn('锁饥渴: 关', () => this.cb.onSendDebug({ kind: 'toggleLockVitals' }));
+    this.lowSpecBtn = mkBtn('低配降载: 关', () => {
       const next = !this.cb.isLowSpec();
       this.cb.onToggleLowSpec(next);
-      this.lowSpecBtn.textContent = `📉 低配降载: ${next ? '开' : '关'}`;
+      this.lowSpecBtn.textContent = `低配降载: ${next ? '开' : '关'}`;
       this.lowSpecBtn.classList.toggle('is-on', next);
     });
-    this.telemetryBtn = mkBtn('📡 遥测: 关', () => {
+    this.telemetryBtn = mkBtn('遥测: 关', () => {
       const next = !(this.cb.isTelemetryEnabled?.() ?? false);
       this.cb.onToggleTelemetry?.(next);
-      this.telemetryBtn.textContent = `📡 遥测: ${next ? '开' : '关'}`;
+      this.telemetryBtn.textContent = `遥测: ${next ? '开' : '关'}`;
       this.telemetryBtn.classList.toggle('is-on', next);
     });
 
@@ -216,7 +216,7 @@ export class DebugModifierPanel {
     sec3.className = 'dbg-section';
     const h3 = document.createElement('div');
     h3.className = 'dbg-title';
-    h3.textContent = '📊 服务端 / 客户端实时诊断';
+    h3.textContent = '服务端 / 客户端实时诊断';
     this.metricsEl = document.createElement('div');
     this.metricsEl.className = 'dbg-metrics';
     sec3.append(h3, this.metricsEl);
@@ -243,15 +243,15 @@ export class DebugModifierPanel {
     const lock = Boolean(snap.debug?.lockVitals);
     const low = this.cb.isLowSpec();
     const telOn = Boolean(this.cb.isTelemetryEnabled?.());
-    this.godBtn.textContent = `🛡 无敌: ${god ? '开' : '关'}`;
+    this.godBtn.textContent = `无敌: ${god ? '开' : '关'}`;
     this.godBtn.classList.toggle('is-on', god);
-    this.lockBtn.textContent = `🍖 锁饥渴: ${lock ? '开' : '关'}`;
+    this.lockBtn.textContent = `锁饥渴: ${lock ? '开' : '关'}`;
     this.lockBtn.classList.toggle('is-on', lock);
-    this.lowSpecBtn.textContent = `📉 低配降载: ${low ? '开' : '关'}`;
+    this.lowSpecBtn.textContent = `低配降载: ${low ? '开' : '关'}`;
     this.lowSpecBtn.classList.toggle('is-on', low);
-    this.telemetryBtn.textContent = `📡 遥测: ${telOn ? '开' : '关'}`;
+    this.telemetryBtn.textContent = `遥测: ${telOn ? '开' : '关'}`;
     this.telemetryBtn.classList.toggle('is-on', telOn);
-    this.anchorBtn.textContent = snap.nav.anchored ? '⚓ 解除抛锚' : '⚓ 一键抛锚';
+    this.anchorBtn.textContent = snap.nav.anchored ? '解除抛锚' : '一键抛锚';
     this.anchorBtn.classList.toggle('is-on', snap.nav.anchored);
 
     const sp = snap.perf;

@@ -55,10 +55,10 @@ export const KEY_ACTION_GROUP_LABELS: Record<KeyActionGroup, string> = {
 
 export const KEY_ACTIONS: ReadonlyArray<KeyActionDef> = [
   // Movement & Camera
-  { id: 'moveUp', label: '向上移动', group: 'movement', defaultKey: 'w', secondaryHint: '↑' },
-  { id: 'moveDown', label: '向下移动', group: 'movement', defaultKey: 's', secondaryHint: '↓' },
-  { id: 'moveLeft', label: '向左移动', group: 'movement', defaultKey: 'a', secondaryHint: '←' },
-  { id: 'moveRight', label: '向右移动', group: 'movement', defaultKey: 'd', secondaryHint: '→' },
+  { id: 'moveUp', label: '向上移动', group: 'movement', defaultKey: 'w', secondaryHint: '方向键上' },
+  { id: 'moveDown', label: '向下移动', group: 'movement', defaultKey: 's', secondaryHint: '方向键下' },
+  { id: 'moveLeft', label: '向左移动', group: 'movement', defaultKey: 'a', secondaryHint: '方向键左' },
+  { id: 'moveRight', label: '向右移动', group: 'movement', defaultKey: 'd', secondaryHint: '方向键右' },
   { id: 'dive', label: '下潜 / 上浮', group: 'movement', defaultKey: 'shift' },
   { id: 'floorToggle', label: '切换 1F/2F 视角', group: 'movement', defaultKey: 'v' },
   { id: 'zoomIn', label: '视角拉近', group: 'movement', defaultKey: '=', secondaryHint: '滚轮上' },
@@ -147,13 +147,13 @@ export function formatKeyLabel(token: string): string {
     case 'backspace':
       return 'Bksp';
     case 'arrowup':
-      return '↑';
+      return '方向键上';
     case 'arrowdown':
-      return '↓';
+      return '方向键下';
     case 'arrowleft':
-      return '←';
+      return '方向键左';
     case 'arrowright':
-      return '→';
+      return '方向键右';
     case 'shift':
       return 'Shift';
     case 'control':

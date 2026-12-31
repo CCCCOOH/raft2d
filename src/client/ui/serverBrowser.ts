@@ -245,6 +245,17 @@ export class ServerBrowserUI {
     this.stopAutoRefresh();
   }
 
+  /** Clear account-scoped caches (cloud worlds) and public room caches on account switch. */
+  resetAccountCache(): void {
+    this.rooms = [];
+    this.cloudWorlds = [];
+    this.selectedWorldId = null;
+    this.latencyMs = 0;
+    this.clearBanner();
+    this.renderRoomList();
+    this.renderCloudWorlds();
+  }
+
   setActiveRoomState(inActiveRoom: boolean, activeRoomId: string | null): void {
     this.inActiveRoom = inActiveRoom;
     this.activeRoomId = activeRoomId;
@@ -272,7 +283,7 @@ export class ServerBrowserUI {
 
     const titleRow = document.createElement('div');
     titleRow.className = 'sb-pwd-room-title';
-    titleRow.textContent = `🔒 ${room.title} (#${room.roomId})`;
+    titleRow.textContent = `加密 ${room.title} (#${room.roomId})`;
 
     const metaRow = document.createElement('div');
     metaRow.className = 'sb-pwd-room-meta';
@@ -364,7 +375,7 @@ export class ServerBrowserUI {
     } finally {
       this.loading = false;
       this.refreshBtn.disabled = false;
-      this.refreshBtn.textContent = '↻ 刷新';
+      this.refreshBtn.textContent = '刷新';
       this.renderRoomList();
     }
   }
@@ -624,7 +635,7 @@ export class ServerBrowserUI {
 
         const sub = document.createElement('div');
         sub.className = 'sb-world-meta';
-        sub.textContent = `上次游玩：${formatLastPlayed(w.lastPlayedAt)}${w.hasBackup ? ' · ☁ 已含滚动备份' : ''}`;
+        sub.textContent = `上次游玩：${formatLastPlayed(w.lastPlayedAt)}${w.hasBackup ? ' · 已含滚动备份' : ''}`;
         left.append(head, sub);
       }
 
@@ -829,7 +840,7 @@ export class ServerBrowserUI {
       const btnCloud = document.createElement('button');
       btnCloud.type = 'button';
       btnCloud.className = 'ink-btn sb-empty-btn';
-      btnCloud.textContent = '☁ 从云存档续档';
+      btnCloud.textContent = '从云存档续档';
       btnCloud.addEventListener('click', () => this.openCreateModal('continue'));
       row.append(btnNew, btnCloud);
       el.append(txt, row);
@@ -884,7 +895,7 @@ export class ServerBrowserUI {
 
       const lockBadge = document.createElement('span');
       lockBadge.className = `sb-tag ${room.hasPassword ? 'locked' : 'open'}`;
-      lockBadge.textContent = room.hasPassword ? '🔒 加密' : '公开';
+      lockBadge.textContent = room.hasPassword ? '加密' : '公开';
 
       const statusBadge = document.createElement('span');
       statusBadge.className = `sb-tag status-${room.status}`;
@@ -942,7 +953,7 @@ export class ServerBrowserUI {
         });
       } else if (room.hasPassword) {
         joinBtn.className = 'ink-btn primary sb-join-btn';
-        joinBtn.textContent = '🔒 密码加入';
+        joinBtn.textContent = '密码加入';
         joinBtn.addEventListener('click', () => {
           this.clearBanner();
           this.openPasswordPrompt(room);
@@ -986,7 +997,7 @@ export class ServerBrowserUI {
     this.backTitleBtn.type = 'button';
     this.backTitleBtn.id = 'sb-back-title-btn';
     this.backTitleBtn.className = 'ink-btn sb-hdr-btn';
-    this.backTitleBtn.textContent = '← 返回主菜单';
+    this.backTitleBtn.textContent = '返回主菜单';
     this.backTitleBtn.addEventListener('click', () => this.cb.onBackToTitle());
 
     this.returnBtn = document.createElement('button');
@@ -1004,14 +1015,14 @@ export class ServerBrowserUI {
     const settingsBtn = document.createElement('button');
     settingsBtn.type = 'button';
     settingsBtn.className = 'ink-btn sb-hdr-btn';
-    settingsBtn.textContent = '⚙ 设置';
+    settingsBtn.textContent = '设置';
     settingsBtn.addEventListener('click', () => this.cb.onOpenSettings());
 
     const cloudBtn = document.createElement('button');
     cloudBtn.type = 'button';
     cloudBtn.id = 'sb-cloud-worlds-btn';
     cloudBtn.className = 'ink-btn sb-hdr-btn';
-    cloudBtn.textContent = '☁ 云存档续档';
+    cloudBtn.textContent = '云存档续档';
     cloudBtn.addEventListener('click', () => this.openCreateModal('continue'));
 
     const createBtn = document.createElement('button');
@@ -1181,7 +1192,7 @@ export class ServerBrowserUI {
     this.refreshBtn = document.createElement('button');
     this.refreshBtn.type = 'button';
     this.refreshBtn.className = 'ink-btn sb-refresh-btn';
-    this.refreshBtn.textContent = '↻ 刷新';
+    this.refreshBtn.textContent = '刷新';
     this.refreshBtn.addEventListener('click', () => {
       this.clearBanner();
       this.refresh();
@@ -1243,7 +1254,7 @@ export class ServerBrowserUI {
     modeContBtn.type = 'button';
     modeContBtn.id = 'sb-mode-continue-btn';
     modeContBtn.className = 'ink-btn sb-mode-tab';
-    modeContBtn.textContent = '☁ 继续已有世界（云存档槽位）';
+    modeContBtn.textContent = '继续已有世界（云存档槽位）';
     modeContBtn.addEventListener('click', () => {
       this.createMode = 'continue';
       this.createErrorEl.classList.add('hidden');
@@ -1288,7 +1299,7 @@ export class ServerBrowserUI {
     const cwRefBtn = document.createElement('button');
     cwRefBtn.type = 'button';
     cwRefBtn.className = 'ink-btn copy-mini';
-    cwRefBtn.textContent = '↻ 刷新存档';
+    cwRefBtn.textContent = '刷新存档';
     cwRefBtn.addEventListener('click', () => void this.refreshCloudWorlds());
     cwHead.append(cwLbl, cwRefBtn);
     this.cloudWorldListEl = document.createElement('div');

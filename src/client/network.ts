@@ -1,4 +1,6 @@
-import { sanitizePlayerToken, tileKey } from '../shared/constants';
+import { tileKey } from '../shared/constants';
+import type { AccountProfile } from '../shared/account';
+import { SESSION_STORAGE_KEY } from './auth/accountClient';
 import type {
   BuildMode,
   ChatMessage,
@@ -14,7 +16,6 @@ import type {
   DebugCommand,
   DifficultyId,
   GameSnapshot,
-  PlayerIdentityProfile,
   PlayerState,
   ResearchMaterial,
   RoomErrorCode,
@@ -49,6 +50,8 @@ export interface NetworkCallbacks {
   onStatusChange: (connected: boolean) => void;
   onReconnecting?: (info: { attempt: number; maxAttempts: number; roomCode: string }) => void;
   onReconnectExhausted?: (roomCode: string) => void;
+  onProfileSync?: (profile: AccountProfile) => void;
+  onAuthRequired?: (code: string, message: string) => void;
 }
 
 export interface JoinOptions {
@@ -56,7 +59,6 @@ export interface JoinOptions {
   createIfMissing?: boolean;
 }
 
-const TOKEN_STORAGE_KEY = 'raft2d_player_token_v1';
 const MAX_RECONNECT_ATTEMPTS = 5;
 
 const JOIN_REJECT_CODES = new Set<RoomErrorCode>([
@@ -67,23 +69,15 @@ const JOIN_REJECT_CODES = new Set<RoomErrorCode>([
   'REPLACED_BY_NEW_SESSION',
 ]);
 
-function readStoredToken(): string {
+function readStoredSessionToken(): string {
   if (typeof window === 'undefined') return '';
   try {
-    return sanitizePlayerToken(window.localStorage.getItem(TOKEN_STORAGE_KEY) || '');
+    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return '';
+    const parsed = JSON.parse(raw) as { token?: unknown };
+    return typeof parsed.token === 'string' && parsed.token.startsWith('st_') ? parsed.token : '';
   } catch {
     return '';
-  }
-}
-
-function writeStoredToken(token: string): void {
-  if (typeof window === 'undefined') return;
-  const clean = sanitizePlayerToken(token);
-  if (!clean) return;
-  try {
-    window.localStorage.setItem(TOKEN_STORAGE_KEY, clean);
-  } catch {
-    // ignore storage errors
   }
 }
 
@@ -108,7 +102,10 @@ export class GameNetwork {
 
   connected = false;
   playerId: string | null = null;
-  playerToken: string = readStoredToken();
+  /** Account session token used for HTTP + WebSocket authentication. */
+  playerToken: string = readStoredSessionToken();
+  /** Stable server-side account storage key echoed by welcome. */
+  accountKey = '';
   roomCode = '';
   worldId: string | null = null;
   worldName: string | null = null;
@@ -145,53 +142,69 @@ export class GameNetwork {
 
   private getWsUrl(): string {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${window.location.host}/ws`;
+    const token = encodeURIComponent(this.playerToken || '');
+    return `${proto}//${window.location.host}/ws${token ? `?token=${token}` : ''}`;
   }
 
   private authHeaders(extra?: Record<string, string>): Record<string, string> {
     const headers: Record<string, string> = { ...extra };
     if (this.playerToken) {
-      headers['X-Player-Token'] = this.playerToken;
+      headers['Authorization'] = `Bearer ${this.playerToken}`;
     }
     return headers;
   }
 
-  async ensureIdentity(
-    name?: string,
-    charIndex?: number
-  ): Promise<{ ok: true; identity: PlayerIdentityProfile } | { ok: false; error: string }> {
-    try {
-      const resp = await fetch('/api/identity', {
-        method: 'POST',
-        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          token: this.playerToken || undefined,
-          name,
-          charIndex,
-        }),
-      });
-      const data = (await resp.json()) as {
-        ok?: boolean;
-        identity?: PlayerIdentityProfile;
-        error?: string;
-      };
-      if (!resp.ok || !data.ok || !data.identity) {
-        return { ok: false, error: data.error || '无法初始化玩家云身份' };
+  setSessionToken(token: string): void {
+    this.playerToken = token;
+  }
+
+  clearSessionToken(): void {
+    this.playerToken = '';
+    this.manualClose = true;
+    this.lastJoinPayload = null;
+    this.reconnectAttempts = 0;
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
       }
-      this.playerToken = data.identity.token;
-      writeStoredToken(data.identity.token);
-      return { ok: true, identity: data.identity };
+      this.ws = null;
+    }
+    this.connected = false;
+    this.clearRoomStateLocal();
+  }
+
+  private notifyAuthFailure(code = 'SESSION_INVALID', message = '登录状态已失效，请重新登录'): void {
+    this.manualClose = true;
+    this.lastJoinPayload = null;
+    this.reconnectAttempts = 0;
+    this.clearSessionToken();
+    this.cb.onAuthRequired?.(code, message);
+  }
+
+  private async probeSessionAlive(): Promise<{ ok: boolean; code?: string }> {
+    if (!this.playerToken) return { ok: false, code: 'AUTH_REQUIRED' };
+    try {
+      const resp = await fetch('/api/auth/session', {
+        headers: this.authHeaders(),
+        cache: 'no-store',
+      });
+      if (resp.ok) return { ok: true };
+      if (resp.status === 401) return { ok: false, code: 'SESSION_INVALID' };
+      if (resp.status === 403) return { ok: false, code: 'EMAIL_NOT_VERIFIED' };
+      return { ok: true };
     } catch {
-      return { ok: false, error: '连接服务器初始化云身份失败' };
+      // Network failure is not an auth failure; allow normal reconnect retry.
+      return { ok: true };
     }
   }
 
   async fetchWorlds(): Promise<
-    { ok: true; worlds: CloudWorldSummary[] } | { ok: false; error: string }
+    { ok: true; worlds: CloudWorldSummary[] } | { ok: false; error: string; code?: string }
   > {
     if (!this.playerToken) {
-      const idRes = await this.ensureIdentity();
-      if (!idRes.ok) return { ok: false, error: idRes.error };
+      return { ok: false, error: '请先登录并完成邮箱验证', code: 'AUTH_REQUIRED' };
     }
     try {
       const resp = await fetch('/api/worlds', {
@@ -204,7 +217,10 @@ export class GameNetwork {
         error?: string;
       };
       if (!resp.ok || !data.ok || !Array.isArray(data.worlds)) {
-        return { ok: false, error: data.error || '无法获取云存档世界列表' };
+        if ((resp.status === 401 || resp.status === 403) && typeof (data as { code?: string }).code === 'string') {
+          this.notifyAuthFailure((data as { code?: string }).code);
+        }
+        return { ok: false, error: data.error || '无法获取云存档世界列表', code: (data as { code?: string }).code };
       }
       return { ok: true, worlds: data.worlds };
     } catch {
@@ -228,6 +244,9 @@ export class GameNetwork {
         error?: string;
       };
       if (!resp.ok || !data.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.notifyAuthFailure((data as { code?: string }).code, data.error);
+        }
         return { ok: false, error: data.error || '重命名世界失败' };
       }
       return { ok: true, world: data.world };
@@ -251,6 +270,9 @@ export class GameNetwork {
         error?: string;
       };
       if (!resp.ok || !data.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.notifyAuthFailure(data.code, data.error);
+        }
         return { ok: false, code: data.code, error: data.error || '删除世界失败' };
       }
       return { ok: true, worldId: data.worldId || worldId };
@@ -281,7 +303,6 @@ export class GameNetwork {
       roomCode,
       name,
       charIndex,
-      playerToken: this.playerToken || undefined,
       startIfLobby,
       difficulty,
       password: options?.password,
@@ -401,10 +422,18 @@ export class GameNetwork {
     const url = qs ? `/api/rooms?${qs}` : '/api/rooms';
     const t0 = performance.now();
     try {
-      const resp = await fetch(url, { cache: 'no-store' });
+      const resp = await fetch(url, { cache: 'no-store', headers: this.authHeaders() });
       const latencyMs = Math.max(1, Math.round(performance.now() - t0));
-      const data = (await resp.json()) as { ok?: boolean; rooms?: RoomPublicSummary[]; error?: string };
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        rooms?: RoomPublicSummary[];
+        error?: string;
+        code?: string;
+      };
       if (!resp.ok || !data.ok || !Array.isArray(data.rooms)) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.notifyAuthFailure(data.code || 'SESSION_INVALID', data.error || '请先登录并完成邮箱验证');
+        }
         return { ok: false, error: data.error || '无法获取房间列表' };
       }
       return { ok: true, rooms: data.rooms, latencyMs };
@@ -441,16 +470,13 @@ export class GameNetwork {
     | { ok: false; code?: RoomErrorCode; error: string; activeRoomId?: string }
   > {
     if (!this.playerToken) {
-      await this.ensureIdentity(req.hostName);
+      return { ok: false, code: 'AUTH_REQUIRED', error: '请先登录并完成邮箱验证' };
     }
     try {
       const resp = await fetch('/api/rooms', {
         method: 'POST',
         headers: this.authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          ...req,
-          playerToken: this.playerToken || req.playerToken || undefined,
-        }),
+        body: JSON.stringify({ ...req }),
       });
       const data = (await resp.json()) as {
         ok?: boolean;
@@ -461,6 +487,9 @@ export class GameNetwork {
         activeRoomId?: string;
       };
       if (!resp.ok || !data.ok || !data.room) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.notifyAuthFailure(data.code, data.error);
+        }
         return {
           ok: false,
           code: data.code,
@@ -621,9 +650,6 @@ export class GameNetwork {
       this.cb.onStatusChange(true);
       this.startPingLoop();
       if (this.lastJoinPayload) {
-        if (this.playerToken && !this.lastJoinPayload.playerToken) {
-          this.lastJoinPayload.playerToken = this.playerToken;
-        }
         this.send(this.lastJoinPayload);
       }
     });
@@ -647,8 +673,10 @@ export class GameNetwork {
         if (msg.type === 'welcome') {
           this.playerId = msg.playerId;
           if (msg.playerToken) {
-            this.playerToken = msg.playerToken;
-            writeStoredToken(msg.playerToken);
+            this.accountKey = msg.playerToken;
+          }
+          if (msg.profile) {
+            this.cb.onProfileSync?.(msg.profile);
           }
           this.roomCode = msg.roomCode;
           this.worldId = msg.worldId ?? msg.roomInfo?.worldId ?? null;
@@ -696,10 +724,16 @@ export class GameNetwork {
           if (merged) this.cb.onState(merged);
         } else if (msg.type === 'chat') {
           this.cb.onChat?.(msg.message);
+        } else if (msg.type === 'profileSync') {
+          this.cb.onProfileSync?.(msg.profile);
         } else if (msg.type === 'error') {
           if (msg.code && JOIN_REJECT_CODES.has(msg.code)) {
             this.lastJoinPayload = null;
             this.reconnectAttempts = 0;
+          }
+          if (msg.code === 'AUTH_REQUIRED' || msg.code === 'SESSION_INVALID' || msg.code === 'EMAIL_NOT_VERIFIED') {
+            this.notifyAuthFailure(msg.code, msg.message);
+            return;
           }
           this.cb.onError(msg.message, msg.code, msg.roomId, msg.activeRoomId);
         }
@@ -713,7 +747,7 @@ export class GameNetwork {
       }
     });
 
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', (ev) => {
       if (this.ws !== ws) return;
       this.connected = false;
       this.pingMs = null;
@@ -728,8 +762,10 @@ export class GameNetwork {
 
       if (this.manualClose) return;
 
-      // Only auto-reconnect when actively in or joining a room, with bounded attempts (no infinite loop!)
-      if (this.lastJoinPayload) {
+      const scheduleReconnect = () => {
+        if (this.manualClose) return;
+        // Only auto-reconnect when actively in or joining a room, with bounded attempts (no infinite loop!)
+        if (!this.lastJoinPayload) return;
         this.reconnectAttempts += 1;
         if (this.reconnectAttempts <= MAX_RECONNECT_ATTEMPTS) {
           const targetRoom = this.lastJoinPayload.roomCode;
@@ -745,7 +781,31 @@ export class GameNetwork {
           this.lastJoinPayload = null;
           this.cb.onReconnectExhausted?.(targetRoom);
         }
+      };
+
+      if (ev.code === 4401) {
+        this.notifyAuthFailure('AUTH_REQUIRED', '请先登录并完成邮箱验证');
+        return;
       }
+      if (ev.code === 4403) {
+        this.notifyAuthFailure('EMAIL_NOT_VERIFIED', '邮箱尚未验证，请先完成邮箱验证码校验');
+        return;
+      }
+      if (!this.lastJoinPayload && !this.roomCode) {
+        void this.probeSessionAlive().then((alive) => {
+          if (!alive.ok) {
+            this.notifyAuthFailure(alive.code, '登录状态已失效，请重新登录');
+          }
+        });
+        return;
+      }
+      void this.probeSessionAlive().then((alive) => {
+        if (!alive.ok) {
+          this.notifyAuthFailure(alive.code, '登录状态已失效，请重新登录');
+          return;
+        }
+        scheduleReconnect();
+      });
     });
 
     ws.addEventListener('error', () => {

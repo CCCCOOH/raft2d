@@ -4,6 +4,8 @@ import WebSocket from 'ws';
 import { createRaftServer } from '../server/serverApp.js';
 import { RoomRegistry, hashRoomPassword, verifyRoomPassword } from '../server/roomRegistry.js';
 import { RaftSimulation } from '../src/shared/simulation.js';
+import { MemoryMailer } from '../server/mailer.js';
+import { registerAndVerifyAccount } from './helpers/accountTestHelper.js';
 import type { ClientMessage, RoomPublicSummary, ServerMessage } from '../src/shared/types.js';
 
 function connectWs(url: string): Promise<WebSocket> {
@@ -149,6 +151,7 @@ test('RoomRegistry enforces creation validation, default titles, capacity limits
 });
 
 test('HTTP + WebSocket E2E: public & locked rooms, password retry, maxPlayers rejection, save-import create, and ghost-room cleanup', async () => {
+  const mailer = new MemoryMailer();
   const srv = createRaftServer({
     port: 0,
     host: '127.0.0.1',
@@ -156,23 +159,53 @@ test('HTTP + WebSocket E2E: public & locked rooms, password retry, maxPlayers re
     roomIdleTimeoutMs: 650,
     heartbeatIntervalMs: 60_000,
     wsDeflate: false,
+    mailer,
+    resendCooldownMs: 0,
   });
   const { port } = await srv.start();
   const baseHttp = `http://127.0.0.1:${port}`;
   const wsUrl = `ws://127.0.0.1:${port}/ws`;
 
   const sockets: WebSocket[] = [];
-  const openClient = async () => {
-    const ws = await connectWs(wsUrl);
+  const openClient = async (token: string) => {
+    const ws = await connectWs(`${wsUrl}?token=${encodeURIComponent(token)}`);
     sockets.push(ws);
     return { ws, q: createMsgQueue(ws) };
   };
 
   try {
+    const hostPub = await registerAndVerifyAccount(baseHttp, mailer, {
+      email: 'pubhost@example.com',
+      displayName: '领航员A',
+    });
+    const hostLock = await registerAndVerifyAccount(baseHttp, mailer, {
+      email: 'lockhost@example.com',
+      displayName: '船长B',
+    });
+    const guestLock = await registerAndVerifyAccount(baseHttp, mailer, {
+      email: 'guestlock@example.com',
+      displayName: '访客',
+    });
+    const player1 = await registerAndVerifyAccount(baseHttp, mailer, {
+      email: 'player1@example.com',
+      displayName: '玩家1',
+    });
+    const player2 = await registerAndVerifyAccount(baseHttp, mailer, {
+      email: 'player2@example.com',
+      displayName: '玩家2',
+    });
+    const player3 = await registerAndVerifyAccount(baseHttp, mailer, {
+      email: 'player3@example.com',
+      displayName: '玩家3',
+    });
+    const hostSave = await registerAndVerifyAccount(baseHttp, mailer, {
+      email: 'savehost@example.com',
+      displayName: '老船长',
+    });
     // 1. Create a public room (maxPlayers = 2) and a locked room (password = 'raft-42', maxPlayers = 3)
     const pubResp = await fetch(`${baseHttp}/api/rooms`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${hostPub.token}` },
       body: JSON.stringify({
         title: '公开休闲漂流',
         description: '欢迎萌新一起捞垃圾',
@@ -192,7 +225,7 @@ test('HTTP + WebSocket E2E: public & locked rooms, password retry, maxPlayers re
     const secretPwd = 'raft-42';
     const lockResp = await fetch(`${baseHttp}/api/rooms`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${hostLock.token}` },
       body: JSON.stringify({
         title: '暗号海盗船',
         description: '熟人开黑硬核局',
@@ -210,7 +243,9 @@ test('HTTP + WebSocket E2E: public & locked rooms, password retry, maxPlayers re
     assert.equal(lockData.room.status, 'waiting');
 
     // 2. GET /api/rooms lists both rooms and NEVER leaks plaintext password
-    const listResp = await fetch(`${baseHttp}/api/rooms`);
+    const listResp = await fetch(`${baseHttp}/api/rooms`, {
+      headers: { Authorization: `Bearer ${hostPub.token}` },
+    });
     assert.equal(listResp.status, 200);
     const listText = await listResp.text();
     assert.equal(listText.includes(secretPwd), false, 'GET /api/rooms must never leak password');
@@ -219,13 +254,15 @@ test('HTTP + WebSocket E2E: public & locked rooms, password retry, maxPlayers re
     assert.equal(listJson.rooms.length, 2);
 
     // Filter publicOnly=1
-    const pubOnlyResp = await fetch(`${baseHttp}/api/rooms?publicOnly=1`);
+    const pubOnlyResp = await fetch(`${baseHttp}/api/rooms?publicOnly=1`, {
+      headers: { Authorization: `Bearer ${hostPub.token}` },
+    });
     const pubOnlyJson = (await pubOnlyResp.json()) as { rooms: RoomPublicSummary[] };
     assert.equal(pubOnlyJson.rooms.length, 1);
     assert.equal(pubOnlyJson.rooms[0].roomId, pubData.room.roomId);
 
     // 3. Locked room rejects missing/wrong password without leaking state, then accepts correct password
-    const cLock = await openClient();
+    const cLock = await openClient(guestLock.token);
     cLock.q.send({
       type: 'join',
       roomCode: lockData.room.roomId,
@@ -268,9 +305,9 @@ test('HTTP + WebSocket E2E: public & locked rooms, password retry, maxPlayers re
     }
 
     // 4. Public room (maxPlayers = 2): 2 players join, 3rd player is rejected with ROOM_FULL
-    const c1 = await openClient();
-    const c2 = await openClient();
-    const c3 = await openClient();
+    const c1 = await openClient(player1.token);
+    const c2 = await openClient(player2.token);
+    const c3 = await openClient(player3.token);
 
     c1.q.send({ type: 'join', roomCode: pubData.room.roomId, name: '玩家1', charIndex: 0 });
     await c1.q.next((m) => m.type === 'welcome');
@@ -279,7 +316,9 @@ test('HTTP + WebSocket E2E: public & locked rooms, password retry, maxPlayers re
     await c2.q.next((m) => m.type === 'welcome');
 
     // hideFull=1 hides the now-full public room
-    const notFullResp = await fetch(`${baseHttp}/api/rooms?hideFull=1`);
+    const notFullResp = await fetch(`${baseHttp}/api/rooms?hideFull=1`, {
+      headers: { Authorization: `Bearer ${hostPub.token}` },
+    });
     const notFullJson = (await notFullResp.json()) as { rooms: RoomPublicSummary[] };
     assert.equal(
       notFullJson.rooms.some((r) => r.roomId === pubData.room.roomId),
@@ -301,7 +340,7 @@ test('HTTP + WebSocket E2E: public & locked rooms, password retry, maxPlayers re
     const exportedSave = sampleSim.exportSave();
     const saveRoomResp = await fetch(`${baseHttp}/api/rooms`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${hostSave.token}` },
       body: JSON.stringify({
         title: '老档重开',
         maxPlayers: 4,
@@ -321,7 +360,9 @@ test('HTTP + WebSocket E2E: public & locked rooms, password retry, maxPlayers re
     cLock.ws.close();
     await sleep(60);
 
-    const midResp = await fetch(`${baseHttp}/api/rooms/${pubData.room.roomId}`);
+    const midResp = await fetch(`${baseHttp}/api/rooms/${pubData.room.roomId}`, {
+      headers: { Authorization: `Bearer ${hostPub.token}` },
+    });
     if (midResp.status === 200) {
       const midJson = (await midResp.json()) as { room: RoomPublicSummary };
       assert.equal(midJson.room.currentPlayers, 0, 'Disconnected players must drop count to 0 immediately');
@@ -329,7 +370,9 @@ test('HTTP + WebSocket E2E: public & locked rooms, password retry, maxPlayers re
 
     // Wait past idleTimeoutMs (650ms)
     await sleep(750);
-    const afterCleanupResp = await fetch(`${baseHttp}/api/rooms`);
+    const afterCleanupResp = await fetch(`${baseHttp}/api/rooms`, {
+      headers: { Authorization: `Bearer ${hostPub.token}` },
+    });
     const afterCleanupJson = (await afterCleanupResp.json()) as { rooms: RoomPublicSummary[] };
     assert.equal(afterCleanupJson.rooms.length, 0, 'All empty rooms must be cleaned up after timeout');
   } finally {

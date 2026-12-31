@@ -56,7 +56,7 @@ export function stepProjectiles(
     proj.vy -= 9.5 * dt;
 
     if (proj.kind === 'firework' && proj.ttl <= 0.05) {
-      out.push({ kind: 'fireworkBurst', x: proj.x, z: proj.z, text: '✦ 烟花!' });
+      out.push({ kind: 'fireworkBurst', x: proj.x, z: proj.z, text: '烟花!' });
       projectiles.splice(i, 1);
       continue;
     }
@@ -413,7 +413,7 @@ export function stepEnemies(
                   e.phase = 'distracted';
                   e.timer = 4.2;
                 }
-                events.push({ kind: 'pillarSmash', x: px, z: pz, text: '★ 撞碎混凝土柱！犀牛鲨破防 -35' });
+                events.push({ kind: 'pillarSmash', x: px, z: pz, text: '撞碎混凝土柱！犀牛鲨破防 -35' });
                 smashedPillar = true;
                 break;
               }

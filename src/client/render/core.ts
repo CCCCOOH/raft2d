@@ -3031,7 +3031,7 @@ export class GameRenderer {
     );
     const sx = Math.max(padX, Math.min(w - padX, cx + cos * scale));
     const sy = Math.max(padY, Math.min(h - padY, cy + sin * scale));
-    const arrows = ['→', '↘', '↓', '↙', '←', '↖', '↑', '↗'];
+    const arrows = ['东', '东南', '南', '西南', '西', '西北', '北', '东北'];
     const sector = Math.round(((ang + Math.PI * 2) % (Math.PI * 2)) / (Math.PI / 4)) % 8;
     const fullText = `${arrows[sector]} ${text}`;
 
@@ -3116,7 +3116,7 @@ export class GameRenderer {
         bestIsl.lz,
         focusX,
         focusZ,
-        `🏝 ${bestIsl.name} ${bestIsl.shoreDist}m`,
+        `${bestIsl.name} ${bestIsl.shoreDist}m`,
         true
       );
     } else {
@@ -3136,7 +3136,7 @@ export class GameRenderer {
           0,
           focusX,
           focusZ,
-          `⛵ 木筏 ${Math.round(distFromRaft)}m`,
+          `木筏 ${Math.round(distFromRaft)}m`,
           false
         );
       } else {

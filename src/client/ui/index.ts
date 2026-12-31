@@ -17,3 +17,12 @@ export {
   type TitleScreenCallbacks,
   type UnifiedSettingsCallbacks,
 } from './navigationOverlays';
+export { AuthGateUI, type AuthGateCallbacks } from './authGate';
+export {
+  createProceduralIcon,
+  getProceduralIconSpec,
+  listProceduralIconNames,
+  setIconLabel,
+  type ProceduralIconName,
+  type ProceduralIconOptions,
+} from './proceduralIcons';

@@ -158,7 +158,7 @@ export function drawRadarScope(
         ctx.font = 'bold 10px monospace';
         ctx.textAlign = bx > cx ? 'right' : 'left';
         ctx.textBaseline = 'bottom';
-        const tag = `${b.dist}m${outOfRange ? '↗' : ''}`;
+        const tag = `${b.dist}m${outOfRange ? ' 越界' : ''}`;
         ctx.fillText(tag, bx + (bx > cx ? -9 : 9), by - 4);
       }
     } else if (b.isStory) {
@@ -302,7 +302,7 @@ export class RadarHudWidget {
     if (meta !== this.lastMeta) {
       this.lastMeta = meta;
       this.freqEl.textContent = `CH ${snap.nav.targetFrequency}`;
-      this.distEl.textContent = target ? `🔵 ${target.dist}m` : '扫描中';
+      this.distEl.textContent = target ? `目标 ${target.dist}m` : '扫描中';
     }
   }
 

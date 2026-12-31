@@ -92,9 +92,9 @@ export const STATION_META: Record<StationKind, StationMetaEntry> = {
   biofuelRefinerAdv: { name: '高级精炼器', short: '高炼', group: 'farm', uiCategory: 'survival', searchKeywords: ['油', '燃', '电', 'biofuel'], desc: '高效双倍生物燃料', blueprint: 'biofuelRefinerAdv', needsPower: true },
 
   // Pipes, Power & Economy
-  fuelPipe: { name: '燃料管道', short: '油管', group: 'power', uiCategory: 'collect', searchKeywords: ['管', '油', 'pipe'], desc: '连接燃料罐→引擎/充电机', blueprint: 'fuelPipe', walkable: true },
+  fuelPipe: { name: '燃料管道', short: '油管', group: 'power', uiCategory: 'collect', searchKeywords: ['管', '油', 'pipe'], desc: '连接燃料罐->引擎/充电机', blueprint: 'fuelPipe', walkable: true },
   biofuelTank: { name: '生物燃料罐', short: '油罐', group: 'power', uiCategory: 'collect', searchKeywords: ['罐', '油', 'tank'], desc: '储存燃油并经管网自动供油', blueprint: 'biofuelTank' },
-  waterPipe: { name: '淡水管道', short: '水管', group: 'power', uiCategory: 'collect', searchKeywords: ['管', '水', 'pipe'], desc: '连接储水箱→洒水器/净水器', blueprint: 'waterPipe', walkable: true },
+  waterPipe: { name: '淡水管道', short: '水管', group: 'power', uiCategory: 'collect', searchKeywords: ['管', '水', 'pipe'], desc: '连接储水箱->洒水器/净水器', blueprint: 'waterPipe', walkable: true },
   waterTank: { name: '储水箱', short: '水箱', group: 'power', uiCategory: 'collect', searchKeywords: ['罐', '水', '箱', 'tank'], desc: '蓄水并经管网自动灌溉', blueprint: 'waterTank' },
   sprinkler: { name: '洒水器', short: '洒水', group: 'power', uiCategory: 'collect', searchKeywords: ['水', '洒', '浇', '自动', 'sprinkler'], desc: '耗电自动浇灌周边草地/种植盆', blueprint: 'sprinkler', needsPower: true },
   batteryCharger: { name: '燃料充电机', short: '充电', group: 'power', uiCategory: 'nav', searchKeywords: ['电', '充', 'charger'], desc: '消耗生物燃料给电池充电', blueprint: 'batteryCharger' },

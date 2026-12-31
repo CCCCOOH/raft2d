@@ -166,7 +166,7 @@ export class ExtendedUIPanels {
     this.cloudSavePillEl.id = 'raft-cloud-save-status';
     this.cloudSavePillEl.className = 'hud-cloud-save is-idle';
     this.cloudSavePillEl.title = '服务端自动云存档（定时与关键节点自动同步）';
-    this.cloudSavePillEl.textContent = '☁ 云同步';
+    this.cloudSavePillEl.textContent = '云同步';
     this.stripEl.appendChild(this.cloudSavePillEl);
 
     document.body.appendChild(this.stripEl);
@@ -284,19 +284,19 @@ export class ExtendedUIPanels {
     const worldTip = worldName ? `世界「${worldName}」` : '当前世界';
     if (status === 'saving') {
       this.cloudSavePillEl.className = 'hud-cloud-save is-saving';
-      this.cloudSavePillEl.textContent = '☁ 同步中…';
+      this.cloudSavePillEl.textContent = '同步中…';
       this.cloudSavePillEl.title = `${worldTip} · 正在自动保存至服务端`;
     } else if (status === 'error') {
       this.cloudSavePillEl.className = 'hud-cloud-save is-error';
-      this.cloudSavePillEl.textContent = '☁ 保存重试中';
+      this.cloudSavePillEl.textContent = '保存重试中';
       this.cloudSavePillEl.title = `${worldTip} · 上次自动保存失败，将稍后重试`;
     } else if (t) {
       this.cloudSavePillEl.className = 'hud-cloud-save is-saved';
-      this.cloudSavePillEl.textContent = `☁ 已保存 ${t}`;
+      this.cloudSavePillEl.textContent = `已保存 ${t}`;
       this.cloudSavePillEl.title = `${worldTip} · 已于 ${t} 自动同步到服务端云存档`;
     } else {
       this.cloudSavePillEl.className = 'hud-cloud-save is-idle';
-      this.cloudSavePillEl.textContent = '☁ 云同步';
+      this.cloudSavePillEl.textContent = '云同步';
       this.cloudSavePillEl.title = `${worldTip} · 服务端自动云存档已开启`;
     }
   }
@@ -345,9 +345,8 @@ export class ExtendedUIPanels {
       const sh = `${snap.clock.day}|${snap.clock.phase}|${wName}|${windDeg}|${speedTxt}|${snap.difficulty}|${me?.floor ?? 0}`;
       if (sh !== this.lastStripHash) {
         this.lastStripHash = sh;
-        const phaseIcon = snap.clock.phase === 'night' ? '🌙' : snap.clock.phase === 'dusk' ? '🌆' : '☀';
         this.stripInfoEl.textContent =
-          `${phaseIcon} 第${snap.clock.day}天 · ${wName} · 💨${windDeg}° · ${speedTxt} · ${DIFFICULTY_CONFIGS[snap.difficulty].label} · ${(me?.floor ?? 0) === 1 ? '2F' : '1F'}`;
+          `第${snap.clock.day}天 · ${wName} · 风${windDeg}° · ${speedTxt} · ${DIFFICULTY_CONFIGS[snap.difficulty].label} · ${(me?.floor ?? 0) === 1 ? '2F' : '1F'}`;
       }
     }
 
@@ -373,7 +372,7 @@ export class ExtendedUIPanels {
       this.lastVictory = showVic;
       this.victoryBanner.style.display = showVic ? 'block' : 'none';
       if (showVic) {
-        this.victoryBanner.textContent = '★ 已抵达乌托邦通关主线！你仍可在当前海域自由航行与建造！';
+        this.victoryBanner.textContent = '已抵达乌托邦通关主线！你仍可在当前海域自由航行与建造！';
       }
     }
 
@@ -448,7 +447,7 @@ export class ExtendedUIPanels {
         `background:${done ? '#2e3d2b' : discovered ? '#332d26' : '#211d1a'};opacity:${discovered || done ? 1 : 0.6};`;
       card.innerHTML =
         `<div style="display:flex;justify-content:space-between;font-weight:bold;color:${done ? '#a3d17d' : '#e6d39c'};">` +
-        `<span>${ch.subtitle}</span><span>${done ? '✔ 已通关' : discovered ? `频率 ${ch.code}` : '????'}</span></div>` +
+        `<span>${ch.subtitle}</span><span>${done ? '已通关' : discovered ? `频率 ${ch.code}` : '????'}</span></div>` +
         `<div style="font-size:14px;margin:4px 0;">${ch.name}</div>` +
         `<div style="font-size:11px;color:#c2b69e;">${discovered ? ch.puzzleHint : '推进前一章解锁频率'}</div>` +
         (done ? `<div style="font-size:11px;color:#d6cfa8;margin-top:6px;">${ch.noteText}</div>` : '');
@@ -592,7 +591,7 @@ export class ExtendedUIPanels {
       const info = document.createElement('div');
       info.style.flex = '1';
       info.innerHTML =
-        `<div style="font-weight:bold;font-size:13px;color:${unlocked ? '#f0e2be' : '#9c9284'};">${unlocked ? '' : '🔒 '}${meta.name}${meta.floorReq === 1 ? ' <span style="font-size:10px;color:#8bc4d4;">[2F]</span>' : ''}${unlocked && deficits.length > 0 ? ' <span style="font-size:10px;color:#7cd8ff;">[可放蓝图]</span>' : ''}</div>` +
+        `<div style="font-weight:bold;font-size:13px;color:${unlocked ? '#f0e2be' : '#9c9284'};">${unlocked ? '' : '未解锁 '}${meta.name}${meta.floorReq === 1 ? ' <span style="font-size:10px;color:#8bc4d4;">[2F]</span>' : ''}${unlocked && deficits.length > 0 ? ' <span style="font-size:10px;color:#7cd8ff;">[可放蓝图]</span>' : ''}</div>` +
         `<div style="font-size:10px;color:#bfb49c;">${meta.desc}</div>`;
       if (unlocked) {
         info.appendChild(this.renderCostLine(cost, me, isCreative));
@@ -654,9 +653,9 @@ export class ExtendedUIPanels {
     const legend = document.createElement('div');
     legend.style.cssText = 'display:flex;gap:10px;font-size:11px;color:#c2b69e;';
     legend.innerHTML =
-      '<span><b style="color:#5cd0ff;">●</b> 主线目标</span>' +
-      '<span><b style="color:#74f08e;">●</b> 资源岛</span>' +
-      '<span><b style="color:#f2e8cf;">▲</b> 船头朝向</span>';
+      '<span style="color:#5cd0ff;">主线目标</span>' +
+      '<span style="color:#74f08e;">资源岛</span>' +
+      '<span style="color:#f2e8cf;">船头朝向</span>';
 
     leftCol.append(canvas, legend);
 
@@ -671,8 +670,8 @@ export class ExtendedUIPanels {
         ? 'background:#1e382b;color:#8ef0b0;'
         : 'background:#3d241e;color:#f0a38b;');
     status.textContent = snap.nav.receiverReady
-      ? `✔ 雷达系统在线 · 2F 天线 ${snap.nav.antennaCount}/3 · 扫描半径 320m`
-      : `⚠ ${snap.nav.receiverError}（需 1 台通电接收器 + 2F 架设 ≥3 根间距 ≥4 格天线）`;
+      ? `雷达系统在线 · 2F 天线 ${snap.nav.antennaCount}/3 · 扫描半径 320m`
+      : `警告：${snap.nav.receiverError}（需 1 台通电接收器 + 2F 架设 ≥3 根间距 ≥4 格天线）`;
     rightCol.appendChild(status);
 
     // 4-Digit Frequency Dial (steppers + direct input)
@@ -689,7 +688,7 @@ export class ExtendedUIPanels {
       const col = document.createElement('div');
       col.style.cssText = 'display:flex;flex-direction:column;align-items:center;gap:2px;';
       const up = document.createElement('button');
-      up.textContent = '▲';
+      up.textContent = '上';
       up.style.cssText = 'width:28px;height:18px;font-size:9px;background:#3a332b;color:#e6deca;border:1.5px solid #151210;border-radius:3px;cursor:pointer;';
       up.onclick = () => {
         const next = [...freqDigits];
@@ -700,7 +699,7 @@ export class ExtendedUIPanels {
       val.textContent = String(freqDigits[i]);
       val.style.cssText = 'width:28px;height:28px;display:flex;align-items:center;justify-content:center;font-family:monospace;font-size:17px;font-weight:bold;background:#12241d;color:#7fe0a3;border:2px solid #151210;border-radius:4px;';
       const dn = document.createElement('button');
-      dn.textContent = '▼';
+      dn.textContent = '下';
       dn.style.cssText = 'width:28px;height:18px;font-size:9px;background:#3a332b;color:#e6deca;border:1.5px solid #151210;border-radius:3px;cursor:pointer;';
       dn.onclick = () => {
         const next = [...freqDigits];
@@ -738,7 +737,7 @@ export class ExtendedUIPanels {
         const active = snap.nav.targetFrequency === ch.code;
         const done = snap.story.completedIslands.includes(ch.id);
         const cb = document.createElement('button');
-        cb.textContent = `${done ? '✔' : '🔵'} ${ch.name} [${ch.code}]`;
+        cb.textContent = `${done ? '[完成]' : '[待办]'} ${ch.name} [${ch.code}]`;
         cb.style.cssText =
           `padding:3px 7px;font-size:11px;border:1.5px solid ${active ? '#5cd0ff' : '#151210'};border-radius:4px;cursor:pointer;` +
           (active ? 'background:#1e3f52;color:#bceeff;font-weight:bold;' : 'background:#332d26;color:#e6deca;');
@@ -768,7 +767,7 @@ export class ExtendedUIPanels {
         it.style.cssText =
           `padding:6px 9px;border:2px solid #151210;border-radius:5px;background:${b.isTarget ? '#1c3a4c' : '#243028'};` +
           `display:flex;justify-content:space-between;align-items:center;font-size:12px;`;
-        const dot = b.isTarget ? '🔵' : b.isStory ? '💠' : '🟢';
+        const dot = b.isTarget ? '[目标]' : b.isStory ? '[主线]' : '[资源]';
         const sector = this.formatRelativeSector(b.bearingDeg);
         it.innerHTML =
           `<span>${dot} <b>${b.name}</b> ${b.code ? `[${b.code}]` : ''}</span>` +

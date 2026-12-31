@@ -780,7 +780,7 @@ export class WorldRenderExtension {
         if (t.station === 'sign' && t.stationLabel) {
           const lk = `sign_${k}`;
           seenLabels.add(lk);
-          this.updateExtLabel(lk, wc.x, yLabel, wc.z, `🪧 ${t.stationLabel}`, null);
+          this.updateExtLabel(lk, wc.x, yLabel, wc.z, `${t.stationLabel}`, null);
         } else if (t.station === 'engine' && (t.stationToggle || t.stationFuel > 0)) {
           const lk = `eng_${k}`;
           seenLabels.add(lk);
@@ -850,7 +850,7 @@ export class WorldRenderExtension {
         ) {
           const lk = `rdy_${k}`;
           seenLabels.add(lk);
-          this.updateExtLabel(lk, wc.x, yLabel, wc.z, '★ 可收取 [E]', null);
+          this.updateExtLabel(lk, wc.x, yLabel, wc.z, '可收取 [E]', null);
         }
       }
     }

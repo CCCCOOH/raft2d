@@ -369,7 +369,7 @@ export class GameUI {
       this.lobbyRoomMetaEl.textContent = '';
       return;
     }
-    const lockTxt = info.hasPassword ? '🔒 加密房' : '公开房';
+    const lockTxt = info.hasPassword ? '加密房' : '公开房';
     const diffTxt = DIFFICULTY_CONFIGS[info.difficulty]?.label ?? info.difficulty;
     const descPart = info.description ? ` · ${info.description}` : '';
     this.lobbyRoomMetaEl.textContent = `${info.title}（${lockTxt} · ${info.currentPlayers}/${info.maxPlayers}人 · ${diffTxt}）${descPart}`;
@@ -607,7 +607,7 @@ export class GameUI {
     this.hudMenuMiniBtn.type = 'button';
     this.hudMenuMiniBtn.id = 'hud-menu-btn';
     this.hudMenuMiniBtn.className = 'ink-btn copy-mini hud-menu-mini';
-    this.hudMenuMiniBtn.textContent = '☰ 菜单';
+    this.hudMenuMiniBtn.textContent = '菜单';
     this.hudMenuMiniBtn.title = '打开房间菜单（保存 / 设置 / 退出房间）[Esc]';
     this.hudMenuMiniBtn.addEventListener('click', () => {
       this.hudMenuMiniBtn.blur();
@@ -618,7 +618,7 @@ export class GameUI {
     this.settingsBtn.type = 'button';
     this.settingsBtn.className = 'ink-btn icon-mini-btn';
     this.settingsBtn.setAttribute('aria-label', '游戏设置');
-    this.settingsBtn.textContent = '⚙';
+    this.settingsBtn.textContent = '设置';
     this.settingsBtn.addEventListener('click', () => {
       this.settingsBtn.blur();
       this.actions.onOpenSettings();
@@ -1538,7 +1538,7 @@ export class GameUI {
     const topHash = `${snapshot.roomCode}|${rTitle}|${rDesc}|${rLock}|${rHost}|${snapshot.players.length}|${maxPlayers}|${timeStr}|${snapshot.tiles.length}|${snapshot.stats.sharksKilled}`;
     if (topHash !== this.lastTopStatsHash) {
       this.lastTopStatsHash = topHash;
-      const lockPrefix = rLock ? '🔒 ' : '';
+      const lockPrefix = rLock ? '加密 ' : '';
       const shortTitle = rTitle.length > 14 ? `${rTitle.slice(0, 14)}…` : rTitle;
       this.roomBadge.className = 'room-stat room-title-badge';
       this.roomBadge.textContent = shortTitle
@@ -1549,7 +1549,7 @@ export class GameUI {
         `房间标题：${rTitle || `漂流木筏 #${snapshot.roomCode}`}`,
         `房间号：${snapshot.roomCode}`,
         `描述：${rDesc || '无'}`,
-        `加密状态：${rLock ? '🔒 已加密' : '公开房间'}`,
+        `加密状态：${rLock ? '已加密' : '公开房间'}`,
         `房主：${rHost || '船长'} · 人数：${snapshot.players.length}/${maxPlayers} · 难度：${diffLabel}`,
       ].join('\n');
       this.playerCountBadge.textContent = `${snapshot.players.length}/${maxPlayers}`;
@@ -1734,7 +1734,7 @@ export class GameUI {
       this.lastVitalBonus[key] = b;
       entry.fill.style.width = `${v}%`;
       entry.bonusFill.style.width = `${b}%`;
-      entry.num.textContent = b > 0 ? `${v} +${b}★` : `${v}`;
+      entry.num.textContent = b > 0 ? `${v} +${b}` : `${v}`;
       entry.num.classList.toggle('has-bonus', b > 0);
     }
     if (this.lastVitalLow[key] !== isLow) {
@@ -1954,7 +1954,7 @@ export class GameUI {
     this.invChestPane.classList.toggle('hidden', !chest);
     this.invCard.classList.toggle('dual-pane', Boolean(chest));
     this.invTitle.textContent = chest
-      ? `${chest.name}双栏存取 (左侧背包 ↔ 右侧储物)`
+      ? `${chest.name}双栏存取 (左侧背包 / 右侧储物)`
       : `随身背包 (${backpackCount}格 + 10格快捷栏 + 6装备槽)`;
 
     const playerRef: ContainerRef = { kind: 'player' };
@@ -2445,7 +2445,7 @@ export class GameUI {
         const btn = document.createElement('button');
         btn.className = `ink-btn hb-action${unlocked && afford ? ' primary' : ' btn-disabled'}`;
         btn.setAttribute('aria-disabled', String(!unlocked || !afford));
-        btn.textContent = !unlocked ? '🔒 未解锁' : afford ? '制作' : '缺材料';
+        btn.textContent = !unlocked ? '未解锁' : afford ? '制作' : '缺材料';
         btn.addEventListener('click', () => {
           if (!unlocked) {
             sound.playReject();
@@ -2596,7 +2596,7 @@ export class GameUI {
           !e.unlocked ? ' btn-disabled' : afford ? ' primary' : ' blueprint-accent'
         }`;
         btn.setAttribute('aria-disabled', String(!e.unlocked));
-        btn.textContent = !e.unlocked ? '🔒 未解锁' : afford ? '放置' : canRepair ? '修/蓝图' : '放蓝图';
+        btn.textContent = !e.unlocked ? '未解锁' : afford ? '放置' : canRepair ? '修/蓝图' : '放蓝图';
         btn.addEventListener('click', () => {
           if (!e.unlocked) {
             sound.playReject();
@@ -2671,7 +2671,7 @@ export class GameUI {
       const btn = document.createElement('button');
       btn.className = `ink-btn hb-action${canDo ? ' primary' : ' btn-disabled'}`;
       btn.setAttribute('aria-disabled', String(!canDo));
-      btn.textContent = done ? '✓ 已研究' : !hasRT ? '需研究台' : owned >= 1 ? '提交研究' : '缺材料';
+      btn.textContent = done ? '已研究' : !hasRT ? '需研究台' : owned >= 1 ? '提交研究' : '缺材料';
       btn.addEventListener('click', () => {
         if (done) return;
         if (!hasRT) {

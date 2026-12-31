@@ -10,12 +10,14 @@ import {
   readJsonWithBackupFallback,
 } from '../server/cloudSaveStore.js';
 import { createRaftServer } from '../server/serverApp.js';
+import { MemoryMailer } from '../server/mailer.js';
+import { registerAndVerifyAccount } from './helpers/accountTestHelper.js';
 import { tileKey } from '../src/shared/constants.js';
+import { accountStorageKey } from '../src/shared/account.js';
 import type {
   ClientMessage,
   CloudWorldSummary,
   GameSnapshot,
-  PlayerIdentityProfile,
   RoomPublicSummary,
   ServerMessage,
 } from '../src/shared/types.js';
@@ -119,6 +121,7 @@ test('Atomic write rotates .bak1/.bak2 backups and automatically recovers from c
 
 test('Cloud save E2E: create world, mutate raft/chest/blueprint/inventory, saveAndLeave, restart server, reload & verify full recovery', async () => {
   const saveDir = fs.mkdtempSync(path.join(os.tmpdir(), 'raft2d-cloud-e2e-'));
+  const mailer = new MemoryMailer();
   let srv1 = createRaftServer({
     port: 0,
     host: '127.0.0.1',
@@ -129,6 +132,8 @@ test('Cloud save E2E: create world, mutate raft/chest/blueprint/inventory, saveA
     roomIdleTimeoutMs: 5_000,
     heartbeatIntervalMs: 60_000,
     wsDeflate: false,
+    mailer,
+    resendCooldownMs: 0,
   });
 
   let srv2: ReturnType<typeof createRaftServer> | null = null;
@@ -139,25 +144,18 @@ test('Cloud save E2E: create world, mutate raft/chest/blueprint/inventory, saveA
     const http1 = `http://127.0.0.1:${port1}`;
     const wsUrl1 = `ws://127.0.0.1:${port1}/ws`;
 
-    // 1. Issue stable playerToken via /api/identity
-    const idResp = await fetch(`${http1}/api/identity`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: '云船长', charIndex: 2 }),
+    // 1. Register and verify two accounts (owner + other for ownership checks)
+    const owner = await registerAndVerifyAccount(http1, mailer, {
+      email: 'cloud-owner@example.com',
+      displayName: '云船长',
     });
-    assert.equal(idResp.status, 200);
-    const idJson = (await idResp.json()) as { ok: boolean; identity: PlayerIdentityProfile };
-    assert.equal(idJson.ok, true);
-    const token = idJson.identity.token;
-    assert.ok(token.startsWith('pt_'));
-
-    // Also issue a second player token (for ownership check)
-    const id2Resp = await fetch(`${http1}/api/identity`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: '路人乙', charIndex: 1 }),
+    const other = await registerAndVerifyAccount(http1, mailer, {
+      email: 'cloud-other@example.com',
+      displayName: '路人乙',
     });
-    const tokenOther = ((await id2Resp.json()) as { identity: PlayerIdentityProfile }).identity.token;
+    const token = owner.token;
+    assert.ok(token.startsWith('st_'));
+    const tokenOther = other.token;
 
     // 2. Create a new cloud world & room
     const createResp = await fetch(`${http1}/api/rooms`, {
@@ -183,7 +181,7 @@ test('Cloud save E2E: create world, mutate raft/chest/blueprint/inventory, saveA
     assert.ok(worldId);
 
     // 3. Join room via WS with playerToken
-    const ws1 = await connectWs(wsUrl1);
+    const ws1 = await connectWs(`${wsUrl1}?token=${encodeURIComponent(token)}`);
     sockets.push(ws1);
     const q1 = createMsgQueue(ws1);
     q1.send({
@@ -281,7 +279,7 @@ test('Cloud save E2E: create world, mutate raft/chest/blueprint/inventory, saveA
     assert.equal(fs.existsSync(storeCheck.worldFilePath(worldId)), true);
     assert.equal(fs.existsSync(`${storeCheck.worldFilePath(worldId)}.bak1`), true);
     assert.equal(fs.existsSync(storeCheck.metaFilePath(worldId)), true);
-    assert.equal(fs.existsSync(storeCheck.playerFilePath(worldId, token)), true);
+    assert.equal(fs.existsSync(storeCheck.playerFilePath(worldId, accountStorageKey(owner.userId))), true);
 
     // 6. Destroy server 1 completely and start brand-new server 2 pointing to same saveDir!
     await srv1.close();
@@ -291,6 +289,8 @@ test('Cloud save E2E: create world, mutate raft/chest/blueprint/inventory, saveA
       host: '127.0.0.1',
       saveDir,
       enableDiskSaves: true,
+      mailer,
+      resendCooldownMs: 0,
       roomIdleTimeoutMs: 5_000,
       heartbeatIntervalMs: 60_000,
       wsDeflate: false,
@@ -344,7 +344,7 @@ test('Cloud save E2E: create world, mutate raft/chest/blueprint/inventory, saveA
     assert.equal(reopenJson.room.day, 6);
     assert.equal(reopenJson.room.worldName, '晴空漂流记·二期');
 
-    const ws2 = await connectWs(wsUrl2);
+    const ws2 = await connectWs(`${wsUrl2}?token=${encodeURIComponent(token)}`);
     sockets.push(ws2);
     const q2 = createMsgQueue(ws2);
     q2.send({

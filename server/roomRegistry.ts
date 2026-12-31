@@ -52,6 +52,7 @@ export interface ManagedRoom<TClient> {
   worldId: string;
   worldName: string;
   ownerToken: string;
+  hostUserId: string;
   title: string;
   description: string;
   passwordHash: string | null;
@@ -73,6 +74,8 @@ export interface ManagedRoom<TClient> {
   tickMsMax: number;
   lastPayloadBytes: number;
   fullPayloadBytes: number;
+  matchSettled: boolean;
+  startedAt: number;
 }
 
 export interface RoomRegistryOptions {
@@ -91,6 +94,7 @@ export interface CreateRoomCloudContext {
   worldId: string;
   worldName: string;
   ownerToken: string;
+  hostUserId?: string;
   savePayload?: SaveFilePayload;
 }
 
@@ -267,6 +271,7 @@ export class RoomRegistry<TClient = unknown> {
       sim,
       clients: new Map(),
       clientTokens: new Map(),
+      hostUserId: cloudCtx?.hostUserId || '',
       hostId: null,
       hostName: data.hostName || '船长',
       createdAt: now,
@@ -281,6 +286,8 @@ export class RoomRegistry<TClient = unknown> {
       tickMsMax: 0,
       lastPayloadBytes: 0,
       fullPayloadBytes: 0,
+      matchSettled: false,
+      startedAt: now,
     };
 
     this.rooms.set(code, room);
@@ -293,7 +300,7 @@ export class RoomRegistry<TClient = unknown> {
 
   private createFallbackPublicRoom(
     code: string,
-    opts: { hostName?: string; difficulty?: DifficultyId; ownerToken?: string },
+    opts: { hostName?: string; difficulty?: DifficultyId; ownerToken?: string; hostUserId?: string },
     now: number
   ): ManagedRoom<TClient> {
     const sim = new RaftSimulation(code, undefined, opts.difficulty ?? 'normal');
@@ -307,6 +314,7 @@ export class RoomRegistry<TClient = unknown> {
       worldId: saved?.worldId || generateWorldId(),
       worldName: saved?.worldName || worldName,
       ownerToken: opts.ownerToken || saved?.ownerToken || '',
+      hostUserId: opts.hostUserId || '',
       title: worldName,
       description: '',
       passwordHash: null,
@@ -328,6 +336,8 @@ export class RoomRegistry<TClient = unknown> {
       tickMsMax: 0,
       lastPayloadBytes: 0,
       fullPayloadBytes: 0,
+      matchSettled: false,
+      startedAt: now,
     };
     this.rooms.set(code, room);
     return room;
@@ -342,6 +352,7 @@ export class RoomRegistry<TClient = unknown> {
       hostName?: string;
       difficulty?: DifficultyId;
       playerToken?: string;
+      hostUserId?: string;
     } = {},
     now = Date.now()
   ): AuthorizeJoinResult<TClient> {
@@ -372,6 +383,7 @@ export class RoomRegistry<TClient = unknown> {
           hostName: opts.hostName,
           difficulty: opts.difficulty,
           ownerToken: opts.playerToken,
+          hostUserId: opts.hostUserId,
         },
         now
       );
@@ -450,14 +462,21 @@ export class RoomRegistry<TClient = unknown> {
     charIndex: number,
     now = Date.now(),
     playerToken?: string,
-    savedPlayer?: PlayerWorldSave | null
+    savedPlayer?: PlayerWorldSave | null,
+    opts?: { hostUserId?: string }
   ): { isNew: boolean; restoredFromSave: boolean } {
     const isNew = !room.clients.has(clientId);
     let restoredFromSave = false;
     room.emptySince = null;
+    const hostUserId = opts?.hostUserId || room.hostUserId;
     if (isNew) {
       room.clients.set(clientId, client);
-      if (!room.hostId) {
+      if (hostUserId) {
+        // Account-bound host ownership: the host seat always belongs to hostUserId.
+        if (hostUserId === room.hostUserId && !room.hostId) {
+          room.hostId = clientId;
+        }
+      } else if (!room.hostId) {
         room.hostId = clientId;
       }
       room.sim.addPlayer(clientId, playerName, charIndex);
@@ -533,11 +552,16 @@ export class RoomRegistry<TClient = unknown> {
     room.sim.invalidateDeltaCache();
 
     if (room.hostId === clientId) {
-      const nextHost = room.clients.keys().next().value as string | undefined;
-      room.hostId = nextHost ?? null;
-      if (nextHost) {
-        const nextPlayer = room.sim.players.get(nextHost);
-        if (nextPlayer?.name) room.hostName = nextPlayer.name;
+      if (room.hostUserId) {
+        // Host ownership is bound to hostUserId: keep ownership for reconnection.
+        room.hostId = null;
+      } else {
+        const nextHost = room.clients.keys().next().value as string | undefined;
+        room.hostId = nextHost ?? null;
+        if (nextHost) {
+          const nextPlayer = room.sim.players.get(nextHost);
+          if (nextPlayer?.name) room.hostName = nextPlayer.name;
+        }
       }
     }
 

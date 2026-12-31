@@ -19,6 +19,8 @@ import type {
   CloudWorldSummary,
   RoomPublicSummary,
 } from '../../shared/types';
+import { maskEmail, type AccountProfile } from '../../shared/account';
+import { createProceduralIcon } from './proceduralIcons';
 import { userSettings, type UiScaleOption, type UserSettings } from '../settings';
 import { sound } from '../sound';
 import type { SpriteLibrary } from '../sprites';
@@ -69,6 +71,7 @@ export interface TitleScreenCallbacks {
   onOpenCloudWorlds: () => void;
   onOpenSettings: () => void;
   onProfileChange: (name: string, charIndex: number) => void;
+  onSwitchAccount: () => void;
 }
 
 export class TitleScreenUI {
@@ -81,6 +84,9 @@ export class TitleScreenUI {
   private continueSubEl!: HTMLSpanElement;
   private cloudCountBadge!: HTMLSpanElement;
   private identityHintEl!: HTMLDivElement;
+  private accountNameEl!: HTMLSpanElement;
+  private accountEmailEl!: HTMLSpanElement;
+  private switchAccountBtn!: HTMLButtonElement;
   private visible = false;
   private playerName: string;
   private charIndex: number;
@@ -132,13 +138,18 @@ export class TitleScreenUI {
     });
   }
 
-  setIdentityReady(token: string | null): void {
-    if (!token) {
-      this.identityHintEl.textContent = '☁ 正在连接云存档身份...';
+  setAccount(profile: AccountProfile | null): void {
+    if (!profile) {
+      this.accountNameEl.textContent = '未登录账号';
+      this.accountEmailEl.textContent = '登录并验证邮箱后启用云存档';
+      this.switchAccountBtn.disabled = true;
+      this.identityHintEl.textContent = '请先登录已完成邮箱验证的账号';
       return;
     }
-    const shortId = token.slice(-6).toUpperCase();
-    this.identityHintEl.textContent = `☁ 云存档已就绪 · 识别码 ${shortId}`;
+    this.accountNameEl.textContent = profile.displayName;
+    this.accountEmailEl.textContent = `${maskEmail(profile.email)} · 已绑定`;
+    this.switchAccountBtn.disabled = false;
+    this.identityHintEl.textContent = `云存档已就绪 · 账号等级 ${profile.level} · 对局 ${profile.gamesPlayed}`;
   }
 
   setCloudWorlds(worlds: CloudWorldSummary[]): void {
@@ -148,11 +159,11 @@ export class TitleScreenUI {
     if (latest) {
       const diffLbl = DIFFICULTY_CONFIGS[latest.difficulty]?.label ?? latest.difficulty;
       const hostedTag = latest.activeRoomId ? ` · 航行中 #${latest.activeRoomId}` : '';
-      this.continueBtn.querySelector('.title-btn-main')!.textContent = '▶ 继续最近世界';
+      this.continueBtn.querySelector('.title-btn-main')!.textContent = '继续最近世界';
       this.continueSubEl.textContent = `${latest.name} · 第${latest.day}天 · ${diffLbl} · ${latest.tileCount}格${hostedTag}`;
       this.continueSubEl.classList.remove('hidden');
     } else {
-      this.continueBtn.querySelector('.title-btn-main')!.textContent = '＋ 快速开房 / 新建世界';
+      this.continueBtn.querySelector('.title-btn-main')!.textContent = '快速开房 / 新建世界';
       this.continueSubEl.textContent = '创建你的首个云存档漂流海域';
       this.continueSubEl.classList.remove('hidden');
     }
@@ -221,6 +232,29 @@ export class TitleScreenUI {
 
     profCard.append(nameCol, charPicker);
 
+    // Account binding bar
+    const accountBar = document.createElement('div');
+    accountBar.className = 'title-account-bar';
+    const accountAvatar = createProceduralIcon('user', { size: 18 });
+    const accountText = document.createElement('div');
+    accountText.className = 'title-account-text';
+    this.accountNameEl = document.createElement('span');
+    this.accountNameEl.className = 'title-account-name';
+    this.accountNameEl.textContent = '未登录账号';
+    this.accountEmailEl = document.createElement('span');
+    this.accountEmailEl.className = 'title-account-email';
+    this.accountEmailEl.textContent = '登录并验证邮箱后启用云存档';
+    accountText.append(this.accountNameEl, this.accountEmailEl);
+    this.switchAccountBtn = document.createElement('button');
+    this.switchAccountBtn.type = 'button';
+    this.switchAccountBtn.className = 'ink-btn title-account-switch';
+    this.switchAccountBtn.append(
+      createProceduralIcon('switch', { size: 14 }),
+      document.createTextNode('切换账号')
+    );
+    this.switchAccountBtn.addEventListener('click', () => this.cb.onSwitchAccount());
+    accountBar.append(accountAvatar, accountText, this.switchAccountBtn);
+
     // Primary Menu Actions
     const actions = document.createElement('div');
     actions.className = 'title-menu-actions';
@@ -231,7 +265,7 @@ export class TitleScreenUI {
     this.continueBtn.className = 'ink-btn primary title-main-btn title-continue-btn';
     const contMain = document.createElement('span');
     contMain.className = 'title-btn-main';
-    contMain.textContent = '＋ 快速开房 / 新建世界';
+    contMain.textContent = '快速开房 / 新建世界';
     this.continueSubEl = document.createElement('span');
     this.continueSubEl.className = 'title-btn-sub';
     this.continueSubEl.textContent = '创建你的首个云存档漂流海域';
@@ -244,9 +278,13 @@ export class TitleScreenUI {
     lobbyBtn.type = 'button';
     lobbyBtn.id = 'title-lobby-btn';
     lobbyBtn.className = 'ink-btn title-main-btn';
-    lobbyBtn.innerHTML =
-      '<span class="title-btn-main">⚓ 联机大厅</span>' +
-      '<span class="title-btn-sub">浏览活跃木筏 · 房间号直连 · 邀请好友开黑</span>';
+    const lobbyMain = document.createElement('span');
+    lobbyMain.className = 'title-btn-main';
+    lobbyMain.append(createProceduralIcon('anchor', { size: 16 }), document.createTextNode('联机大厅'));
+    const lobbySub = document.createElement('span');
+    lobbySub.className = 'title-btn-sub';
+    lobbySub.textContent = '浏览活跃木筏 · 房间号直连 · 邀请好友开黑';
+    lobbyBtn.append(lobbyMain, lobbySub);
     lobbyBtn.addEventListener('click', () => this.cb.onOpenLobby());
 
     const rowTwo = document.createElement('div');
@@ -257,7 +295,7 @@ export class TitleScreenUI {
     worldsBtn.id = 'title-worlds-btn';
     worldsBtn.className = 'ink-btn title-sub-btn';
     const wLbl = document.createElement('span');
-    wLbl.textContent = '☁ 云存档管理';
+    wLbl.append(createProceduralIcon('cloud', { size: 15 }), document.createTextNode('云存档管理'));
     this.cloudCountBadge = document.createElement('span');
     this.cloudCountBadge.className = 'title-count-pill';
     this.cloudCountBadge.textContent = '暂无存档';
@@ -268,7 +306,7 @@ export class TitleScreenUI {
     settingsBtn.type = 'button';
     settingsBtn.id = 'title-settings-btn';
     settingsBtn.className = 'ink-btn title-sub-btn';
-    settingsBtn.textContent = '⚙ 游戏设置';
+    settingsBtn.append(createProceduralIcon('settings', { size: 15 }), document.createTextNode('游戏设置'));
     settingsBtn.addEventListener('click', () => this.cb.onOpenSettings());
 
     rowTwo.append(worldsBtn, settingsBtn);
@@ -276,9 +314,9 @@ export class TitleScreenUI {
 
     this.identityHintEl = document.createElement('div');
     this.identityHintEl.className = 'title-footer-hint';
-    this.identityHintEl.textContent = '☁ 正在连接云存档身份...';
+    this.identityHintEl.textContent = '请先登录已完成邮箱验证的账号';
 
-    card.append(logoWrap, profCard, actions, this.identityHintEl);
+    card.append(logoWrap, profCard, accountBar, actions, this.identityHintEl);
     this.root.appendChild(card);
   }
 }
@@ -369,7 +407,7 @@ export class PauseMenuUI {
     }
     const titleRow = document.createElement('div');
     titleRow.className = 'pause-room-title';
-    titleRow.textContent = `${roomInfo.hasPassword ? '🔒 ' : ''}${roomInfo.title}`;
+    titleRow.textContent = `${roomInfo.hasPassword ? '加密 ' : ''}${roomInfo.title}`;
 
     const tagsRow = document.createElement('div');
     tagsRow.className = 'pause-room-tags';
@@ -391,7 +429,7 @@ export class PauseMenuUI {
     if (roomInfo.worldName) {
       const wRow = document.createElement('div');
       wRow.className = 'pause-room-world';
-      wRow.textContent = `☁ 云世界：${roomInfo.worldName}`;
+      wRow.textContent = `云世界：${roomInfo.worldName}`;
       this.roomMetaEl.appendChild(wRow);
     }
   }
@@ -399,19 +437,19 @@ export class PauseMenuUI {
   updateSaveStatus(status: CloudSaveStatus, savedAt: number | null, message?: string): void {
     if (status === 'saving') {
       this.saveNowBtn.disabled = true;
-      this.saveNowBtn.textContent = '☁ 正在同步云存档...';
-      this.saveStatusLineEl.textContent = '☁ 正在将木筏与背包状态安全写入服务端...';
+      this.saveNowBtn.textContent = '正在同步云存档...';
+      this.saveStatusLineEl.textContent = '正在将木筏与背包状态安全写入服务端...';
       this.saveStatusLineEl.className = 'pause-save-line is-saving';
     } else if (status === 'error') {
       this.saveNowBtn.disabled = false;
-      this.saveNowBtn.textContent = '☁ 重试立即保存';
-      this.saveStatusLineEl.textContent = message || '☁ 云同步异常，请重试保存';
+      this.saveNowBtn.textContent = '重试立即保存';
+      this.saveStatusLineEl.textContent = message || '云同步异常，请重试保存';
       this.saveStatusLineEl.className = 'pause-save-line is-error';
     } else {
       this.saveNowBtn.disabled = false;
-      this.saveNowBtn.textContent = '☁ 立即保存到云端';
+      this.saveNowBtn.textContent = '立即保存到云端';
       const t = formatClockHHMM(savedAt);
-      this.saveStatusLineEl.textContent = t ? `☁ 已自动云同步 · 上次保存 ${t}` : '☁ 服务端自动云存档已开启';
+      this.saveStatusLineEl.textContent = t ? `已自动云同步 · 上次保存 ${t}` : '服务端自动云存档已开启';
       this.saveStatusLineEl.className = 'pause-save-line is-saved';
     }
   }
@@ -484,7 +522,7 @@ export class PauseMenuUI {
 
     this.saveStatusLineEl = document.createElement('div');
     this.saveStatusLineEl.className = 'pause-save-line is-saved';
-    this.saveStatusLineEl.textContent = '☁ 服务端自动云存档已开启';
+    this.saveStatusLineEl.textContent = '服务端自动云存档已开启';
 
     // Main Menu Buttons
     this.mainBtnsWrap = document.createElement('div');
@@ -494,7 +532,7 @@ export class PauseMenuUI {
     resumeBtn.type = 'button';
     resumeBtn.id = 'pause-resume-btn';
     resumeBtn.className = 'ink-btn primary pause-btn';
-    resumeBtn.textContent = '▶ 继续游戏';
+    resumeBtn.textContent = '继续游戏';
     resumeBtn.addEventListener('click', () => {
       this.close();
       this.cb.onResume();
@@ -504,14 +542,14 @@ export class PauseMenuUI {
     this.saveNowBtn.type = 'button';
     this.saveNowBtn.id = 'pause-save-now-btn';
     this.saveNowBtn.className = 'ink-btn pause-btn';
-    this.saveNowBtn.textContent = '☁ 立即保存到云端';
+    this.saveNowBtn.textContent = '立即保存到云端';
     this.saveNowBtn.addEventListener('click', () => this.cb.onSaveNow());
 
     const settingsBtn = document.createElement('button');
     settingsBtn.type = 'button';
     settingsBtn.id = 'pause-settings-btn';
     settingsBtn.className = 'ink-btn pause-btn';
-    settingsBtn.textContent = '⚙ 游戏设置（键位 / 音画 / 网络）';
+    settingsBtn.textContent = '游戏设置（键位 / 音画 / 网络）';
     settingsBtn.addEventListener('click', () => this.cb.onOpenSettings());
 
     const divider = document.createElement('div');
@@ -521,14 +559,14 @@ export class PauseMenuUI {
     exitLobbyBtn.type = 'button';
     exitLobbyBtn.id = 'pause-exit-lobby-btn';
     exitLobbyBtn.className = 'ink-btn pause-btn warn-outline';
-    exitLobbyBtn.textContent = '⚓ 退出房间（保存并返回大厅）';
+    exitLobbyBtn.textContent = '退出房间（保存并返回大厅）';
     exitLobbyBtn.addEventListener('click', () => this.promptExit('lobby'));
 
     const exitTitleBtn = document.createElement('button');
     exitTitleBtn.type = 'button';
     exitTitleBtn.id = 'pause-exit-title-btn';
     exitTitleBtn.className = 'ink-btn pause-btn demolish-accent';
-    exitTitleBtn.textContent = '🏠 返回主菜单';
+    exitTitleBtn.textContent = '返回主菜单';
     exitTitleBtn.addEventListener('click', () => this.promptExit('title'));
 
     this.mainBtnsWrap.append(
@@ -1082,7 +1120,7 @@ export class ConnectionOverlayUI {
 
   showReconnecting(roomCode: string, attempt: number, maxAttempts: number): void {
     this.visible = true;
-    this.iconEl.textContent = '📡';
+    this.setConnIcon('radar');
     this.titleEl.textContent = `正在重连房间 #${roomCode}`;
     this.descEl.textContent = `网络连接中断，正在自动重连（第 ${attempt} / ${maxAttempts} 次尝试）… 你的云存档进度已在服务端安全保留。`;
     this.retryBtn.textContent = '立即重试';
@@ -1092,7 +1130,7 @@ export class ConnectionOverlayUI {
 
   showError(opts: { title: string; message: string; allowRetry?: boolean }): void {
     this.visible = true;
-    this.iconEl.textContent = '⚠';
+    this.setConnIcon('warning');
     this.titleEl.textContent = opts.title;
     this.descEl.textContent = opts.message;
     this.retryBtn.textContent = '重试连接';
@@ -1105,13 +1143,18 @@ export class ConnectionOverlayUI {
     this.root.classList.add('hidden');
   }
 
+  private setConnIcon(name: 'radar' | 'warning'): void {
+    this.iconEl.textContent = '';
+    this.iconEl.appendChild(createProceduralIcon(name, { size: 34 }));
+  }
+
   private buildDom(): void {
     const card = document.createElement('div');
     card.className = 'conn-card';
 
     this.iconEl = document.createElement('div');
     this.iconEl.className = 'conn-icon';
-    this.iconEl.textContent = '📡';
+    this.setConnIcon('radar');
 
     this.titleEl = document.createElement('div');
     this.titleEl.className = 'conn-title';
