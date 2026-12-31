@@ -318,14 +318,14 @@ export const ISLAND_COLLISION_CONFIG = {
 // ---------------------------------------------------------------------------
 export const SHARK_CONFIG = {
   getMaxHp(playerCount: number): number {
-    return Math.min(34, 16 + Math.max(1, playerCount) * 4);
+    return Math.min(46, 18 + Math.max(1, playerCount) * 5);
   },
   /** Initial grace patrol period before first raft attack (seconds) */
-  PATROL_INITIAL_MIN: 14,
-  PATROL_INITIAL_MAX: 22,
+  PATROL_INITIAL_MIN: 8,
+  PATROL_INITIAL_MAX: 12,
   /** Independent post-bite / post-retreat cooldown before next raft attack (Raft rhythm) */
-  BITE_COOLDOWN_MIN: 22,
-  BITE_COOLDOWN_MAX: 36,
+  BITE_COOLDOWN_MIN: 12,
+  BITE_COOLDOWN_MAX: 18,
   /** Recovery cooldown after a landed swimmer bite (3-bite lethal ~6-9s with telegraph + retreat) */
   PLAYER_BITE_COOLDOWN_MIN: 1.8,
   PLAYER_BITE_COOLDOWN_MAX: 2.4,
@@ -337,25 +337,27 @@ export const SHARK_CONFIG = {
   /** Max time shark spends approaching an unreachable/shore-safe swimmer before giving up */
   PLAYER_APPROACH_TIMEOUT: 6.0,
   /** Slower cooldown tick rate when raft is anchored or docked near an island */
-  ANCHORED_COOLDOWN_RATE: 0.6,
+  ANCHORED_COOLDOWN_RATE: 0.85,
   /** Distance from island boundary considered docked near island */
   ISLAND_SAFE_DIST: 18.0,
   /** Max distance from raft where shark will chase swimming players */
   PLAYER_AGGRO_MAX_DIST: 30.0,
   RESPAWN_MIN: 40,
   RESPAWN_MAX: 55,
-  APPROACH_SPEED: 5.3,
+  APPROACH_SPEED: 6.0,
   /** Faster lunge pursuit speed when actively hunting a swimmer in water */
-  SWIMMER_APPROACH_SPEED: 6.4,
+  SWIMMER_APPROACH_SPEED: 7.0,
   /** Clear telegraph windup before single-settlement bite (seconds) */
   TELEGRAPH_DURATION: 1.65,
+  /** Shorter repeat-bite windup while latched onto a building (gnawing without release). */
+  CHEW_TELEGRAPH_DURATION: 0.75,
   /** Crisp lunge telegraph when chasing a swimmer in open water (counterable with spear) */
   SWIMMER_TELEGRAPH_DURATION: 0.85,
   /** Single-bite animation window; strictly 1 damage settlement per bite cycle */
   BITE_ANIM_DURATION: 0.42,
-  BITE_DAMAGE: 34,
+  BITE_DAMAGE: 40,
   /** Raft-faithful substantial underwater bite damage (3 hits kill an unarmored 100HP player) */
-  PLAYER_BITE_DAMAGE: 35,
+  PLAYER_BITE_DAMAGE: 38,
   /** Forgiving underwater bite reach (>= previous 3.8m) used with frontal cone tolerance */
   PLAYER_BITE_RANGE: 4.2,
   /** Half-angle of frontal bite tolerance cone (radians); ignored inside close-snap radius */
@@ -369,7 +371,7 @@ export const SHARK_CONFIG = {
   HIT_FLASH_TIME: 0.18,
   /** Explicit retreat/knockback duration after biting or being interrupted */
   RETREAT_DURATION: 0.9,
-  RETREAT_SPEED: 5.8,
+  RETREAT_SPEED: 6.2,
   /** Default spear hits needed during telegraph/bite to interrupt & force full cooldown */
   INTERRUPT_HITS_BASE: 2,
 } as const;

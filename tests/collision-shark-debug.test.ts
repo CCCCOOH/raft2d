@@ -162,7 +162,7 @@ test('Debris deflects around island boundary or recycles when stranded, never cl
 // ---------------------------------------------------------------------------
 // 2. Raft-like Shark Explicit State Machine & Cooldown Enforcement
 // ---------------------------------------------------------------------------
-test('Shark follows explicit PATROL -> APPROACH -> TELEGRAPH -> BITE (single hit) -> RETREAT -> COOLDOWN (38-58s)', () => {
+test('Shark latches PATROL -> APPROACH -> TELEGRAPH -> BITE (gnaw) -> RETREAT -> COOLDOWN until target tile breaks', () => {
   const sim = new RaftSimulation('SHRK', 789, 'normal');
   sim.startGame();
   const p = sim.addPlayer('p1', '守望者', 0);
@@ -178,11 +178,16 @@ test('Shark follows explicit PATROL -> APPROACH -> TELEGRAPH -> BITE (single hit
 
   const seenPhases = new Set<string>();
   const initialTotalHp = Array.from(sim.tiles.values()).reduce((s, t) => s + t.hp, 0);
+  const initialTileCount = sim.tiles.size;
+  let biteEvents = 0;
 
-  // Step until shark finishes bite -> retreat -> cooldown
+  // Step until the latched shark gnaws the target tile to destruction and enters cooldown
   let enteredCooldown = false;
-  for (let i = 0; i < 260; i++) {
+  for (let i = 0; i < 600; i++) {
     sim.step(0.05);
+    for (const ev of sim.buildDelta().events ?? []) {
+      if (ev.kind === 'bite' && ev.text === '鲨鱼啃咬!') biteEvents += 1;
+    }
     const curPhase: string = sim.shark.phase;
     seenPhases.add(curPhase);
     if (curPhase === 'cooldown') {
@@ -195,28 +200,31 @@ test('Shark follows explicit PATROL -> APPROACH -> TELEGRAPH -> BITE (single hit
   assert.ok(seenPhases.has('telegraph'), 'Shark must transition through telegraph windup');
   assert.ok(seenPhases.has('bite'), 'Shark must transition through bite');
   assert.ok(seenPhases.has('retreat'), 'Shark must transition through retreat');
-  assert.equal(enteredCooldown, true, 'Shark must enter cooldown after single bite');
+  assert.equal(enteredCooldown, true, 'Shark must enter cooldown after destroying target tile');
 
-  // Verify strictly ONE bite damage settlement (no consecutive tick chewing!)
+  // Latched gnawing keeps biting the same tile until it breaks (100 HP / 40 dmg => 3 bites)
+  assert.ok(biteEvents >= 3, `Expected repeated gnaw bites before breaking, got ${biteEvents}`);
+  assert.equal(sim.tiles.size, initialTileCount - 1, 'Latched target tile must be destroyed');
+  assert.equal(sim.shark.targetTileKey, null, 'Target tile key clears only after destruction');
+
   const afterTotalHp = Array.from(sim.tiles.values()).reduce((s, t) => s + t.hp, 0);
-  const totalDamage = initialTotalHp - afterTotalHp;
   assert.equal(
-    totalDamage,
-    SHARK_CONFIG.BITE_DAMAGE,
-    `Expected strictly 1 bite settlement (${SHARK_CONFIG.BITE_DAMAGE} dmg), got ${totalDamage}`
+    initialTotalHp - afterTotalHp,
+    100,
+    'Latched gnawing must deal full 100 damage to destroy the target foundation tile'
   );
 
-  // Verify independent cooldown is strictly within Raft 35-60s range!
+  // Verify independent cooldown is strictly within tuned range!
   assert.ok(
     sim.shark.biteCooldown >= SHARK_CONFIG.BITE_COOLDOWN_MIN - 1 &&
       sim.shark.biteCooldown <= SHARK_CONFIG.BITE_COOLDOWN_MAX,
     `Expected cooldown in [${SHARK_CONFIG.BITE_COOLDOWN_MIN}, ${SHARK_CONFIG.BITE_COOLDOWN_MAX}], got ${sim.shark.biteCooldown}`
   );
 
-  // Stepping another 20 seconds must NOT cause another bite!
-  for (let i = 0; i < 400; i++) sim.step(0.05);
-  const hpAfter20s = Array.from(sim.tiles.values()).reduce((s, t) => s + t.hp, 0);
-  assert.equal(hpAfter20s, afterTotalHp, 'Shark must NOT bite again during independent cooldown');
+  // Stepping another 5 seconds (less than min cooldown) must NOT cause another bite!
+  for (let i = 0; i < 100; i++) sim.step(0.05);
+  const hpAfter5s = Array.from(sim.tiles.values()).reduce((s, t) => s + t.hp, 0);
+  assert.equal(hpAfter5s, afterTotalHp, 'Shark must NOT bite again during independent cooldown');
 });
 
 test('Spear hits during TELEGRAPH interrupt shark, trigger RETREAT, and consume full cooldown without dealing raft damage', () => {

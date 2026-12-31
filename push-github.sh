@@ -111,7 +111,7 @@ if [[ -n "$CHANGED" ]]; then
     for path_item in "src" "server" "tests" "docs" "scripts" "index.html" "package.json" "package-lock.json" \
                      "tsconfig.json" "tsconfig.server.json" "tsconfig.test.json" "vite.config.ts" \
                      "AGENTS.md" "DECISIONS.md" "README.md" ".gitignore" ".deploy.env.example" \
-                     "push-github.sh" "deploy-aliyun.sh"; do
+                     "push-github.sh" "deploy-aliyun.sh" "deploy-and-push.sh"; do
       if [[ -e "$path_item" ]]; then
         git add -- "$path_item"
       fi
@@ -157,6 +157,6 @@ if [[ "$DRY_RUN" == true ]]; then
   log_info "[DRY-RUN] git ${GIT_PUSH_ARGS[*]:-} push $GIT_REMOTE $GIT_BRANCH"
   log_ok "Dry-run 完成，未执行提交或推送"
 else
-  git "${GIT_PUSH_ARGS[@]}" push "$GIT_REMOTE" "$GIT_BRANCH"
+  git ${GIT_PUSH_ARGS[@]+"${GIT_PUSH_ARGS[@]}"} push "$GIT_REMOTE" "$GIT_BRANCH"
   log_ok "已成功推送到 GitHub: ${GIT_REMOTE}/${GIT_BRANCH}"
 fi

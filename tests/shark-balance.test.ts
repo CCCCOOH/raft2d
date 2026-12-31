@@ -73,12 +73,13 @@ test('Swimmer near shark dies in about 6-9s via 3 bites while raft bite cadence 
     assert.ok(gap >= 1.5 && gap <= 4.5, `Expected readable bite cadence, got ${gap.toFixed(2)}s`);
   }
 
-  // Raft bite rhythm must remain untouched (22-36s cooldown, 1.65s telegraph, 34 damage)
-  assert.equal(SHARK_CONFIG.BITE_COOLDOWN_MIN, 22);
-  assert.equal(SHARK_CONFIG.BITE_COOLDOWN_MAX, 36);
+  // Strengthened raft bite cadence (12-18s cooldown, 1.65s first telegraph, 40 damage)
+  assert.equal(SHARK_CONFIG.BITE_COOLDOWN_MIN, 12);
+  assert.equal(SHARK_CONFIG.BITE_COOLDOWN_MAX, 18);
   assert.equal(SHARK_CONFIG.TELEGRAPH_DURATION, 1.65);
-  assert.equal(SHARK_CONFIG.BITE_DAMAGE, 34);
-  assert.equal(SHARK_CONFIG.ANCHORED_COOLDOWN_RATE, 0.6);
+  assert.equal(SHARK_CONFIG.BITE_DAMAGE, 40);
+  assert.equal(SHARK_CONFIG.ANCHORED_COOLDOWN_RATE, 0.85);
+  assert.ok(SHARK_CONFIG.CHEW_TELEGRAPH_DURATION < SHARK_CONFIG.TELEGRAPH_DURATION);
   // Swimmer telegraph stays within the 0.55-0.95s counterplay window
   assert.ok(SHARK_CONFIG.SWIMMER_TELEGRAPH_DURATION >= 0.55);
   assert.ok(SHARK_CONFIG.SWIMMER_TELEGRAPH_DURATION <= 0.95);
@@ -153,7 +154,7 @@ test('Missed swimmer bite uses a short retry cooldown while landed bites use tun
   );
 });
 
-test('Close swimmer preempts raft approach/telegraph/bite; retreat plays out naturally', () => {
+test('Latched building attack is never released by a diver; retreat plays out naturally', () => {
   const sim = new RaftSimulation('PRE0', 33, 'normal');
   sim.startGame();
   const p = sim.addPlayer('p1', 'Swimmer', 0);
@@ -169,7 +170,7 @@ test('Close swimmer preempts raft approach/telegraph/bite; retreat plays out nat
   p.invulnTimer = 0;
   const t0 = sim.tiles.get(tileKey(0, 0, 0))!;
 
-  // 1. Raft APPROACH -> preempted even with long raft cooldown and player recovery cooldown
+  // 1. Latched APPROACH -> nearby diver must NOT release the building target
   sim.shark.x = 11;
   sim.shark.z = 0;
   sim.shark.phase = 'approach';
@@ -179,10 +180,10 @@ test('Close swimmer preempts raft approach/telegraph/bite; retreat plays out nat
   sim.shark.playerAggroCooldown = 5;
   sim.step(0.05);
   assert.equal(sim.shark.phase, 'approach');
-  assert.equal(sim.shark.targetPlayerId, p.id, 'Close swimmer must preempt raft approach');
-  assert.equal(sim.shark.targetTileKey, null);
+  assert.equal(sim.shark.targetPlayerId, null, 'Latched approach must ignore nearby swimmer');
+  assert.equal(sim.shark.targetTileKey, tileKey(0, 0, 0), 'Latched target tile must be kept');
 
-  // 2. Raft TELEGRAPH -> preempted immediately
+  // 2. Latched TELEGRAPH -> nearby diver must NOT release the windup
   sim.shark.phase = 'telegraph';
   sim.shark.targetPlayerId = null;
   sim.shark.targetTileKey = tileKey(0, 0, 0);
@@ -192,11 +193,11 @@ test('Close swimmer preempts raft approach/telegraph/bite; retreat plays out nat
   sim.shark.x = 11;
   sim.shark.z = 0;
   sim.step(0.05);
-  assert.equal(sim.shark.phase, 'approach');
-  assert.equal(sim.shark.targetPlayerId, p.id, 'Close swimmer must preempt raft telegraph windup');
-  assert.equal(sim.shark.targetTileKey, null);
+  assert.equal(sim.shark.phase, 'telegraph');
+  assert.equal(sim.shark.targetPlayerId, null, 'Latched telegraph must ignore nearby swimmer');
+  assert.equal(sim.shark.targetTileKey, tileKey(0, 0, 0));
 
-  // 3. Raft BITE -> preempted before raft damage settlement
+  // 3. Latched BITE -> settles raft damage even with diver present
   sim.shark.phase = 'bite';
   sim.shark.targetPlayerId = null;
   sim.shark.targetTileKey = tileKey(0, 0, 0);
@@ -205,8 +206,37 @@ test('Close swimmer preempts raft approach/telegraph/bite; retreat plays out nat
   sim.shark.x = 11;
   sim.shark.z = 0;
   sim.step(0.05);
-  assert.equal(sim.shark.targetPlayerId, p.id, 'Close swimmer must preempt raft bite');
-  assert.equal(t0.hp, t0.maxHp, 'Preempted raft bite must deal zero raft damage');
+  assert.equal(sim.shark.targetPlayerId, null, 'Latched bite must not switch to nearby swimmer');
+  assert.equal(
+    t0.hp,
+    t0.maxHp - SHARK_CONFIG.BITE_DAMAGE,
+    'Latched raft bite must settle full damage despite diver'
+  );
+
+  // 3b. Latched shark keeps gnawing the SAME tile to destruction while diver lingers nearby
+  sim.shark.phase = 'telegraph';
+  sim.shark.targetPlayerId = null;
+  sim.shark.targetTileKey = tileKey(0, 0, 0);
+  sim.shark.windupProgress = 0;
+  sim.shark.staggerHits = 0;
+  sim.shark.chewLatched = true;
+  sim.shark.x = 11;
+  sim.shark.z = 0;
+  p.x = 14;
+  p.z = 0;
+  p.inWater = true;
+  p.invulnTimer = 0;
+  let destroyedWhileDiverNear = false;
+  for (let i = 0; i < 240; i++) {
+    sim.step(0.05);
+    assert.equal(sim.shark.targetPlayerId, null, 'Latched gnaw must never retarget nearby diver');
+    if (!sim.tiles.has(tileKey(0, 0, 0))) {
+      destroyedWhileDiverNear = true;
+      break;
+    }
+  }
+  assert.equal(destroyedWhileDiverNear, true, 'Latched shark must gnaw target tile to destruction');
+  assert.equal(p.hp, 100, 'Diver must not be bitten while shark is latched onto a building');
 
   // 4. RETREAT must finish naturally without mid-retreat retargeting
   sim.shark.phase = 'retreat';

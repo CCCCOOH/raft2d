@@ -398,6 +398,7 @@ export class RaftSimulation {
       biteTimer: 0,
       biteSamples: 0,
       biteHit: false,
+      chewLatched: false,
       approachTimer: 0,
       hitFlash: 0,
       biteAnim: 0,
@@ -2574,7 +2575,8 @@ export class RaftSimulation {
       if (!p.downed) active.push(p);
     }
 
-    let allAway = active.length > 0;
+    // No active (awake) players at the raft => treat as away so the shark never chews an unattended raft.
+    let allAway = true;
     for (let i = 0; i < active.length; i++) {
       const p = active[i];
       const onDeck =
@@ -6268,6 +6270,7 @@ export class RaftSimulation {
     s.biteResolved = true;
     s.biteSamples = 0;
     s.biteHit = false;
+    s.chewLatched = false;
     s.approachTimer = 0;
     s.phaseTimer = SHARK_CONFIG.RETREAT_DURATION;
   }
@@ -6280,6 +6283,7 @@ export class RaftSimulation {
     s.biteResolved = false;
     s.biteSamples = 0;
     s.biteHit = false;
+    s.chewLatched = false;
     s.staggerHits = 0;
     s.windupProgress = 0;
     s.approachTimer = 0;
@@ -6387,6 +6391,7 @@ export class RaftSimulation {
       s.targetPlayerId = null;
       s.attackAnchorX = undefined;
       s.attackAnchorZ = undefined;
+      s.chewLatched = false;
       s.aggroSuppressed = true;
       const steered = this.steerShark(s, bait.x, bait.z, 4.5, dt, 8.0);
       s.x = steered.x;
@@ -6467,7 +6472,9 @@ export class RaftSimulation {
 
     // High-priority close swimmer preempts ANY raft-targeted phase (approach / telegraph / bite)
     // regardless of long raft biteCooldown or recovery cooldown. Player-targeted hit window is exempt.
-    if (!s.targetPlayerId && swimmer) {
+    // A latched building target (targetTileKey set) is NEVER released by a nearby swimmer:
+    // the shark keeps gnawing until the tile is destroyed or it is spear-interrupted.
+    if (!s.targetPlayerId && !s.targetTileKey && swimmer) {
       const distToShark = hypot2(swimmer.x - s.x, swimmer.z - s.z);
       if (
         distToShark <= SHARK_CONFIG.PLAYER_HIGH_PRIORITY_DIST &&
@@ -6582,6 +6589,7 @@ export class RaftSimulation {
           s.biteResolved = false;
           s.biteSamples = 0;
           s.biteHit = false;
+          s.chewLatched = false;
           s.staggerHits = 0;
           s.approachTimer = 0;
           s.phaseTimer = 0;
@@ -6641,14 +6649,7 @@ export class RaftSimulation {
         faceAngle = Math.atan2(tz - s.z, tx - s.x);
         stopDist = 1.9;
       } else if (s.targetTileKey) {
-        if (allPlayersAwayFromRaft) {
-          s.targetTileKey = null;
-          s.attackAnchorX = undefined;
-          s.attackAnchorZ = undefined;
-          s.phase = 'patrol';
-          s.biteCooldown = Math.max(s.biteCooldown, 10);
-          return;
-        }
+        // Once latched, never release the building target because players left the deck.
         const t = this.tiles.get(s.targetTileKey);
         if (!t || isTileSharkProof(t)) {
           s.targetTileKey = null;
@@ -6785,7 +6786,9 @@ export class RaftSimulation {
 
       const windupDur = s.targetPlayerId
         ? SHARK_CONFIG.SWIMMER_TELEGRAPH_DURATION
-        : SHARK_CONFIG.TELEGRAPH_DURATION;
+        : s.chewLatched
+          ? SHARK_CONFIG.CHEW_TELEGRAPH_DURATION
+          : SHARK_CONFIG.TELEGRAPH_DURATION;
       s.windupProgress = Math.min(1, s.windupProgress + dt / windupDur);
       if (s.windupProgress >= 1) {
         s.phase = 'bite';
@@ -6865,6 +6868,27 @@ export class RaftSimulation {
       if (s.biteTimer <= 0) {
         const wasPlayer = Boolean(s.targetPlayerId);
         const missed = wasPlayer && !s.biteHit;
+        if (!wasPlayer && s.targetTileKey) {
+          // Still latched: gnaw the SAME tile again with a short chew windup until it breaks.
+          const t = this.tiles.get(s.targetTileKey);
+          if (t && !isTileSharkProof(t)) {
+            s.phase = 'telegraph';
+            s.windupProgress = 0;
+            s.staggerHits = 0;
+            s.biteResolved = false;
+            s.biteSamples = 0;
+            s.biteHit = false;
+            s.biteTimer = 0;
+            s.biteAnim = 0;
+            s.phaseTimer = 0;
+            s.chewLatched = true;
+            return;
+          }
+          // Target is gone or became shark-proof: finally release and retreat.
+          s.targetTileKey = null;
+          s.attackAnchorX = undefined;
+          s.attackAnchorZ = undefined;
+        }
         this.enterSharkRetreat(s, wasPlayer, s.retreatDirX, s.retreatDirZ, missed);
       }
     }

@@ -700,6 +700,8 @@ export interface SharkState {
   windupProgress: number;
   staggerHits: number;
   deadY: number;
+  /** True while a latched building attack is repeating bites on the same target tile. */
+  chewLatched?: boolean;
   /** Anti-beaching progress watchdog (optional; reset on meaningful displacement). */
   stuckTimer?: number;
   stuckX?: number;
