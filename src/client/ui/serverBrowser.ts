@@ -114,7 +114,6 @@ export class ServerBrowserUI {
   private createDiffGroup!: HTMLDivElement;
   private createDiffBtns = new Map<DifficultyId, HTMLButtonElement>();
   private createDiffDescEl!: HTMLDivElement;
-  private createStartBtns = new Map<'now' | 'wait', HTMLButtonElement>();
   private createErrorEl!: HTMLDivElement;
   private createSubmitBtn!: HTMLButtonElement;
 
@@ -149,7 +148,6 @@ export class ServerBrowserUI {
   private deletingWorldId: string | null = null;
   private createMaxPlayers = 4;
   private createDifficulty: DifficultyId = 'normal';
-  private createStartImmediately = true;
   private creating = false;
   private closeBackToTitleOnModalClose = false;
 
@@ -433,7 +431,6 @@ export class ServerBrowserUI {
     this.createPwdToggleBtn.textContent = '显示';
     this.createMaxPlayers = 4;
     this.createDifficulty = 'normal';
-    this.createStartImmediately = true;
     this.creating = false;
     this.renamingWorldId = null;
     this.deletingWorldId = null;
@@ -476,8 +473,6 @@ export class ServerBrowserUI {
     this.createMaxBtns.forEach((b, n) => b.classList.toggle('active', n === this.createMaxPlayers));
     this.createDiffBtns.forEach((b, d) => b.classList.toggle('active', d === this.createDifficulty));
     this.createDiffDescEl.textContent = DIFFICULTY_CONFIGS[this.createDifficulty].desc;
-    this.createStartBtns.get('now')?.classList.toggle('active', this.createStartImmediately);
-    this.createStartBtns.get('wait')?.classList.toggle('active', !this.createStartImmediately);
 
     const selWorld = this.getSelectedWorld();
     if (isContinue) {
@@ -500,11 +495,7 @@ export class ServerBrowserUI {
     } else {
       this.createTitleInput.placeholder = '留空默认与世界名称一致';
       this.createSubmitBtn.disabled = this.creating;
-      this.createSubmitBtn.textContent = this.creating
-        ? '正在创建...'
-        : this.createStartImmediately
-          ? '新建世界并起航'
-          : '新建世界并进入等待大厅';
+      this.createSubmitBtn.textContent = this.creating ? '正在创建...' : '新建世界并起航';
     }
   }
 
@@ -763,7 +754,7 @@ export class ServerBrowserUI {
             maxPlayers: this.createMaxPlayers,
             difficulty: selWorld.difficulty,
             hostName: prof.name,
-            startImmediately: this.createStartImmediately,
+            startImmediately: true,
           }
         : {
             worldName: worldName || title || undefined,
@@ -773,7 +764,7 @@ export class ServerBrowserUI {
             maxPlayers: this.createMaxPlayers,
             difficulty: this.createDifficulty,
             hostName: prof.name,
-            startImmediately: this.createStartImmediately,
+            startImmediately: true,
           };
 
     const res = await this.cb.onCreateRoom(req);
@@ -1421,35 +1412,6 @@ export class ServerBrowserUI {
     this.createDiffDescEl.className = 'sb-hint-line';
     this.createDiffGroup.append(diffLbl, diffRow, this.createDiffDescEl);
 
-    // Start mode
-    const startGroup = document.createElement('div');
-    startGroup.className = 'field-group';
-    const startLbl = document.createElement('label');
-    startLbl.className = 'field-label';
-    startLbl.textContent = '开局方式';
-    const startRow = document.createElement('div');
-    startRow.className = 'sb-seg-row';
-    const btnNow = document.createElement('button');
-    btnNow.type = 'button';
-    btnNow.className = 'ink-btn sb-seg-btn';
-    btnNow.textContent = '立即起航（航行中）';
-    btnNow.addEventListener('click', () => {
-      this.createStartImmediately = true;
-      this.syncCreateFormVisuals();
-    });
-    const btnWait = document.createElement('button');
-    btnWait.type = 'button';
-    btnWait.className = 'ink-btn sb-seg-btn';
-    btnWait.textContent = '等待队友集结（等待中）';
-    btnWait.addEventListener('click', () => {
-      this.createStartImmediately = false;
-      this.syncCreateFormVisuals();
-    });
-    this.createStartBtns.set('now', btnNow);
-    this.createStartBtns.set('wait', btnWait);
-    startRow.append(btnNow, btnWait);
-    startGroup.append(startLbl, startRow);
-
     this.createErrorEl = document.createElement('div');
     this.createErrorEl.className = 'sb-inline-error hidden';
 
@@ -1475,7 +1437,6 @@ export class ServerBrowserUI {
       descGroup,
       twoCol,
       this.createDiffGroup,
-      startGroup,
       this.createErrorEl,
       footer
     );

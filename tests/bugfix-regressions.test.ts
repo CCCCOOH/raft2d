@@ -290,6 +290,76 @@ test('Floor system: orphan 2F slabs are non-walkable, water cannot reach 2F, and
   assert.equal(sim.tiles.has(tileKey(6, 6, 1)), false, 'Orphan 2F slab removed on save load');
 });
 
+test('2F slabs require direct vertical support: no floating adjacent spans and supports are protected', () => {
+  const sim = new RaftSimulation('SUP2', 708, 'peaceful');
+  sim.startGame();
+  const p = sim.addPlayer('p1', '支撑测试', 0);
+  const base = sim.tiles.get(tileKey(0, 0, 0))!;
+
+  // (0,0) has a pillar -> its 2F slab is legal and walkable
+  base.station = 'pillar';
+  sim.tiles.set(tileKey(0, 0, 1), { ...base, gx: 0, gz: 0, floor: 1, station: null, edgeWalls: [null, null, null, null] });
+  assert.equal(validateBuildPlacement(sim.tiles, 0, 0, 'elevatedTile', 0).ok, false, 'Already occupied');
+  assert.equal(hasElevatedSupport(sim.tiles, 0, 0), true, 'Pillar provides direct 2F support');
+
+  // Neighboring 1F tile (0,-1) only touches an existing 2F slab -> rejected (no floating span)
+  const adjOnly = validateBuildPlacement(sim.tiles, 0, -1, 'elevatedTile', 0);
+  assert.equal(adjOnly.ok, false, 'Adjacent 2F slab cannot act as structural support');
+  const neighbor = sim.tiles.get(tileKey(0, -1, 0))!;
+  neighbor.edgeWalls = [{ kind: 'wallWood', toggle: false }, null, null, null];
+  assert.equal(validateBuildPlacement(sim.tiles, 0, -1, 'elevatedTile', 0).ok, true, 'Wood wall beneath grants direct support');
+  sim.tiles.set(tileKey(0, -1, 1), { ...base, gx: 0, gz: -1, floor: 1, station: null, edgeWalls: [null, null, null, null] });
+
+  // Demolishing the only support beneath a 2F slab is denied
+  sim.handleAction('p1', { type: 'action', action: 'demolish', gx: 0, gz: 0, floor: 0 });
+  assert.equal(sim.tiles.get(tileKey(0, 0, 0))!.station, 'pillar', 'Pillar under 2F cannot be demolished');
+  sim.handleAction('p1', { type: 'action', action: 'demolish', gx: 0, gz: -1, floor: 0, edge: 0 });
+  assert.ok(getEdgeWall(sim.tiles.get(tileKey(0, -1, 0))!, 0), 'Wall under 2F cannot be demolished');
+
+  // Once 2F is removed, support can be demolished normally
+  sim.tiles.delete(tileKey(0, 0, 1));
+  sim.handleAction('p1', { type: 'action', action: 'demolish', gx: 0, gz: 0, floor: 0 });
+  assert.equal(sim.tiles.get(tileKey(0, 0, 0))!.station, null, 'Pillar removable after 2F slab removed');
+
+  // Legacy save with adjacency-only supported 2F is sanitized while directly supported 2F survives
+  sim.tiles.set(tileKey(-1, 0, 1), { ...base, gx: -1, gz: 0, floor: 1, station: null, edgeWalls: [null, null, null, null] });
+  const save = sim.exportSave();
+  assert.equal(sim.loadSave(save), true);
+  assert.equal(sim.tiles.has(tileKey(-1, 0, 1)), false, 'Unsupported 2F slab removed on load');
+  assert.equal(sim.tiles.has(tileKey(0, -1, 1)), true, 'Directly supported 2F slab survives load');
+  void p;
+});
+
+test('Pillar/wall squeeze cannot eject player through a 1F wall into the ocean', () => {
+  const sim = new RaftSimulation('SQZE', 709, 'peaceful');
+  sim.startGame();
+  const p = sim.addPlayer('p1', '挤压测试', 0);
+  const tile = sim.tiles.get(tileKey(0, 0, 0))!;
+  // Wood wall on the north edge (edge 2 = -Z) and a solid pillar in the same tile center
+  tile.edgeWalls = [null, null, { kind: 'wallWood', toggle: false }, null];
+  tile.station = 'pillar';
+  // Stand in the narrow gap between pillar and wall (clean: outside wall margin, inside pillar radius)
+  const c = tileToWorld(0, 0);
+  p.x = c.x + 0.05;
+  p.z = c.z - 0.41;
+  p.floor = 0;
+  p.inWater = false;
+  sim.setInput('p1', {
+    mx: 0,
+    mz: -1,
+    aimX: p.x,
+    aimZ: p.z - 5,
+    selectedHotbar: 0,
+    buildMode: 'none',
+    hookHeld: false,
+    interactHeld: false,
+  });
+  for (let i = 0; i < 40; i++) sim.step(0.05);
+  assert.equal(p.floor, 0);
+  assert.equal(p.inWater, false, 'Player must not be pushed through wall into water');
+  assert.ok(p.z > c.z - 0.42, `Player must stay inside the walled deck (z=${p.z.toFixed(3)})`);
+});
+
 test('Steering wheel 90-degree rotation rotates debris, shark, enemies, and projectiles with world', () => {
   const sim = new RaftSimulation('TURN', 505, 'peaceful');
   sim.startGame();

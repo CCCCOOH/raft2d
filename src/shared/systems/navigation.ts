@@ -1,5 +1,6 @@
 import {
   ENGINE_TILES_PER_UNIT,
+  isCrateChestKey,
   tileKey,
 } from '../constants.js';
 import { WEATHER_CONFIG } from '../data/index.js';
@@ -256,6 +257,8 @@ export function rotateRaftGrid90(
 
   const mapKey = (oldKey: string | null): string | null => {
     if (!oldKey) return null;
+    // Supply crate keys are island-node scoped, not raft tile scoped.
+    if (isCrateChestKey(oldKey)) return oldKey;
     const [coord, fl] = oldKey.split('@');
     const [gx, gz] = coord.split(',').map(Number);
     const { nx, nz } = rotCoord(gx, gz);

@@ -13,6 +13,8 @@ export type KeyActionId =
   | 'floorToggle'
   | 'zoomIn'
   | 'zoomOut'
+  | 'rotateCamLeft'
+  | 'rotateCamRight'
   | 'hotbar1'
   | 'hotbar2'
   | 'hotbar3'
@@ -64,10 +66,12 @@ export const KEY_ACTIONS: ReadonlyArray<KeyActionDef> = [
   { id: 'floorToggle', label: '切换 1F/2F 视角', group: 'movement', defaultKey: 'v' },
   { id: 'zoomIn', label: '视角拉近', group: 'movement', defaultKey: '=', secondaryHint: '滚轮上' },
   { id: 'zoomOut', label: '视角拉远', group: 'movement', defaultKey: '-', secondaryHint: '滚轮下' },
+  { id: 'rotateCamLeft', label: '视角左旋 (环绕)', group: 'movement', defaultKey: 'q' },
+  { id: 'rotateCamRight', label: '视角右旋 (环绕)', group: 'movement', defaultKey: 'e' },
 
   // Actions & Panels
-  { id: 'interact', label: '交互 / 开箱 / 拾取', group: 'actions', defaultKey: 'e' },
-  { id: 'eatFood', label: '快捷进食', group: 'actions', defaultKey: 'f' },
+  { id: 'interact', label: '使用 / 交互 / 开箱 / 拾取', group: 'actions', defaultKey: 'f' },
+  { id: 'eatFood', label: '快捷进食', group: 'actions', defaultKey: 'z' },
   { id: 'dropItem', label: '丢弃物品', group: 'actions', defaultKey: 'g' },
   { id: 'inventory', label: '背包与装备', group: 'actions', defaultKey: 'tab' },
   { id: 'handbook', label: '制作 / 研究', group: 'actions', defaultKey: 'c' },
@@ -124,7 +128,9 @@ export const DEFAULT_KEYBINDINGS: Readonly<KeybindingMap> = KEY_ACTIONS.reduce(
   {} as KeybindingMap
 );
 
-const STORAGE_KEY = 'raft2d.keybindings.v2';
+const STORAGE_KEY = 'raft2d.keybindings.v3';
+/** Previous schema key kept only for one-time migration of custom bindings. */
+const LEGACY_STORAGE_KEY_V2 = 'raft2d.keybindings.v2';
 
 export function normalizeKeyToken(rawKey: string): string {
   const k = rawKey.toLowerCase();
@@ -309,31 +315,59 @@ export class KeybindingManager {
     if (!storage) return;
     try {
       const raw = storage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as Partial<Record<string, unknown>>;
-      const seen = new Set<string>();
-      const next: KeybindingMap = { ...DEFAULT_KEYBINDINGS };
-      for (const def of KEY_ACTIONS) {
-        const val = parsed[def.id];
-        if (typeof val === 'string') {
-          const norm = normalizeKeyToken(val);
-          if (norm === '' && def.allowUnbind === false) {
-            next[def.id] = def.defaultKey;
-          } else {
-            next[def.id] = norm;
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<Record<string, unknown>>;
+        const seen = new Set<string>();
+        const next: KeybindingMap = { ...DEFAULT_KEYBINDINGS };
+        for (const def of KEY_ACTIONS) {
+          const val = parsed[def.id];
+          if (typeof val === 'string') {
+            const norm = normalizeKeyToken(val);
+            if (norm === '' && def.allowUnbind === false) {
+              next[def.id] = def.defaultKey;
+            } else {
+              next[def.id] = norm;
+            }
           }
         }
+        for (const def of KEY_ACTIONS) {
+          const k = next[def.id];
+          if (!k) continue;
+          if (seen.has(k)) {
+            next[def.id] = '';
+          } else {
+            seen.add(k);
+          }
+        }
+        this.bindings = next;
+        return;
+      }
+      // One-time migration from v2: keep custom keys, but drop the old default
+      // E=interact / F=eatFood pair that now collides with the camera/use keys.
+      const legacyRaw = storage.getItem(LEGACY_STORAGE_KEY_V2);
+      if (!legacyRaw) return;
+      const legacy = JSON.parse(legacyRaw) as Partial<Record<string, unknown>>;
+      const next: KeybindingMap = { ...DEFAULT_KEYBINDINGS };
+      const seen = new Set<string>();
+      for (const def of KEY_ACTIONS) {
+        const k0 = next[def.id];
+        if (k0) seen.add(k0);
       }
       for (const def of KEY_ACTIONS) {
-        const k = next[def.id];
-        if (!k) continue;
-        if (seen.has(k)) {
-          next[def.id] = '';
-        } else {
-          seen.add(k);
-        }
+        const val = legacy[def.id];
+        if (typeof val !== 'string') continue;
+        const norm = normalizeKeyToken(val);
+        if (!norm || norm === def.defaultKey) continue;
+        if (def.id === 'interact' && norm === 'e') continue;
+        if (def.id === 'eatFood' && norm === 'f') continue;
+        if (seen.has(norm)) continue;
+        const prev = next[def.id];
+        if (prev) seen.delete(prev);
+        next[def.id] = norm;
+        seen.add(norm);
       }
       this.bindings = next;
+      this.save();
     } catch {
       // Ignore corrupt storage
     }

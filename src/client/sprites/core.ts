@@ -23,6 +23,11 @@ export interface SpriteLibrary {
     damaged: THREE.CanvasTexture[];
     critical: THREE.CanvasTexture[];
   };
+  raftTriangles: {
+    healthy: THREE.CanvasTexture[];
+    damaged: THREE.CanvasTexture[];
+    critical: THREE.CanvasTexture[];
+  };
   characters: CharacterSpriteSet[];
   debris: Partial<Record<ResourceKind, THREE.CanvasTexture>>;
   cookedMeat: THREE.CanvasTexture;
@@ -103,6 +108,9 @@ export type IconKind =
   | 'hook'
   | 'spear'
   | 'tile'
+  | 'triangleTile'
+  | 'elevatedTile'
+  | 'armor'
   | 'grill'
   | 'purifier'
   | 'researchTable'
@@ -113,7 +121,7 @@ export type IconKind =
   | 'purifierAdv'
   | 'shark';
 
-function drawRaftTile(seed: number, dmgLevel: 0 | 1 | 2): THREE.CanvasTexture {
+function drawRaftTileBuffer(seed: number, dmgLevel: 0 | 1 | 2): PixelBuffer {
   const S = 64;
   const buf = new PixelBuffer(S, S);
   const plankCount = 5;
@@ -207,6 +215,36 @@ function drawRaftTile(seed: number, dmgLevel: 0 | 1 | 2): THREE.CanvasTexture {
   }
 
   buf.weather(9, seed + 100);
+  return buf;
+}
+
+function drawRaftTile(seed: number, dmgLevel: 0 | 1 | 2): THREE.CanvasTexture {
+  return drawRaftTileBuffer(seed, dmgLevel).toTexture();
+}
+
+/**
+ * 三角地基专用程序化素材：取方形木纹的左上三角（缺失右下象限），
+ * 保留三处角落麻绳捆扎，并沿斜边补画暗色像素描边。
+ * 渲染时顶面 UV 按三角几何归一化映射，随 mesh yaw 一起旋转，
+ * 保证 0/90/180/270° 四个朝向的木板纹路与描边同步变化。
+ */
+function drawRaftTriangleTile(seed: number, dmgLevel: 0 | 1 | 2): THREE.CanvasTexture {
+  const S = 64;
+  const src = drawRaftTileBuffer(seed, dmgLevel);
+  const buf = new PixelBuffer(S, S);
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      if (x + y > S - 1) continue;
+      const i = (y * S + x) * 4;
+      buf.data[i] = src.data[i];
+      buf.data[i + 1] = src.data[i + 1];
+      buf.data[i + 2] = src.data[i + 2];
+      buf.data[i + 3] = src.data[i + 3];
+    }
+  }
+  // Thick ink stroke hugging the hypotenuse inside the triangle (the geometry clips UVs
+  // to the triangle, so an outer outline would be sampled away).
+  buf.line(S - 1, 0, 0, S - 1, PALETTE.ink, 4);
   return buf.toTexture();
 }
 
@@ -1171,6 +1209,37 @@ function drawUiIcon(kind: IconKind): HTMLCanvasElement {
       b.rect(4, 5, 3, 3, PALETTE.ropeHi);
       b.rect(17, 16, 3, 3, PALETTE.ropeHi);
       break;
+    case 'triangleTile':
+      b.polygon([[4, 20], [4, 7], [20, 20]], PALETTE.woodMid);
+      b.line(6, 18, 6, 10, PALETTE.inkSoft, 1);
+      b.line(10, 18, 10, 14, PALETTE.inkSoft, 1);
+      b.line(6, 13, 15, 13, PALETTE.inkSoft, 1);
+      b.line(4, 7, 20, 20, PALETTE.ropeMid, 1);
+      b.rect(3, 18, 3, 3, PALETTE.ropeHi);
+      break;
+    case 'elevatedTile':
+      b.rect(4, 6, 16, 5, PALETTE.woodLight);
+      b.line(4, 9, 20, 9, PALETTE.woodMid, 1);
+      b.line(8, 6, 8, 11, PALETTE.inkSoft, 1);
+      b.line(16, 6, 16, 11, PALETTE.inkSoft, 1);
+      b.rect(5, 12, 2, 8, PALETTE.woodDark);
+      b.rect(17, 12,2, 8, PALETTE.woodDark);
+      b.rect(9, 13, 6, 5, PALETTE.woodMid);
+      b.line(9, 16, 15, 16, PALETTE.inkSoft, 1);
+      break;
+    case 'armor':
+      b.rect(4, 5, 16, 14, PALETTE.woodMid);
+      b.line(4, 9, 20, 9, PALETTE.inkSoft, 1);
+      b.line(4, 14, 20, 14, PALETTE.inkSoft, 1);
+      b.line(4, 5, 20, 5, PALETTE.ironHi, 2);
+      b.line(20, 5, 20, 19, PALETTE.ironMid, 2);
+      b.line(20, 19, 4, 19, PALETTE.ironDark, 2);
+      b.line(4, 19, 4, 5, PALETTE.ironHi, 2);
+      b.set(5, 6, PALETTE.ironHi);
+      b.set(19, 6, PALETTE.ironHi);
+      b.set(5, 18, PALETTE.ironMid);
+      b.set(19, 18, PALETTE.ironMid);
+      break;
     case 'grill':
       b.ellipse(12, 18, 7, 3, PALETTE.stoneMid);
       b.polygon([[9, 17], [12, 10], [15, 17]], PALETTE.fireMid);
@@ -1196,10 +1265,23 @@ function drawUiIcon(kind: IconKind): HTMLCanvasElement {
   return b.toCanvas(2);
 }
 
+const uiIconCache = new Map<IconKind, HTMLCanvasElement>();
+export function getUiIconCanvas(kind: IconKind): HTMLCanvasElement {
+  let cv = uiIconCache.get(kind);
+  if (!cv) {
+    cv = drawUiIcon(kind);
+    uiIconCache.set(kind, cv);
+  }
+  return cv;
+}
+
 export function buildSpriteLibrary(): SpriteLibrary {
   const raftHealthy = [0, 1, 2, 3].map((s) => drawRaftTile(s * 7 + 3, 0));
   const raftDamaged = [0, 1].map((s) => drawRaftTile(s * 11 + 5, 1));
   const raftCritical = [0, 1].map((s) => drawRaftTile(s * 13 + 9, 2));
+  const raftTriHealthy = [0, 1, 2, 3].map((s) => drawRaftTriangleTile(s * 7 + 3, 0));
+  const raftTriDamaged = [0, 1].map((s) => drawRaftTriangleTile(s * 11 + 5, 1));
+  const raftTriCritical = [0, 1].map((s) => drawRaftTriangleTile(s * 13 + 9, 2));
 
   const characters: CharacterSpriteSet[] = [0, 1, 2, 3].map((i) => {
     const i0 = drawSurvivorFrame(i, 'idle0');
@@ -1263,6 +1345,9 @@ export function buildSpriteLibrary(): SpriteLibrary {
     'hook',
     'spear',
     'tile',
+    'triangleTile',
+    'elevatedTile',
+    'armor',
     'grill',
     'purifier',
     'researchTable',
@@ -1283,6 +1368,11 @@ export function buildSpriteLibrary(): SpriteLibrary {
       healthy: raftHealthy,
       damaged: raftDamaged,
       critical: raftCritical,
+    },
+    raftTriangles: {
+      healthy: raftTriHealthy,
+      damaged: raftTriDamaged,
+      critical: raftTriCritical,
     },
     characters,
     debris: {

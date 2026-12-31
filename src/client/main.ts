@@ -104,6 +104,61 @@ function clearUrlRoomCode(): void {
   }
 }
 
+interface StoredLastSession {
+  roomCode: string;
+  worldId?: string;
+  worldName?: string;
+  savedAt: number;
+}
+
+const LAST_SESSION_STORAGE_KEY = 'raft2d.lastSession.v1';
+
+function loadLastSession(): StoredLastSession | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredLastSession>;
+    const roomCode = sanitizeRoomCode(parsed.roomCode || '');
+    if (!roomCode) return null;
+    return {
+      roomCode,
+      worldId: typeof parsed.worldId === 'string' && parsed.worldId ? parsed.worldId : undefined,
+      worldName: typeof parsed.worldName === 'string' && parsed.worldName ? parsed.worldName : undefined,
+      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveLastSession(entry: StoredLastSession): void {
+  try {
+    window.localStorage.setItem(LAST_SESSION_STORAGE_KEY, JSON.stringify(entry));
+  } catch {
+    // storage may be unavailable; URL ?room= still covers same-tab refresh
+  }
+}
+
+function clearLastSession(): void {
+  try {
+    window.localStorage.removeItem(LAST_SESSION_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function rememberActiveSession(): void {
+  const code = sanitizeRoomCode(network.roomCode || '');
+  if (!code) return;
+  const prev = loadLastSession();
+  saveLastSession({
+    roomCode: code,
+    worldId: network.worldId ?? (prev?.roomCode === code ? prev.worldId : undefined),
+    worldName: network.worldName ?? (prev?.roomCode === code ? prev.worldName : undefined),
+    savedAt: Date.now(),
+  });
+}
+
 const urlParams = new URLSearchParams(window.location.search);
 const urlDebugRequested = urlParams.get('debug') === '1' || urlParams.get('debug') === 'true';
 const urlLowSpecRequested = urlParams.get('lowspec') === '1' || urlParams.get('lowspec') === 'true';
@@ -153,7 +208,6 @@ let lastTrackedSurface: SurfaceZone | null = null;
 let lastTrackedInWater: boolean | null = null;
 let lastMoveMx = 0;
 let lastMoveMz = 0;
-let inLobbyModal = Boolean(initialUrlRoom);
 let cloudSaveStatus: CloudSaveStatus = 'idle';
 let cloudLastSavedAt: number | null = null;
 let cachedCloudWorlds: CloudWorldSummary[] = [];
@@ -164,6 +218,7 @@ let pendingJoin: {
   roomPreview?: RoomPublicSummary;
   password?: string;
 } | null = null;
+let pendingEntryRoom: string | null = null;
 let selectedHotbar = 0;
 let buildMode: BuildMode = 'none';
 let buildRotation = 0;
@@ -261,28 +316,26 @@ const network = new GameNetwork({
     }
     roomChat.setHistory(chatHistory);
 
-    const enterPlay = Boolean(pendingJoin?.enterPlayOnWelcome);
     pendingJoin = null;
+    pendingEntryRoom = null;
     appView = 'playing';
     titleScreen.close();
     serverBrowser.close();
     pauseMenu.close();
     connOverlay.hide();
     serverBrowser.setActiveRoomState(true, roomCode);
+    rememberActiveSession();
 
-    if (enterPlay) {
-      inLobbyModal = false;
-      ui.enterPlayMode();
-      roomChat.setVisible(true);
-    } else {
-      inLobbyModal = true;
-      ui.setLobbyHidden(false);
-      roomChat.setVisible(false);
-    }
+    // The legacy waiting lobby is retired: every join enters the voyage directly.
+    ui.setHudHidden(false);
+    roomChat.setVisible(true);
     uiDirty = true;
   },
   onRoomInfo: (roomInfo) => {
     ui.setRoomInfo(roomInfo);
+    if (roomInfo.worldId && !network.worldId) network.worldId = roomInfo.worldId;
+    if (roomInfo.worldName && !network.worldName) network.worldName = roomInfo.worldName;
+    rememberActiveSession();
     if (roomInfo.lastSavedAt) {
       cloudLastSavedAt = roomInfo.lastSavedAt;
       if (cloudSaveStatus === 'idle') cloudSaveStatus = 'saved';
@@ -420,11 +473,10 @@ const network = new GameNetwork({
       return;
     }
 
-    ui.showError(msg);
     ui.showToast(msg, 'error');
   },
   onStatusChange: (connected) => {
-    ui.setConnectionStatus(connected);
+    if (!connected) ui.updateNetTelemetry(null, null);
     if (connected) {
       const token = accountClient.getToken();
       if (token) {
@@ -436,7 +488,6 @@ const network = new GameNetwork({
 
 function clearLocalSessionState(): void {
   pendingJoin = null;
-  inLobbyModal = false;
   latestSnapshot = null;
   latestPredicted = undefined;
   lastTrackedSurface = null;
@@ -453,7 +504,6 @@ function clearLocalSessionState(): void {
   predictor.reset();
   ui.closeAllModals();
   ui.setRoomInfo(null);
-  ui.setLobbyHidden(true);
   ui.setHudHidden(true);
   extPanels.hideAll();
   extPanels.setCloudSaveStatus('idle', null, null);
@@ -489,7 +539,6 @@ function openTitleView(): void {
   pauseMenu.close();
   serverBrowser.close();
   ui.closeAllModals();
-  ui.setLobbyHidden(true);
   ui.setHudHidden(true);
   extPanels.hideAll();
   roomChat.setVisible(false);
@@ -512,9 +561,6 @@ function openLobbyView(
   pauseMenu.close();
   connOverlay.hide();
   titleScreen.close();
-  if (inLobbyModal) {
-    ui.setLobbyHidden(true);
-  }
   appView = 'lobby';
   const hasActiveRoom = Boolean(network.roomCode && latestSnapshot);
   serverBrowser.open({
@@ -531,6 +577,7 @@ async function safeExitCurrentRoom(dest: 'lobby' | 'title'): Promise<void> {
   stopPlayerMovement();
   await network.saveAndLeave();
   clearLocalSessionState();
+  clearLastSession();
   clearUrlRoomCode();
   void refreshCloudWorldsForUI();
   if (dest === 'title') {
@@ -542,7 +589,7 @@ async function safeExitCurrentRoom(dest: 'lobby' | 'title'): Promise<void> {
 }
 
 function openPauseMenuOverlay(): void {
-  if (inLobbyModal || !latestSnapshot || appView !== 'playing') return;
+  if (!latestSnapshot || appView !== 'playing') return;
   stopPlayerMovement();
   ui.closeAllModals();
   extPanels.closeAll();
@@ -600,20 +647,21 @@ const extPanels = new ExtendedUIPanels(network, {
   },
 });
 
-function joinRoomFromBrowser(room: RoomPublicSummary, password?: string, startIfLobby = false): void {
+function joinRoomFromBrowser(room: RoomPublicSummary, password?: string): void {
   sound.unlock();
   const prof = serverBrowser.getProfile();
   saveProfile(prof.name, prof.charIndex);
   ui.setProfile(prof.name, prof.charIndex);
   titleScreen.syncProfile(prof.name, prof.charIndex);
+  pendingEntryRoom = null;
   pendingJoin = {
     roomId: room.roomId,
-    enterPlayOnWelcome: startIfLobby || room.status !== 'waiting',
-    startIfLobby,
+    enterPlayOnWelcome: true,
+    startIfLobby: true,
     roomPreview: room,
     password,
   };
-  network.connectAndJoin(room.roomId, prof.name, prof.charIndex, startIfLobby, room.difficulty, {
+  network.connectAndJoin(room.roomId, prof.name, prof.charIndex, true, room.difficulty, {
     password,
     createIfMissing: false,
   });
@@ -644,31 +692,6 @@ const ui = new GameUI(
   uiRoot,
   renderer.getSprites(),
   {
-    onJoinOrStart: (roomCode, name, charIndex) => {
-      sound.unlock();
-      saveProfile(name, charIndex);
-      serverBrowser.syncProfile(name, charIndex);
-      titleScreen.syncProfile(name, charIndex);
-      const code = sanitizeRoomCode(roomCode) || network.roomCode || initialUrlRoom || 'RAFT';
-      if (network.roomCode && code === network.roomCode) {
-        setUrlRoomCode(code);
-        inLobbyModal = false;
-        appView = 'playing';
-        uiDirty = true;
-        ui.enterPlayMode();
-        roomChat.setVisible(true);
-        network.send({ type: 'startGame' });
-        return;
-      }
-      pendingJoin = {
-        roomId: code,
-        enterPlayOnWelcome: true,
-        startIfLobby: true,
-      };
-      network.connectAndJoin(code, name, charIndex, true, extPanels.getSelectedDifficulty(), {
-        createIfMissing: true,
-      });
-    },
     onProfileChange: (name, charIndex) => {
       saveProfile(name, charIndex);
       serverBrowser.syncProfile(name, charIndex);
@@ -810,6 +833,10 @@ const pauseMenu = new PauseMenuUI({
 
 const connOverlay = new ConnectionOverlayUI({
   onRetry: () => {
+    if (pendingEntryRoom) {
+      void resumeEntryRoom(pendingEntryRoom);
+      return;
+    }
     if (pendingJoin) {
       network.retryNow();
       return;
@@ -817,14 +844,18 @@ const connOverlay = new ConnectionOverlayUI({
     network.retryNow();
   },
   onGoLobby: () => {
+    pendingEntryRoom = null;
     network.cancelReconnect();
     clearLocalSessionState();
+    clearLastSession();
     clearUrlRoomCode();
     openLobbyView();
   },
   onGoTitle: () => {
+    pendingEntryRoom = null;
     network.cancelReconnect();
     clearLocalSessionState();
+    clearLastSession();
     clearUrlRoomCode();
     openTitleView();
   },
@@ -851,7 +882,7 @@ const titleScreen = new TitleScreenUI(
             serverBrowser.openPasswordPrompt(res.room);
             return;
           }
-          joinRoomFromBrowser(res.room, undefined, true);
+          joinRoomFromBrowser(res.room);
           return;
         }
       }
@@ -865,7 +896,7 @@ const titleScreen = new TitleScreenUI(
         startImmediately: true,
       });
       if (created.ok) {
-        joinRoomFromBrowser(created.room, undefined, true);
+        joinRoomFromBrowser(created.room);
       } else if (created.code === 'WORLD_ALREADY_HOSTED' && created.activeRoomId) {
         openLobbyView();
         void handleQuickJoinByCode(created.activeRoomId);
@@ -915,7 +946,7 @@ const serverBrowser = new ServerBrowserUI(
     onDeleteWorld: (worldId) => network.deleteWorld(worldId),
     onCreateRoom: (req) => network.createRoom(req),
     onJoinRoom: (room, password) => {
-      joinRoomFromBrowser(room, password, room.status !== 'waiting');
+      joinRoomFromBrowser(room, password);
     },
     onQuickJoinCode: (code) => {
       void handleQuickJoinByCode(code);
@@ -933,9 +964,8 @@ const serverBrowser = new ServerBrowserUI(
     onReturnToCurrentRoom: () => {
       serverBrowser.close();
       appView = 'playing';
-      if (inLobbyModal && latestSnapshot) {
-        ui.setLobbyHidden(false);
-      }
+      ui.setHudHidden(false);
+      roomChat.setVisible(true);
       uiDirty = true;
     },
     onLeaveCurrentRoom: () => {
@@ -993,7 +1023,7 @@ friendsPanel = new FriendsPanel({
         if (entered === null) return;
         password = entered;
       }
-      joinRoomFromBrowser(room, password, room.status !== 'waiting');
+      joinRoomFromBrowser(room, password);
     })();
   },
 });
@@ -1142,13 +1172,14 @@ async function handleAuthLost(code: string, message: string): Promise<void> {
   serverBrowser.resetAccountCache();
   cachedCloudWorlds = [];
   clearLocalSessionState();
+  clearLastSession();
   clearUrlRoomCode();
+  pendingEntryRoom = null;
   titleScreen.close();
   serverBrowser.close();
   pauseMenu.close();
   extPanels.hideAll();
   roomChat.setVisible(false);
-  ui.setLobbyHidden(true);
   ui.setHudHidden(true);
   titleScreen.setAccount(null);
   appBootstrapped = false;
@@ -1198,13 +1229,14 @@ async function handleSwitchAccount(): Promise<void> {
   serverBrowser.resetAccountCache();
   cachedCloudWorlds = [];
   clearLocalSessionState();
+  clearLastSession();
   clearUrlRoomCode();
+  pendingEntryRoom = null;
   titleScreen.close();
   serverBrowser.close();
   pauseMenu.close();
   extPanels.hideAll();
   roomChat.setVisible(false);
-  ui.setLobbyHidden(true);
   ui.setHudHidden(true);
   titleScreen.setAccount(null);
   appBootstrapped = false;
@@ -1227,13 +1259,14 @@ async function handleAuthenticated(
     serverBrowser.resetAccountCache();
     cachedCloudWorlds = [];
     clearLocalSessionState();
+    clearLastSession();
     clearUrlRoomCode();
+    pendingEntryRoom = null;
     titleScreen.close();
     serverBrowser.close();
     pauseMenu.close();
     extPanels.hideAll();
     roomChat.setVisible(false);
-    ui.setLobbyHidden(true);
     ui.setHudHidden(true);
   }
   accountClient.applySession(session, window.localStorage);
@@ -1258,55 +1291,147 @@ async function continueAfterAuth(): Promise<void> {
     return;
   }
   appBootstrapped = true;
+  await resumeEntryRoom(initialUrlRoom);
+}
 
-  // Direct ?room=XXXX compatibility: inspect room before connecting
-  const lookup = await network.fetchRoom(initialUrlRoom);
+/**
+ * Reload / post-update entry: land straight back in the save & room the player was
+ * just playing. The server lazily restores the persisted room; if no live/persisted
+ * room exists we resume the account's most recent cloud world, and only a brand-new
+ * account (no prior session/save) creates a fresh world from a direct ?room= link.
+ */
+async function resumeEntryRoom(roomCode: string): Promise<void> {
+  const code = sanitizeRoomCode(roomCode);
+  if (!code) {
+    openTitleView();
+    return;
+  }
+  appView = 'playing';
+  connOverlay.showRestoring(code);
+
+  const lookup = await network.fetchRoom(code);
   if (lookup.ok) {
     const room = lookup.room;
-    if (room.currentPlayers >= room.maxPlayers) {
-      clearLocalSessionState();
-      appView = 'error';
-      connOverlay.showError({
-        title: `房间 #${room.roomId} 已满`,
-        message: `房间「${room.title}」当前人数已满 (${room.currentPlayers}/${room.maxPlayers})，请选择其他房间或稍后重试。`,
-        allowRetry: false,
-      });
-      return;
-    }
     if (room.hasPassword) {
+      pendingEntryRoom = null;
       clearLocalSessionState();
       openLobbyView();
       serverBrowser.openPasswordPrompt(room);
       return;
     }
-    appView = 'playing';
-    inLobbyModal = true;
     ui.setRoomInfo(room);
-    ui.setLobbyHidden(false);
-    const prof = ui.getProfile();
-    pendingJoin = {
-      roomId: room.roomId,
-      enterPlayOnWelcome: false,
-      roomPreview: room,
-    };
-    network.connectAndJoin(room.roomId, prof.name, prof.charIndex, false, undefined, {
-      createIfMissing: false,
+    joinRoomFromBrowser(room);
+    return;
+  }
+
+  // Network / build race failure: let the user retry without creating any world.
+  if (!lookup.code) {
+    pendingEntryRoom = code;
+    appView = 'error';
+    connOverlay.showError({
+      title: `无法恢复房间 #${code}`,
+      message: `${lookup.error}。你的云存档没有被改动，可点击重试继续恢复。`,
+      allowRetry: true,
     });
     return;
   }
 
-  // Direct ?room=XXXX not active yet -> preserve direct-link create/join compatibility
-  appView = 'playing';
-  inLobbyModal = true;
-  ui.setRoomCode(initialUrlRoom);
-  ui.setLobbyHidden(false);
-  const prof = ui.getProfile();
-  pendingJoin = {
-    roomId: initialUrlRoom,
-    enterPlayOnWelcome: false,
-  };
-  network.connectAndJoin(initialUrlRoom, prof.name, prof.charIndex, false, undefined, {
-    createIfMissing: true,
+  await resumeFromCloudSave(code);
+}
+
+async function resumeFromCloudSave(roomCode: string): Promise<void> {
+  const last = loadLastSession();
+  const worldsRes = await network.fetchWorlds();
+  if (!worldsRes.ok) {
+    pendingEntryRoom = roomCode;
+    appView = 'error';
+    connOverlay.showError({
+      title: '无法读取云存档列表',
+      message: `${worldsRes.error}。为避免误开新档已暂停自动创建，可点击重试。`,
+      allowRetry: true,
+    });
+    return;
+  }
+  const worlds = worldsRes.worlds;
+  let target: CloudWorldSummary | null = null;
+  if (last?.worldId) {
+    target = worlds.find((w) => w.worldId === last.worldId) ?? null;
+  } else if (!last || worlds.length > 0) {
+    target = worlds[0] ?? null;
+  }
+
+  if (target) {
+    if (target.activeRoomId && target.activePlayers > 0) {
+      const activeRes = await network.fetchRoom(target.activeRoomId);
+      if (activeRes.ok) {
+        ui.setRoomInfo(activeRes.room);
+        joinRoomFromBrowser(activeRes.room);
+        return;
+      }
+    }
+    const prof = serverBrowser.getProfile();
+    const created = await network.createRoom({
+      roomId: roomCode,
+      worldId: target.worldId,
+      title: target.name,
+      maxPlayers: 4,
+      difficulty: target.difficulty,
+      hostName: prof.name,
+      startImmediately: true,
+    });
+    if (created.ok) {
+      ui.setRoomInfo(created.room);
+      joinRoomFromBrowser(created.room);
+      return;
+    }
+    if (created.code === 'WORLD_ALREADY_HOSTED' && created.activeRoomId) {
+      const activeRes = await network.fetchRoom(created.activeRoomId);
+      if (activeRes.ok) {
+        ui.setRoomInfo(activeRes.room);
+        joinRoomFromBrowser(activeRes.room);
+        return;
+      }
+    }
+    if (created.code === 'ROOM_ALREADY_EXISTS') {
+      const raceRes = await network.fetchRoom(roomCode);
+      if (raceRes.ok) {
+        ui.setRoomInfo(raceRes.room);
+        joinRoomFromBrowser(raceRes.room);
+        return;
+      }
+    }
+    pendingEntryRoom = roomCode;
+    appView = 'error';
+    connOverlay.showError({
+      title: `恢复云存档失败 · 房间 #${roomCode}`,
+      message: `${created.error}。没有创建新存档，可点击重试。`,
+      allowRetry: true,
+    });
+    return;
+  }
+
+  if (!last) {
+    // Brand-new account opening a direct ?room= invite link: create once and sail immediately.
+    const prof = serverBrowser.getProfile();
+    pendingJoin = {
+      roomId: roomCode,
+      enterPlayOnWelcome: true,
+      startIfLobby: true,
+    };
+    network.connectAndJoin(roomCode, prof.name, prof.charIndex, true, undefined, {
+      createIfMissing: true,
+    });
+    return;
+  }
+
+  // Returning guest whose host-owned world is not available after the host closed/redeployed.
+  pendingEntryRoom = roomCode;
+  appView = 'error';
+  connOverlay.showError({
+    title: `房间 #${roomCode} 已关闭，等待房主重新开房`,
+    message:
+      '你刚才游玩的房间由房主托管，服务更新后需要房主重新开房。系统没有为你新建存档，你的角色进度已安全保留。',
+    allowRetry: true,
   });
 }
 
@@ -1387,15 +1512,22 @@ function isAnyModalOpen(): boolean {
 }
 
 function getLocalMoveIntent(): { mx: number; mz: number; blocking: boolean } {
-  const blocking = appView !== 'playing' || inLobbyModal || isAnyModalOpen();
-  let mx = 0;
-  let mz = 0;
+  const blocking = appView !== 'playing' || isAnyModalOpen();
+  let sx = 0;
+  let sz = 0;
   if (!blocking) {
-    if (keybindings.matches('moveUp', keys)) mz -= 1;
-    if (keybindings.matches('moveDown', keys)) mz += 1;
-    if (keybindings.matches('moveLeft', keys)) mx -= 1;
-    if (keybindings.matches('moveRight', keys)) mx += 1;
+    if (keybindings.matches('moveUp', keys)) sz -= 1;
+    if (keybindings.matches('moveDown', keys)) sz += 1;
+    if (keybindings.matches('moveLeft', keys)) sx -= 1;
+    if (keybindings.matches('moveRight', keys)) sx += 1;
   }
+  // Screen-space WASD -> raft-local input, rotated by the orbit camera yaw (Q/E) so
+  // "up" always walks toward the top of the screen. Server/prediction stay in local axes.
+  const yaw = renderer.getCameraYaw();
+  const cos = Math.cos(yaw);
+  const sin = Math.sin(yaw);
+  const mx = sx * cos + sz * sin;
+  const mz = -sx * sin + sz * cos;
   return { mx, mz, blocking };
 }
 
@@ -1404,7 +1536,7 @@ function sendCurrentInput(
   recordDt = DT_FIXED,
   overrideMove?: { mx: number; mz: number }
 ): void {
-  if (appView !== 'playing' || inLobbyModal || !latestSnapshot || latestSnapshot.phase !== 'playing') {
+  if (appView !== 'playing' || !latestSnapshot || latestSnapshot.phase !== 'playing') {
     return;
   }
   const intent = getLocalMoveIntent();
@@ -1439,7 +1571,6 @@ function sendCurrentInput(
 function flushMoveSegmentBeforeIntentChange(): void {
   if (
     appView === 'playing' &&
-    !inLobbyModal &&
     latestSnapshot?.phase === 'playing' &&
     inputAccum > 0.002 &&
     (Math.abs(lastMoveMx) > 0.01 || Math.abs(lastMoveMz) > 0.01)
@@ -1518,7 +1649,7 @@ window.addEventListener('keydown', (e) => {
   const tag = (e.target as HTMLElement | null)?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-  if (e.key === 'Enter' && !inLobbyModal && !roomChat.isOpen()) {
+  if (e.key === 'Enter' && !roomChat.isOpen()) {
     const anyModal =
       ui.isModalOpen(latestSnapshot, network.playerId) ||
       extPanels.isAnyOpen(latestSnapshot, network.playerId);
@@ -1536,8 +1667,6 @@ window.addEventListener('keydown', (e) => {
   if (!k) return;
   const wasPressed = keys.has(k);
   keys.add(k);
-
-  if (inLobbyModal) return;
 
   if (
     !wasPressed &&
@@ -1751,7 +1880,6 @@ sceneCanvas.addEventListener('pointerdown', (e) => {
   sound.unlock();
   if (
     appView !== 'playing' ||
-    inLobbyModal ||
     isAnyModalOpen() ||
     !latestSnapshot ||
     latestSnapshot.phase !== 'playing'
@@ -1843,7 +1971,7 @@ sceneCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
 sceneCanvas.addEventListener(
   'wheel',
   (e) => {
-    if (appView !== 'playing' || inLobbyModal || isAnyModalOpen()) return;
+    if (appView !== 'playing' || isAnyModalOpen()) return;
     if (e.ctrlKey || e.shiftKey) {
       const next =
         (selectedHotbar + (e.deltaY > 0 ? 1 : CONTAINER_CONFIG.HOTBAR_SLOTS - 1)) %
@@ -1867,6 +1995,17 @@ function frame(now: number): void {
 
   if (latestSnapshot) {
     const me = latestSnapshot.players.find((p) => p.id === network.playerId);
+    // Q/E orbit camera (Don't Starve style turntable) — only while actively playing.
+    let orbitDir = 0;
+    if (
+      appView === 'playing' &&
+      latestSnapshot.phase === 'playing' &&
+      !isAnyModalOpen()
+    ) {
+      if (keybindings.matches('rotateCamLeft', keys)) orbitDir += 1;
+      if (keybindings.matches('rotateCamRight', keys)) orbitDir -= 1;
+    }
+    renderer.updateCameraOrbit(orbitDir, dt);
     const moveIntent = getLocalMoveIntent();
     if (moveIntent.mx !== lastMoveMx || moveIntent.mz !== lastMoveMz) {
       flushMoveSegmentBeforeIntentChange();
@@ -1890,7 +2029,6 @@ function frame(now: number): void {
     let hover: HoverInfo | null = null;
     if (
       appView === 'playing' &&
-      !inLobbyModal &&
       latestSnapshot.phase === 'playing' &&
       !modalOpen &&
       buildMode !== 'none'
@@ -1901,7 +2039,7 @@ function frame(now: number): void {
     const aimWorld = renderer.screenToWorld(pointerX, pointerY);
     const smoothNav = renderer.getSmoothNav(latestSnapshot.nav.raftHeading);
     const predictedLocal =
-      appView === 'playing' && !inLobbyModal && latestSnapshot.phase === 'playing' && me
+      appView === 'playing' && latestSnapshot.phase === 'playing' && me
         ? predictor.stepAndReconcile(
             latestSnapshot,
             me,
@@ -1925,13 +2063,12 @@ function frame(now: number): void {
     while (
       inputAccum >= DT_FIXED &&
       appView === 'playing' &&
-      !inLobbyModal &&
       latestSnapshot.phase === 'playing'
     ) {
       inputAccum -= DT_FIXED;
       sendCurrentInput(false, DT_FIXED);
     }
-    if (appView !== 'playing' || inLobbyModal || latestSnapshot.phase !== 'playing') {
+    if (appView !== 'playing' || latestSnapshot.phase !== 'playing') {
       inputAccum = 0;
     }
 
@@ -2001,19 +2138,17 @@ function frame(now: number): void {
     if (latestSnapshot.tick !== lastUiTick || uiDirty) {
       lastUiTick = latestSnapshot.tick;
       uiDirty = false;
-      extPanels.update(displaySnapshot, network.playerId, inLobbyModal, overlayBlocking);
+      extPanels.update(displaySnapshot, network.playerId);
       ui.update(
         displaySnapshot,
         network.playerId,
         selectedHotbar,
         buildMode,
-        inLobbyModal,
-        overlayBlocking,
         buildRotation
       );
     }
 
-    extPanels.tickRadar(latestSnapshot, inLobbyModal || overlayBlocking);
+    extPanels.tickRadar(overlayBlocking ? null : latestSnapshot);
 
     hudNetAccum += dt;
     if (hudNetAccum >= 0.45) {
@@ -2024,7 +2159,7 @@ function frame(now: number): void {
         latestSnapshot,
         perf,
         network.pingMs,
-        inLobbyModal || overlayBlocking,
+        overlayBlocking,
         telemetry.isEnabled() ? telemetry.getReport() : null
       );
     }
@@ -2067,7 +2202,6 @@ function frame(now: number): void {
 (window as unknown as { __raftTelemetry?: NetTelemetryRecorder }).__raftTelemetry = telemetry;
 (window as unknown as { __raftViewState?: () => unknown }).__raftViewState = () => ({
   view: appView,
-  inLobbyModal,
   roomCode: network.roomCode || null,
   worldId: network.worldId,
   worldName: network.worldName,

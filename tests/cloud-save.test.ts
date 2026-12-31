@@ -457,3 +457,152 @@ test('In-game HUD and lobby UI contain zero legacy Export/Import Save buttons', 
     );
   }
 });
+
+test('Hot redeploy restores active room + cloud save by room code and joins straight into play', async () => {
+  const saveDir = fs.mkdtempSync(path.join(os.tmpdir(), 'raft2d-redeploy-restore-'));
+  const mailer = new MemoryMailer();
+  const sockets: WebSocket[] = [];
+  let srv1: ReturnType<typeof createRaftServer> | null = createRaftServer({
+    port: 0,
+    host: '127.0.0.1',
+    saveDir,
+    enableDiskSaves: true,
+    autosaveIntervalMs: 60_000,
+    autosaveDebounceMs: 200,
+    roomIdleTimeoutMs: 5_000,
+    heartbeatIntervalMs: 60_000,
+    wsDeflate: false,
+    mailer,
+    resendCooldownMs: 0,
+  });
+  let srv2: ReturnType<typeof createRaftServer> | null = null;
+  try {
+    const { port: port1 } = await srv1.start();
+    const http1 = `http://127.0.0.1:${port1}`;
+    const wsUrl1 = `ws://127.0.0.1:${port1}/ws`;
+    const owner = await registerAndVerifyAccount(http1, mailer, {
+      email: 'redeploy-owner@example.com',
+      displayName: '热更船长',
+    });
+    const createResp = await fetch(`${http1}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({
+        worldName: '热更世界',
+        title: '热更测试房',
+        maxPlayers: 4,
+        difficulty: 'normal',
+        hostName: '热更船长',
+        startImmediately: true,
+      }),
+    });
+    assert.equal(createResp.status, 201);
+    const createJson = (await createResp.json()) as { ok: boolean; room: RoomPublicSummary };
+    const roomCode = createJson.room.roomId;
+    const worldId = createJson.room.worldId!;
+
+    const ws1 = await connectWs(`${wsUrl1}?token=${encodeURIComponent(owner.token)}`);
+    sockets.push(ws1);
+    const q1 = createMsgQueue(ws1);
+    q1.send({ type: 'join', roomCode, name: '热更船长', charIndex: 0 });
+    await q1.next((m) => m.type === 'welcome');
+    await q1.next((m) => m.type === 'state');
+
+    const room1 = srv1.registry.rooms.get(roomCode)!;
+    const p1 = Array.from(room1.sim.players.values())[0]!;
+    p1.inventory[0] = { itemId: 'scrap', qty: 12, durability: 20, maxDurability: 20 };
+    room1.sim.clock.day = 9;
+
+    // Simulate server redeploy while the player is still in the room.
+    await srv1.flushActiveRooms();
+    await srv1.close();
+    srv1 = null;
+
+    srv2 = createRaftServer({
+      port: 0,
+      host: '127.0.0.1',
+      saveDir,
+      enableDiskSaves: true,
+      autosaveIntervalMs: 60_000,
+      autosaveDebounceMs: 200,
+      roomIdleTimeoutMs: 5_000,
+      heartbeatIntervalMs: 60_000,
+      wsDeflate: false,
+      mailer,
+      resendCooldownMs: 0,
+    });
+    const { port: port2 } = await srv2.start();
+    const http2 = `http://127.0.0.1:${port2}`;
+    const wsUrl2 = `ws://127.0.0.1:${port2}/ws`;
+
+    // The room must be lazily restored from its persisted record + cloud world save.
+    const roomResp = await fetch(`${http2}/api/rooms/${roomCode}`, {
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    assert.equal(roomResp.status, 200);
+    const roomJson = (await roomResp.json()) as { ok: boolean; room: RoomPublicSummary };
+    assert.equal(roomJson.ok, true);
+    assert.equal(roomJson.room.roomId, roomCode);
+    assert.equal(roomJson.room.worldId, worldId);
+    assert.equal(roomJson.room.status, 'sailing');
+    assert.equal(roomJson.room.day, 9);
+
+    // Reconnect (refresh) joins the same save and resumes straight into playing.
+    const ws2 = await connectWs(`${wsUrl2}?token=${encodeURIComponent(owner.token)}`);
+    sockets.push(ws2);
+    const q2 = createMsgQueue(ws2);
+    q2.send({ type: 'join', roomCode, name: '热更船长', charIndex: 0 });
+    const welcome = await q2.next((m) => m.type === 'welcome');
+    assert.equal(welcome.type, 'welcome');
+    if (welcome.type === 'welcome') {
+      assert.equal(welcome.roomCode, roomCode);
+      assert.equal(welcome.worldId, worldId);
+      assert.equal(welcome.worldName, '热更世界');
+    }
+    const stateMsg = await q2.next((m) => m.type === 'state');
+    assert.equal(stateMsg.type, 'state');
+    const snap = (stateMsg as Extract<ServerMessage, { type: 'state' }>).state;
+    assert.equal(snap.phase, 'playing');
+    assert.equal(snap.clock.day, 9);
+    assert.equal(snap.players[0]?.inventory[0]?.itemId, 'scrap');
+    assert.equal(snap.players[0]?.inventory[0]?.qty, 12);
+
+    // No duplicate brand-new world was created during restore.
+    const worldsResp = await fetch(`${http2}/api/worlds`, {
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    const worldsJson = (await worldsResp.json()) as { worlds: CloudWorldSummary[] };
+    assert.equal(worldsJson.worlds.length, 1);
+    assert.equal(worldsJson.worlds[0]?.worldId, worldId);
+  } finally {
+    for (const s of sockets) {
+      try {
+        s.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      if (srv1) await srv1.close();
+    } catch {
+      // ignore
+    }
+    try {
+      if (srv2) await srv2.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(saveDir, { recursive: true, force: true });
+  }
+});
+
+test('Deprecated pre-start lobby UI is removed and joins enter gameplay directly', () => {
+  const core = fs.readFileSync(path.resolve(process.cwd(), 'src/client/ui/core.ts'), 'utf8');
+  const main = fs.readFileSync(path.resolve(process.cwd(), 'src/client/main.ts'), 'utf8');
+  const browser = fs.readFileSync(path.resolve(process.cwd(), 'src/client/ui/serverBrowser.ts'), 'utf8');
+  assert.equal(core.includes('起航开捞'), false, 'deprecated lobby start screen must be removed');
+  assert.equal(core.includes('lobby-start-btn'), false, 'deprecated lobby start button must be removed');
+  assert.equal(main.includes('inLobbyModal'), false, 'deprecated waiting-lobby client state must be removed');
+  assert.equal(browser.includes('等待队友集结'), false, 'create-room UI must always start immediately');
+  assert.equal(main.includes('lastSession.v1'), true, 'client must remember last active room/world for refresh restore');
+});

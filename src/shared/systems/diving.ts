@@ -1,5 +1,23 @@
-import { SURVIVAL_CONFIG, getPlayerMaxOxygen } from '../gameConfig.js';
-import type { ItemId, PlayerState, WorldNode } from '../types.js';
+import { CONTAINER_CONFIG, SURVIVAL_CONFIG, getPlayerMaxOxygen } from '../gameConfig.js';
+import type { ContainerSlot, ItemId, PlayerState, WorldNode } from '../types.js';
+
+/** Fixed supply crate loot table (SSOT: container slots use the same table as legacy node loot). */
+export const SUPPLY_CRATE_LOOT: ReadonlyArray<readonly [ItemId, number]> = [
+  ['wood', 2],
+  ['scrap', 2],
+  ['plastic', 2],
+  ['rope', 1],
+  ['potato', 1],
+];
+
+export function createSupplyCrateSlots(): ContainerSlot[] {
+  const slots: ContainerSlot[] = Array(CONTAINER_CONFIG.SUPPLY_CRATE_SLOTS).fill(null);
+  for (let i = 0; i < SUPPLY_CRATE_LOOT.length && i < slots.length; i++) {
+    const [itemId, qty] = SUPPLY_CRATE_LOOT[i];
+    slots[i] = { itemId, qty };
+  }
+  return slots;
+}
 
 /**
  * Step player underwater oxygen drain/recovery and drowning damage.
@@ -107,13 +125,7 @@ export function getWorldNodeLoot(
     }
     case 'crate':
       return {
-        loot: [
-          ['wood', 2],
-          ['scrap', 2],
-          ['plastic', 2],
-          ['rope', 1],
-          ['potato', 1],
-        ],
+        loot: SUPPLY_CRATE_LOOT.map(([itemId, qty]) => [itemId, qty]),
         damage: 1,
       };
     case 'sand':

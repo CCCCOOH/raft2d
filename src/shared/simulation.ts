@@ -16,8 +16,10 @@ import {
   TILE_ARMOR_BONUS_HP,
   TILE_MAX_HP,
   TILE_SIZE,
+  crateChestKey,
   localToOceanWorld,
   oceanWorldToLocal,
+  parseCrateChestKey,
   tileKey,
   tileToWorld,
   worldToTile,
@@ -26,6 +28,7 @@ import { WEATHER_CONFIG } from './data/index.js';
 import {
   ARROW_DAMAGE,
   BIOMES,
+  BLUEPRINT_REQUIREMENTS,
   BOW_STATS,
   CONTAINER_CONFIG,
   COOKING_RECIPES,
@@ -40,6 +43,7 @@ import {
   LIVESTOCK,
   PERF_CONFIG,
   RECYCLER_INPUTS,
+  RESEARCH_ITEMS,
   SHARK_CONFIG,
   SMELTER_RECIPES,
   SPEAR_STATS,
@@ -101,6 +105,7 @@ import {
   createInitialNavState,
   createInitialStoryState,
   createStoryIslands,
+  createSupplyCrateSlots,
   executeTradeBuy,
   executeTradeSell,
   findSafeIslandPerchPoint,
@@ -322,6 +327,7 @@ export class RaftSimulation {
   private sharkExposedEdges: TileState[] = [];
   private sharkExposedEdgesVersion = -1;
   private sharkExposedEdgesSize = -1;
+  private sharkTargetableKeys = new Set<string>();
   private sharkSafeHintAt = new Map<string, number>();
   private sharkSteerParams: SharkSteerParams = {
     x: 0,
@@ -421,13 +427,15 @@ export class RaftSimulation {
     gz: number,
     floor: FloorLevel = 0,
     shape: TileShape = 'square',
-    seedOffset = 0
+    seedOffset = 0,
+    rotation = 0
   ): TileState {
     return {
       gx,
       gz,
       floor,
       shape,
+      shapeRotation: shape === 'triangle' ? normalizeBuildRotation(rotation) : 0,
       armored: false,
       paintColor: null,
       wallPaintColor: null,
@@ -536,7 +544,7 @@ export class RaftSimulation {
           { id: s * 100 + 2, kind: 'mango', localX: 3.4, localZ: -1.6, submerged: false, hp: 4, maxHp: 4, harvested: false },
           { id: s * 100 + 3, kind: 'watermelon', localX: -1.5, localZ: 3.2, submerged: false, hp: 1, maxHp: 1, harvested: false },
           { id: s * 100 + 4, kind: 'pineapple', localX: 2.6, localZ: 2.8, submerged: false, hp: 1, maxHp: 1, harvested: false },
-          { id: s * 100 + 5, kind: 'crate', localX: 0.4, localZ: -4.2, submerged: false, hp: 1, maxHp: 1, harvested: false },
+          { id: s * 100 + 5, kind: 'crate', localX: 0.4, localZ: -4.2, submerged: false, hp: 1, maxHp: 1, harvested: false, containerSlots: createSupplyCrateSlots() },
           { id: s * 100 + 6, kind: 'flowerYellow', localX: -4.4, localZ: 1.4, submerged: false, hp: 1, maxHp: 1, harvested: false },
           { id: s * 100 + 7, kind: 'sand', localX: -11.8, localZ: 2.2, submerged: true, hp: 2, maxHp: 2, harvested: false },
           { id: s * 100 + 8, kind: 'clay', localX: 11.4, localZ: 3.6, submerged: true, hp: 2, maxHp: 2, harvested: false },
@@ -1115,16 +1123,31 @@ export class RaftSimulation {
           isl.completed ||
           isl.puzzleProgress > 0 ||
           (isl.sinkProgress ?? 0) > 0 ||
-          isl.nodes.some((n) => n.harvested)
+          isl.nodes.some((n) => n.harvested) ||
+          isl.nodes.some(
+            (n) =>
+              n.kind === 'crate' &&
+              Array.isArray(n.containerSlots) &&
+              n.containerSlots.some((slot) => slot === null) &&
+              n.containerSlots.some((slot) => slot !== null)
+          )
       )
-      .map((isl) => ({
-        id: isl.id,
-        visited: isl.visited,
-        completed: isl.completed,
-        puzzleProgress: isl.puzzleProgress,
-        harvestedNodeIds: isl.nodes.filter((n) => n.harvested).map((n) => n.id),
-        sinkProgress: isl.sinkProgress,
-      }));
+      .map((isl) => {
+        const crateSlots: Record<string, ContainerSlot[]> = {};
+        for (const node of isl.nodes) {
+          if (node.kind !== 'crate' || node.harvested || !Array.isArray(node.containerSlots)) continue;
+          crateSlots[String(node.id)] = node.containerSlots.map((slot) => (slot ? { ...slot } : null));
+        }
+        return {
+          id: isl.id,
+          visited: isl.visited,
+          completed: isl.completed,
+          puzzleProgress: isl.puzzleProgress,
+          harvestedNodeIds: isl.nodes.filter((n) => n.harvested).map((n) => n.id),
+          sinkProgress: isl.sinkProgress,
+          crateSlots,
+        };
+      });
 
     return {
       version: 2,
@@ -1192,6 +1215,10 @@ export class RaftSimulation {
         ...t,
         floor: t.floor || 0,
         shape: t.shape || 'square',
+        shapeRotation:
+          typeof t.shapeRotation === 'number' && Number.isFinite(t.shapeRotation)
+            ? normalizeBuildRotation(t.shapeRotation)
+            : 0,
         armored: Boolean(t.armored),
         edgeWalls: cloneEdgeWalls(t),
         stationLoot: [...(t.stationLoot || [])],
@@ -1288,6 +1315,15 @@ export class RaftSimulation {
         if (typeof savedIsl.sinkProgress === 'number') {
           isl.sinkProgress = savedIsl.sinkProgress;
         }
+        if (savedIsl.crateSlots) {
+          for (const node of isl.nodes) {
+            if (node.kind !== 'crate') continue;
+            const savedSlots = savedIsl.crateSlots[String(node.id)];
+            if (Array.isArray(savedSlots)) {
+              node.containerSlots = savedSlots.map((slot) => (slot ? { ...slot } : null));
+            }
+          }
+        }
         if (Array.isArray(savedIsl.harvestedNodeIds) && savedIsl.harvestedNodeIds.length > 0) {
           const hSet = new Set(savedIsl.harvestedNodeIds);
           for (const node of isl.nodes) {
@@ -1295,6 +1331,19 @@ export class RaftSimulation {
               node.harvested = true;
               node.hp = 0;
             }
+          }
+        }
+        for (const node of isl.nodes) {
+          if (node.kind !== 'crate') continue;
+          if (node.harvested) {
+            node.containerSlots = [];
+            continue;
+          }
+          if (!Array.isArray(node.containerSlots)) node.containerSlots = createSupplyCrateSlots();
+          if (node.containerSlots.length > 0 && node.containerSlots.every((slot) => slot === null)) {
+            node.harvested = true;
+            node.hp = 0;
+            node.containerSlots = [];
           }
         }
       }
@@ -1423,15 +1472,26 @@ export class RaftSimulation {
       return;
     }
     if (msg.action === 'openChest' && msg.chestKey) {
-      const tile = this.tiles.get(msg.chestKey);
-      if (
-        tile &&
-        tile.floor === p.floor &&
-        (tile.station === 'storageSmall' ||
-          tile.station === 'storageMedium' ||
-          tile.station === 'locker')
-      ) {
+      if (this.isChestKeyUsable(msg.chestKey)) {
+        const crateRef = parseCrateChestKey(msg.chestKey);
+        if (crateRef) {
+          const found = this.findSupplyCrateNode(crateRef.islandId, crateRef.nodeId);
+          if (!found) return;
+          const { lx, lz } = oceanWorldToLocal(
+            found.isl.wx,
+            found.isl.wz,
+            this.nav.raftX,
+            this.nav.raftZ,
+            this.nav.raftHeading
+          );
+          if (Math.hypot(lx + found.node.localX - p.x, lz + found.node.localZ - p.z) > 4.5) return;
+        } else {
+          const tile = this.tiles.get(msg.chestKey);
+          if (!tile || tile.floor !== p.floor) return;
+        }
         p.openChestKey = msg.chestKey;
+        p.openPanel = 'none';
+        p.openStationKey = null;
       }
       return;
     }
@@ -1644,14 +1704,17 @@ export class RaftSimulation {
 
     if (msg.action === 'invMove' && msg.from && msg.to && msg.fromIndex !== undefined && msg.toIndex !== undefined) {
       this.atomicInvMove(p, msg.from, msg.fromIndex, msg.to, msg.toIndex);
+      this.finalizeEmptiedSupplyCrates(p);
       return;
     }
     if (msg.action === 'invSplit' && msg.from && msg.fromIndex !== undefined) {
       this.atomicInvSplit(p, msg.from, msg.fromIndex);
+      this.finalizeEmptiedSupplyCrates(p);
       return;
     }
     if (msg.action === 'invQuickTransfer' && msg.from && msg.fromIndex !== undefined) {
       this.atomicInvQuickTransfer(p, msg.from, msg.fromIndex);
+      this.finalizeEmptiedSupplyCrates(p);
       return;
     }
     if (msg.action === 'equipItem' && msg.slotIndex !== undefined) {
@@ -2090,10 +2153,91 @@ export class RaftSimulation {
     });
   }
 
+  private ensureSupplyCrateSlots(node: WorldNode): ContainerSlot[] {
+    if (node.harvested) return [];
+    if (!Array.isArray(node.containerSlots)) {
+      node.containerSlots = createSupplyCrateSlots();
+    }
+    return node.containerSlots;
+  }
+
+  private findSupplyCrateNode(
+    islandId: string,
+    nodeId: number
+  ): { isl: IslandEntity; node: WorldNode } | null {
+    const isl = this.islands.find((i) => i.id === islandId);
+    if (!isl) return null;
+    const node = isl.nodes.find((n) => n.id === nodeId && n.kind === 'crate');
+    if (!node) return null;
+    return { isl, node };
+  }
+
+  private findSupplyCrateByKey(key: string): { isl: IslandEntity; node: WorldNode } | null {
+    const ref = parseCrateChestKey(key);
+    if (!ref) return null;
+    return this.findSupplyCrateNode(ref.islandId, ref.nodeId);
+  }
+
+  private isChestKeyUsable(key: string): boolean {
+    const crateRef = parseCrateChestKey(key);
+    if (crateRef) {
+      const found = this.findSupplyCrateNode(crateRef.islandId, crateRef.nodeId);
+      if (!found || found.node.harvested) return false;
+      return this.ensureSupplyCrateSlots(found.node).some((slot) => slot !== null);
+    }
+    const tile = this.tiles.get(key);
+    return Boolean(
+      tile &&
+        (tile.station === 'storageSmall' ||
+          tile.station === 'storageMedium' ||
+          tile.station === 'locker')
+    );
+  }
+
+  private finalizeEmptiedSupplyCrates(actor?: InternalPlayer): void {
+    for (const isl of this.islands) {
+      for (const node of isl.nodes) {
+        if (node.kind !== 'crate' || node.harvested || !Array.isArray(node.containerSlots)) continue;
+        if (node.containerSlots.length === 0 || node.containerSlots.some((slot) => slot !== null)) continue;
+        node.harvested = true;
+        node.hp = 0;
+        node.containerSlots = [];
+        const key = crateChestKey(isl.id, node.id);
+        for (const pl of this.players.values()) {
+          if (pl.openChestKey === key) pl.openChestKey = null;
+        }
+        if (actor) {
+          const { lx, lz } = oceanWorldToLocal(
+            isl.wx,
+            isl.wz,
+            this.nav.raftX,
+            this.nav.raftZ,
+            this.nav.raftHeading
+          );
+          this.emitEvent({
+            kind: 'pickup',
+            x: lx + node.localX,
+            z: lz + node.localZ,
+            text: '补给箱已搜空',
+            color: '#a3d17d',
+            playerId: actor.id,
+          });
+        }
+      }
+    }
+  }
+
   private resolveContainer(p: InternalPlayer, ref?: ContainerRef): ContainerSlot[] | null {
     if (!ref) return null;
     if (ref.kind === 'player') return p.inventory;
     if (ref.kind === 'chest' && ref.tileKey) {
+      const crateRef = parseCrateChestKey(ref.tileKey);
+      if (crateRef) {
+        if (p.openChestKey !== ref.tileKey) return null;
+        const found = this.findSupplyCrateNode(crateRef.islandId, crateRef.nodeId);
+        if (!found || found.node.harvested) return null;
+        return this.ensureSupplyCrateSlots(found.node);
+      }
       const tile = this.tiles.get(ref.tileKey);
       if (
         tile &&
@@ -2161,9 +2305,11 @@ export class RaftSimulation {
     if (!fromSlots || fromIndex < 0 || fromIndex >= fromSlots.length) return;
     const src = fromSlots[fromIndex];
     if (!src) return;
-    const chestTile = p.openChestKey ? this.tiles.get(p.openChestKey) : null;
-    if (fromRef.kind === 'player' && chestTile && chestTile.chestSlots.length > 0) {
-      const moved = this.transferSlotToContainer(src, chestTile.chestSlots);
+    const openChestSlots = p.openChestKey
+      ? this.resolveContainer(p, { kind: 'chest', tileKey: p.openChestKey })
+      : null;
+    if (fromRef.kind === 'player' && openChestSlots && openChestSlots.length > 0) {
+      const moved = this.transferSlotToContainer(src, openChestSlots);
       if (moved > 0) {
         src.qty -= moved;
         if (src.qty <= 0) fromSlots[fromIndex] = null;
@@ -2475,28 +2621,109 @@ export class RaftSimulation {
     return this.sharkOrbit;
   }
 
-  private getExposedEdgeTiles(): TileState[] {
+  /**
+   * Rebuild the cached list of shark-biteable 1F foundation tiles.
+   * A tile qualifies only when it is:
+   *  - a 1F non-armored foundation (not shark-proof),
+   *  - an exposed outer edge (at least one empty cardinal neighbor), AND
+   *  - NOT an articulation point of the 1F raft graph, so destroying it can never
+   *    split the raft into disconnected chunks that still drift as one rigid body.
+   */
+  private ensureSharkTargetableCache(): void {
     if (
-      this.sharkExposedEdgesVersion !== this.tilesVersion ||
-      this.sharkExposedEdgesSize !== this.tiles.size
+      this.sharkExposedEdgesVersion === this.tilesVersion &&
+      this.sharkExposedEdgesSize === this.tiles.size
     ) {
-      this.sharkExposedEdgesVersion = this.tilesVersion;
-      this.sharkExposedEdgesSize = this.tiles.size;
-      const out = this.sharkExposedEdges;
-      out.length = 0;
-      const dirs: ReadonlyArray<[number, number]> = [
-        [1, 0],
-        [-1, 0],
-        [0, 1],
-        [0, -1],
+      return;
+    }
+    this.sharkExposedEdgesVersion = this.tilesVersion;
+    this.sharkExposedEdgesSize = this.tiles.size;
+    const out = this.sharkExposedEdges;
+    out.length = 0;
+    this.sharkTargetableKeys.clear();
+
+    const dirs: ReadonlyArray<[number, number]> = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ];
+    const floor0: TileState[] = [];
+    for (const t of this.tiles.values()) {
+      if (t.floor === 0) floor0.push(t);
+    }
+
+    // Iterative Tarjan articulation-point pass over the 4-connected 1F raft graph.
+    const disc = new Map<string, number>();
+    const low = new Map<string, number>();
+    const articulation = new Set<string>();
+    let timer = 0;
+    interface DfsFrame {
+      tile: TileState;
+      key: string;
+      parentKey: string | null;
+      dirIdx: number;
+      children: number;
+    }
+    for (const root of floor0) {
+      const rootKey = tileKey(root.gx, root.gz, 0);
+      if (disc.has(rootKey)) continue;
+      disc.set(rootKey, timer);
+      low.set(rootKey, timer);
+      timer += 1;
+      const stack: DfsFrame[] = [
+        { tile: root, key: rootKey, parentKey: null, dirIdx: 0, children: 0 },
       ];
-      for (const t of this.tiles.values()) {
-        if (t.floor !== 0 || isTileSharkProof(t)) continue;
-        if (dirs.some(([dx, dz]) => !this.tiles.has(tileKey(t.gx + dx, t.gz + dz, 0)))) {
-          out.push(t);
+      while (stack.length > 0) {
+        const frame = stack[stack.length - 1];
+        if (frame.dirIdx < dirs.length) {
+          const [dx, dz] = dirs[frame.dirIdx];
+          frame.dirIdx += 1;
+          const nk = tileKey(frame.tile.gx + dx, frame.tile.gz + dz, 0);
+          const nt = this.tiles.get(nk);
+          if (!nt || nt.floor !== 0) continue;
+          if (!disc.has(nk)) {
+            frame.children += 1;
+            disc.set(nk, timer);
+            low.set(nk, timer);
+            timer += 1;
+            stack.push({ tile: nt, key: nk, parentKey: frame.key, dirIdx: 0, children: 0 });
+          } else if (nk !== frame.parentKey) {
+            const nd = disc.get(nk)!;
+            if (nd < low.get(frame.key)!) low.set(frame.key, nd);
+          }
+        } else {
+          stack.pop();
+          const pKey = frame.parentKey;
+          if (pKey !== null) {
+            const fl = low.get(frame.key)!;
+            if (fl < low.get(pKey)!) low.set(pKey, fl);
+            if (pKey !== rootKey && fl >= disc.get(pKey)!) articulation.add(pKey);
+          } else if (frame.children > 1) {
+            articulation.add(frame.key);
+          }
         }
       }
     }
+
+    for (const t of floor0) {
+      const key = tileKey(t.gx, t.gz, 0);
+      if (isTileSharkProof(t) || articulation.has(key)) continue;
+      const exposed = dirs.some(([dx, dz]) => !this.tiles.has(tileKey(t.gx + dx, t.gz + dz, 0)));
+      if (!exposed) continue;
+      out.push(t);
+      this.sharkTargetableKeys.add(key);
+    }
+  }
+
+  private isTileSharkTargetable(tile: TileState | undefined): tile is TileState {
+    if (!tile || isTileSharkProof(tile)) return false;
+    this.ensureSharkTargetableCache();
+    return this.sharkTargetableKeys.has(tileKey(tile.gx, tile.gz, tile.floor));
+  }
+
+  private getExposedEdgeTiles(): TileState[] {
+    this.ensureSharkTargetableCache();
     return this.sharkExposedEdges;
   }
 
@@ -2969,6 +3196,27 @@ export class RaftSimulation {
     const d = hypot2(lx + node.localX - p.x, lz + node.localZ - p.z);
     if (d > 4.5) {
       this.emitDenied(p, '距离过远，请靠近再交互');
+      return;
+    }
+
+    // Supply crates open the shared container UI instead of auto-looting into the backpack.
+    if (node.kind === 'crate') {
+      const slots = this.ensureSupplyCrateSlots(node);
+      if (!slots.some((slot) => slot !== null)) {
+        node.harvested = true;
+        node.hp = 0;
+        node.containerSlots = [];
+        return;
+      }
+      p.openChestKey = crateChestKey(isl.id, node.id);
+      p.openPanel = 'none';
+      p.openStationKey = null;
+      this.emitEvent({
+        kind: 'chestOpen',
+        x: lx + node.localX,
+        z: lz + node.localZ,
+        playerId: p.id,
+      });
       return;
     }
 
@@ -3843,7 +4091,7 @@ export class RaftSimulation {
       if (p.eatFlash > 0) p.eatFlash = Math.max(0, p.eatFlash - dt);
       if (p.drinkFlash > 0) p.drinkFlash = Math.max(0, p.drinkFlash - dt);
 
-      if (p.openChestKey && !this.tiles.has(p.openChestKey)) {
+      if (p.openChestKey && !this.isChestKeyUsable(p.openChestKey)) {
         p.openChestKey = null;
       }
 
@@ -4399,7 +4647,7 @@ export class RaftSimulation {
         return;
       }
       if ((tile.station === 'net' || tile.station === 'netAdv') && tile.stationLoot.length > 0) {
-        this.emitDenied(p, '收集网内有漂流物，请先按 E 收网后再拆除', wc.x, wc.z);
+        this.emitDenied(p, '收集网内有漂流物，请先收网后再拆除', wc.x, wc.z);
         return;
       }
       const refund = computeDemolishRefund(COSTS[tile.station]);
@@ -4666,7 +4914,7 @@ export class RaftSimulation {
         return false;
       }
       const shape: TileShape = mode === 'triangleTile' ? 'triangle' : mode === 'elevatedTile' ? 'elevated' : 'square';
-      const created = this.makeTile(gx, gz, targetFloor, shape, this.tiles.size + 1);
+      const created = this.makeTile(gx, gz, targetFloor, shape, this.tiles.size + 1, rotation);
       this.tiles.set(tileKey(gx, gz, targetFloor), created);
       this.tilesVersion += 1;
       if (this.tiles.size > this.maxTiles) this.maxTiles = this.tiles.size;
@@ -4893,7 +5141,7 @@ export class RaftSimulation {
     }
 
     if (this.hasConflictingBlueprint(gx, gz, check.targetFloor, mode, rotation)) {
-      this.emitDenied(p, '该格已有规划蓝图，靠近按 E 填入材料或用 X 取消', wc.x, wc.z);
+      this.emitDenied(p, '该格已有规划蓝图，靠近交互填入材料或进入拆除模式取消', wc.x, wc.z);
       return;
     }
 
@@ -4967,7 +5215,7 @@ export class RaftSimulation {
   private tryStartSmelter(p: InternalPlayer, tile: TileState, preferred?: SmelterRecipeId): boolean {
     const isElec = tile.station === 'electricSmelter';
     if (isElec && tile.stationBattery <= 0) {
-      this.emitDenied(p, '电动熔炉缺电，请先手持电池按 E 装入');
+      this.emitDenied(p, '电动熔炉缺电，请先手持电池靠近交互装入');
       return false;
     }
     const candidates = preferred
@@ -5850,7 +6098,7 @@ export class RaftSimulation {
         bestTile.stationTimer = SURVIVAL_CONFIG.PURIFIER_DISTILL_TIME;
         this.emitEvent({ kind: 'purifyStart', x: wc.x, z: wc.z, text: '倒入海水 · 开始蒸馏', color: '#7dbbd4', playerId: p.id });
       } else if (st === 'electricPurifier' && bestTile.stationBattery <= 0) {
-        this.emitDenied(p, '电动净水器缺电，请先手持电池按 E 装入');
+        this.emitDenied(p, '电动净水器缺电，请先手持电池靠近交互装入');
       }
       return;
     }
@@ -6009,7 +6257,7 @@ export class RaftSimulation {
         this.emitEvent({ kind: 'pickup', x: wc.x, z: wc.z, text: '取出垃圾方块!', color: '#9c9689', playerId: p.id });
       } else if (bestTile.stationState === 'idle') {
         if (bestTile.stationBattery <= 0) {
-          this.emitDenied(p, '回收机缺电，请先手持电池按 E 装入');
+          this.emitDenied(p, '回收机缺电，请先手持电池靠近交互装入');
           return;
         }
         const input = RECYCLER_INPUTS.find((id) => countItemInSlots(p.inventory, id) >= 5);
@@ -6750,7 +6998,7 @@ export class RaftSimulation {
       } else if (s.targetTileKey) {
         // Once latched, never release the building target because players left the deck.
         const t = this.tiles.get(s.targetTileKey);
-        if (!t || isTileSharkProof(t)) {
+        if (!this.isTileSharkTargetable(t)) {
           s.targetTileKey = null;
           s.attackAnchorX = undefined;
           s.attackAnchorZ = undefined;
@@ -6871,7 +7119,7 @@ export class RaftSimulation {
         s.angle = Math.atan2(tp.z - s.z, tp.x - s.x);
       } else if (s.targetTileKey) {
         const t = this.tiles.get(s.targetTileKey);
-        if (!t || isTileSharkProof(t)) {
+        if (!this.isTileSharkTargetable(t)) {
           s.targetTileKey = null;
           s.attackAnchorX = undefined;
           s.attackAnchorZ = undefined;
@@ -6938,7 +7186,7 @@ export class RaftSimulation {
           s.biteHit = true;
           if (s.targetTileKey) {
             const t = this.tiles.get(s.targetTileKey);
-            if (t && !isTileSharkProof(t)) {
+            if (this.isTileSharkTargetable(t)) {
               t.hp -= SHARK_CONFIG.BITE_DAMAGE * diff.enemyDamageMult;
               t.hitFlash = 0.25;
               t.shakeTimer = 0.35;
@@ -6957,6 +7205,13 @@ export class RaftSimulation {
                 this.tilesVersion += 1;
                 this.emitEvent({ kind: 'break', x: wc.x, z: wc.z, text: '地基被咬碎!' });
               }
+            } else {
+              // Topology changed (built over / became a bridge tile): abort latch instead of
+              // damaging a middle tile that would split the raft.
+              s.targetTileKey = null;
+              s.attackAnchorX = undefined;
+              s.attackAnchorZ = undefined;
+              s.biteHit = false;
             }
           }
         }
@@ -6970,7 +7225,7 @@ export class RaftSimulation {
         if (!wasPlayer && s.targetTileKey) {
           // Still latched: gnaw the SAME tile again with a short chew windup until it breaks.
           const t = this.tiles.get(s.targetTileKey);
-          if (t && !isTileSharkProof(t)) {
+          if (this.isTileSharkTargetable(t)) {
             s.phase = 'telegraph';
             s.windupProgress = 0;
             s.staggerHits = 0;
@@ -7101,6 +7356,38 @@ export class RaftSimulation {
       this.shark.phaseTimer = 0;
       this.shark.biteResolved = false;
       return { ok: true, message: '已触发鲨鱼立即发起一次靠近/前摇/单次啃咬周期' };
+    }
+
+    if (cmd.kind === 'unlockAllItems') {
+      let researchAdded = 0;
+      for (const ri of RESEARCH_ITEMS) {
+        if (!this.researched.has(ri.id)) {
+          this.researched.add(ri.id);
+          researchAdded += 1;
+        }
+      }
+      let blueprintsAdded = 0;
+      for (const bp of Object.keys(BLUEPRINT_REQUIREMENTS) as BlueprintId[]) {
+        if (!this.unlockedBlueprints.has(bp)) {
+          this.unlockedBlueprints.add(bp);
+          blueprintsAdded += 1;
+        }
+      }
+      this.invalidateDeltaCache();
+      if (p) {
+        this.emitEvent({
+          kind: 'research',
+          x: px,
+          z: pz,
+          text: '已一键解锁全部物品/蓝图',
+          color: '#a3d17d',
+          playerId: p.id,
+        });
+      }
+      return {
+        ok: true,
+        message: `已一键解锁全部物品/蓝图（新增研究 ${researchAdded} 项 · 新增蓝图 ${blueprintsAdded} 项，现共 ${this.researched.size}/${RESEARCH_ITEMS.length} 研究 · ${this.unlockedBlueprints.size}/${Object.keys(BLUEPRINT_REQUIREMENTS).length} 蓝图）`,
+      };
     }
 
     if (cmd.kind === 'giveStarterMats') {
@@ -7299,9 +7586,9 @@ export class RaftSimulation {
           sinking: isRaft ? false : undefined,
           sinkProgress: isRaft ? 0 : undefined,
           nodes: [
-            { id: this.tick * 100 + 1, kind: isRaft ? 'crate' : 'palm', localX: -3, localZ: -2, submerged: false, hp: 3, maxHp: 3, harvested: false },
+            { id: this.tick * 100 + 1, kind: isRaft ? 'crate' : 'palm', localX: -3, localZ: -2, submerged: false, hp: 3, maxHp: 3, harvested: false, containerSlots: isRaft ? createSupplyCrateSlots() : undefined },
             { id: this.tick * 100 + 2, kind: isRaft ? 'scrap' : 'mango', localX: 3.5, localZ: 1.5, submerged: false, hp: 3, maxHp: 3, harvested: false },
-            { id: this.tick * 100 + 3, kind: isRaft ? 'crate' : 'pineapple', localX: 0, localZ: 3.2, submerged: false, hp: 2, maxHp: 2, harvested: false },
+            { id: this.tick * 100 + 3, kind: isRaft ? 'crate' : 'pineapple', localX: 0, localZ: 3.2, submerged: false, hp: 2, maxHp: 2, harvested: false, containerSlots: isRaft ? createSupplyCrateSlots() : undefined },
             { id: this.tick * 100 + 4, kind: 'sand', localX: 0, localZ: rad + 3.2, submerged: true, hp: 2, maxHp: 2, harvested: false },
           ],
           puzzleProgress: 0,
@@ -7459,7 +7746,7 @@ export class RaftSimulation {
       const wallSig = getEdgeWallEntries(t)
         .map((e) => `${e.edge}:${e.wall.kind}:${e.wall.toggle ? 1 : 0}`)
         .join('|');
-      const sig = `${t.gx},${t.gz},${t.floor},${t.hp},${t.armored ? 1 : 0},${t.paintColor ?? ''},${t.station ?? ''},${t.stationRotation.toFixed(3)},${wallSig},${t.stationState},${Math.round(t.stationProgress * 20)},${t.stationCount},${t.stationToggle ? 1 : 0},${Math.round(t.stationFuel)},${Math.round(t.stationWater)},${Math.round(t.stationBattery)},${t.stationLabel},${t.crop ? Math.round(t.crop.growth * 20) + ':' + Math.round(t.crop.water * 10) : ''},${t.hitFlash > 0 ? 1 : 0},${t.shakeTimer > 0 ? 1 : 0},${chestSig}`;
+      const sig = `${t.gx},${t.gz},${t.floor},${t.shape},${(t.shapeRotation ?? 0).toFixed(3)},${t.hp},${t.armored ? 1 : 0},${t.paintColor ?? ''},${t.station ?? ''},${t.stationRotation.toFixed(3)},${wallSig},${t.stationState},${Math.round(t.stationProgress * 20)},${t.stationCount},${t.stationToggle ? 1 : 0},${Math.round(t.stationFuel)},${Math.round(t.stationWater)},${Math.round(t.stationBattery)},${t.stationLabel},${t.crop ? Math.round(t.crop.growth * 20) + ':' + Math.round(t.crop.water * 10) : ''},${t.hitFlash > 0 ? 1 : 0},${t.shakeTimer > 0 ? 1 : 0},${chestSig}`;
       if (this.lastTileSigs.get(k) !== sig) {
         this.lastTileSigs.set(k, sig);
         if (!firstTileSync) {
@@ -7493,10 +7780,21 @@ export class RaftSimulation {
     let islSig = `${visibleIslands.length}|`;
     for (const isl of visibleIslands) {
       let harvestedCount = 0;
+      let crateSig = '';
       for (let i = 0; i < isl.nodes.length; i++) {
-        if (isl.nodes[i].harvested) harvestedCount++;
+        const node = isl.nodes[i];
+        if (node.harvested) harvestedCount++;
+        if (node.kind === 'crate' && Array.isArray(node.containerSlots)) {
+          crateSig += `${node.id}:`;
+          for (const slot of node.containerSlots) {
+            crateSig += slot
+              ? `${slot.itemId}:${slot.qty}:${slot.durability ?? ''}:${slot.charge ?? ''},`
+              : ',';
+          }
+          crateSig += ';';
+        }
       }
-      islSig += `${isl.id}:${isl.nodes.length}:${harvestedCount}:${Math.round((isl.sinkProgress ?? 0) * 50)}:${isl.puzzleProgress}:${isl.completed ? 1 : 0};`;
+      islSig += `${isl.id}:${isl.nodes.length}:${harvestedCount}:${Math.round((isl.sinkProgress ?? 0) * 50)}:${isl.puzzleProgress}:${isl.completed ? 1 : 0}:${crateSig};`;
     }
     const islandsDirty = forcePeriodicSync || islSig !== this.lastIslandsSig;
     if (islandsDirty) this.lastIslandsSig = islSig;

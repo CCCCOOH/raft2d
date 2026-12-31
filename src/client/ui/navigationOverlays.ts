@@ -1149,6 +1149,16 @@ export class ConnectionOverlayUI {
     this.root.classList.remove('hidden');
   }
 
+  /** Blocking loader shown while a refreshed/redeployed client restores its last room & cloud save. */
+  showRestoring(roomCode: string): void {
+    this.visible = true;
+    this.setConnIcon('radar');
+    this.titleEl.textContent = `正在恢复上次存档 · 房间 #${roomCode}`;
+    this.descEl.textContent = '服务更新后正在自动回到你刚才游玩的房间与云存档，无需手动重新开档…';
+    this.retryBtn.classList.add('hidden');
+    this.root.classList.remove('hidden');
+  }
+
   showError(opts: { title: string; message: string; allowRetry?: boolean }): void {
     this.visible = true;
     this.setConnIcon('warning');

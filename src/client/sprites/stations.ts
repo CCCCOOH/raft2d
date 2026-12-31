@@ -251,6 +251,220 @@ function drawFenceFamily(b: PixelBuffer, s: StationVisualState): void {
   }
 }
 
+const STAIR_DEEP = '#2b2118';
+const STAIR_CAVITY = '#1b140f';
+const STAIR_SHADE = '#4d3a28';
+const STAIR_RIDGE = '#7b6043';
+const STAIR_GLINT = '#c4a77c';
+
+function stairBolt(b: PixelBuffer, x: number, y: number): void {
+  b.set(x, y, PALETTE.ironMid);
+  b.set(x + 1, y, PALETTE.nail);
+  b.set(x, y + 1, PALETTE.nail);
+}
+
+/** Front elevation: stairs climb away from camera, showing lit treads, shaded risers and thick side stringers. */
+function drawStairsFront(b: PixelBuffer): void {
+  // Deck contact base board under the bottom step
+  b.rect(5, 35, 25, 2, STAIR_SHADE);
+  b.line(5, 35, 29, 35, STAIR_RIDGE, 1);
+  b.line(5, 36, 29, 36, STAIR_DEEP, 1);
+
+  // Dark recess behind the steps so every gap reads as real depth
+  b.polygon([[6, 36], [12, 5], [23, 5], [29, 36]], STAIR_CAVITY);
+
+  // Stacked wooden steps: bright top tread, shadowed nosing and planked riser.
+  for (let i = 5; i >= 0; i--) {
+    const xL = 7 + i;
+    const xR = 28 - i;
+    const w = xR - xL + 1;
+    const y = 30 - i * 5;
+
+    // Tread top surface (catches top light)
+    b.rect(xL, y, w, 1, i % 2 === 0 ? STAIR_GLINT : PALETTE.woodHi);
+    b.rect(xL, y + 1, w, 1, PALETTE.woodLight);
+    b.line(xL + 2 + (i % 3), y + 1, Math.min(xR - 2, xL + 5 + (i % 3)), y + 1, PALETTE.woodMid, 1);
+    b.set(xL + 1, y + 1, PALETTE.nail);
+    b.set(xR - 1, y + 1, PALETTE.nail);
+
+    // Riser face (in shade under the nosing)
+    b.rect(xL, y + 2, w, 1, STAIR_SHADE);
+    b.rect(xL, y + 3, w, 1, PALETTE.woodMid);
+    b.rect(xL, y + 4, w, 1, STAIR_SHADE);
+    // Lit left edge / shaded right edge on each riser
+    b.line(xL, y + 2, xL, y + 4, STAIR_RIDGE, 1);
+    b.line(xR, y + 2, xR, y + 4, STAIR_DEEP, 1);
+    // Vertical board joint splitting the riser into two planks
+    const seam = xL + 4 + (i % 2) * 3;
+    if (seam < xR - 1) b.line(seam, y + 2, seam, y + 4, STAIR_DEEP, 1);
+    // Small lit catch on the riser plank
+    if (w > 10) b.line(xL + 2, y + 3, xL + 4, y + 3, STAIR_RIDGE, 1);
+  }
+
+  // Left stringer beam (lit outer edge, inner shadow along the steps)
+  b.polygon([[2, 37], [9, 4], [13, 4], [6, 37]], PALETTE.woodMid);
+  b.line(2, 37, 9, 4, STAIR_GLINT, 1);
+  b.line(3, 36, 9, 5, PALETTE.woodLight, 1);
+  b.line(13, 4, 6, 37, STAIR_DEEP, 1);
+  b.line(7, 33, 10, 15, PALETTE.woodLight, 1);
+  b.line(9, 25, 11, 13, STAIR_SHADE, 1);
+  stairBolt(b, 5, 29);
+  stairBolt(b, 8, 14);
+
+  // Right stringer beam (shadow side, slightly darker fill with a soft inner highlight)
+  b.polygon([[33, 37], [26, 4], [22, 4], [29, 37]], STAIR_SHADE);
+  b.line(33, 37, 26, 4, STAIR_DEEP, 1);
+  b.line(32, 36, 26, 5, PALETTE.woodMid, 1);
+  b.line(22, 4, 29, 37, PALETTE.woodLight, 1);
+  b.line(27, 30, 25, 17, STAIR_RIDGE, 1);
+  b.line(30, 22, 28, 12, STAIR_DEEP, 1);
+  stairBolt(b, 29, 28);
+  stairBolt(b, 26, 13);
+
+  // Short newel caps at the top of each stringer
+  b.rect(8, 2, 5, 2, PALETTE.woodHi);
+  b.line(8, 3, 12, 3, PALETTE.woodLight, 1);
+  b.line(8, 4, 12, 4, STAIR_DEEP, 1);
+  b.rect(23, 2, 5, 2, PALETTE.woodLight);
+  b.line(23, 3, 27, 3, STAIR_SHADE, 1);
+  b.line(23, 4, 27, 4, STAIR_DEEP, 1);
+}
+
+/** Rear / underside view: exposed structural frame, dark backed treads, braces and iron bolts. */
+function drawStairsBack(b: PixelBuffer): void {
+  // Base sill on deck
+  b.rect(5, 35, 25, 2, STAIR_SHADE);
+  b.line(5, 35, 29, 35, STAIR_RIDGE, 1);
+  b.line(5, 36, 29, 36, STAIR_DEEP, 1);
+
+  // Deep shadowed rear body
+  b.polygon([[6, 36], [12, 5], [23, 5], [29, 36]], STAIR_CAVITY);
+
+  // Back faces of the treads: dark cavity under each board, shadowed board and end cleats
+  for (let i = 5; i >= 0; i--) {
+    const xL = 7 + i;
+    const xR = 28 - i;
+    const w = xR - xL + 1;
+    const y = 30 - i * 5;
+    b.rect(xL, y, w, 2, '#15100c');
+    b.rect(xL, y + 2, w, 1, '#33261a');
+    b.rect(xL, y + 3, w, 1, STAIR_SHADE);
+    b.rect(xL, y + 4, w, 1, PALETTE.woodMid);
+    b.line(xL + 2, y + 3, xR - 2, y + 3, '#2f2318', 1);
+    // End cleats holding each tread
+    b.rect(xL, y + 1, 3, 2, STAIR_SHADE);
+    b.line(xL, y + 1, xL + 2, y + 1, STAIR_RIDGE, 1);
+    b.rect(xR - 2, y + 1, 3, 2, STAIR_SHADE);
+    b.line(xR - 2, y + 1, xR, y + 1, STAIR_RIDGE, 1);
+    b.set(xL + 1, y + 2, PALETTE.nail);
+    b.set(xR - 1, y + 2, PALETTE.nail);
+  }
+
+  // X-shaped diagonal braces tie the rear frame together (reads as a truss, not shelves)
+  b.line(9, 34, 26, 10, STAIR_DEEP, 3);
+  b.line(9, 33, 26, 9, STAIR_SHADE, 2);
+  b.line(10, 32, 25, 11, STAIR_RIDGE, 1);
+  b.line(26, 34, 9, 10, STAIR_DEEP, 3);
+  b.line(26, 33, 9, 9, STAIR_SHADE, 2);
+  b.line(25, 32, 10, 11, STAIR_RIDGE, 1);
+  // Central iron gusset plate where the braces cross
+  b.rect(16, 19, 4, 4, STAIR_SHADE);
+  b.line(16, 19, 19, 19, STAIR_RIDGE, 1);
+  b.line(16, 22, 19, 22, STAIR_DEEP, 1);
+  stairBolt(b, 17, 20);
+  b.set(18, 21, PALETTE.nail);
+
+  // Top landing back board
+  b.rect(13, 3, 10, 2, STAIR_SHADE);
+  b.line(13, 3, 22, 3, STAIR_RIDGE, 1);
+  b.line(13, 4, 22, 4, STAIR_DEEP, 1);
+
+  // Outer stringers in rear shadow tones
+  b.polygon([[2, 37], [9, 4], [13, 4], [6, 37]], STAIR_SHADE);
+  b.line(2, 37, 9, 4, PALETTE.woodLight, 1);
+  b.line(13, 4, 6, 37, STAIR_DEEP, 1);
+  b.line(7, 32, 10, 15, STAIR_RIDGE, 1);
+  stairBolt(b, 5, 29);
+  stairBolt(b, 8, 14);
+  b.polygon([[33, 37], [26, 4], [22, 4], [29, 37]], '#3f3023');
+  b.line(33, 37, 26, 4, STAIR_DEEP, 1);
+  b.line(22, 4, 29, 37, STAIR_SHADE, 1);
+  b.line(27, 29, 25, 16, STAIR_SHADE, 1);
+  stairBolt(b, 29, 28);
+  stairBolt(b, 26, 13);
+
+  // Rear newel caps
+  b.rect(8, 2, 5, 2, PALETTE.woodLight);
+  b.line(8, 3, 12, 3, STAIR_SHADE, 1);
+  b.rect(23, 2, 5, 2, STAIR_SHADE);
+  b.line(23, 3, 27, 3, STAIR_DEEP, 1);
+}
+
+/** Right-facing side profile (climb toward +X): open riser treads over a thick diagonal stringer. */
+function drawStairsSide(b: PixelBuffer): void {
+  // Tall landing post at the high end
+  b.rect(29, 4, 4, 32, STAIR_SHADE);
+  b.line(29, 4, 29, 35, STAIR_RIDGE, 1);
+  b.line(32, 4, 32, 35, STAIR_DEEP, 1);
+  b.rect(28, 2, 6, 2, PALETTE.woodHi);
+  b.line(28, 3, 33, 3, PALETTE.woodLight, 1);
+  b.line(28, 4, 33, 4, STAIR_DEEP, 1);
+
+  // Bottom base beam sitting on the deck
+  b.rect(2, 34, 31, 3, PALETTE.woodMid);
+  b.line(2, 34, 32, 34, STAIR_GLINT, 1);
+  b.line(2, 36, 32, 36, STAIR_DEEP, 1);
+  b.set(5, 35, PALETTE.nail);
+  b.set(14, 35, PALETTE.ironMid);
+  b.set(24, 35, PALETTE.nail);
+
+  // Open recessed truss triangle beneath the diagonal stringer
+  b.polygon([[4, 34], [28, 10], [28, 34]], STAIR_CAVITY);
+  // Vertical truss studs inside the recess
+  b.rect(11, 29, 2, 5, STAIR_SHADE);
+  b.line(11, 29, 11, 33, STAIR_RIDGE, 1);
+  b.rect(19, 21, 2, 13, STAIR_SHADE);
+  b.line(19, 21, 19, 33, STAIR_RIDGE, 1);
+  // Warm bounce light at the bottom of the recess
+  b.line(6, 33, 26, 33, '#33261a', 1);
+
+  // Thick diagonal stringer beam
+  b.polygon([[3, 37], [3, 33], [29, 7], [29, 11]], PALETTE.woodMid);
+  b.line(3, 33, 29, 7, STAIR_GLINT, 1);
+  b.line(4, 34, 29, 8, PALETTE.woodLight, 1);
+  b.line(3, 37, 29, 11, STAIR_DEEP, 1);
+  b.line(3, 36, 28, 10, STAIR_SHADE, 1);
+  // Grain streaks along the beam
+  b.line(7, 34, 12, 29, PALETTE.woodLight, 1);
+  b.line(13, 30, 18, 25, STAIR_SHADE, 1);
+  b.line(19, 24, 24, 19, PALETTE.woodLight, 1);
+  stairBolt(b, 6, 32);
+  stairBolt(b, 12, 26);
+  stairBolt(b, 18, 20);
+  stairBolt(b, 24, 14);
+  stairBolt(b, 28, 10);
+
+  // Open wooden treads stepping up the stringer (bright top, dark underside shadow)
+  for (let i = 0; i < 6; i++) {
+    const x = 2 + i * 5;
+    const y = 30 - i * 5;
+    b.rect(x, y, 5, 1, STAIR_GLINT);
+    b.rect(x, y + 1, 5, 1, PALETTE.woodLight);
+    b.rect(x, y + 2, 5, 1, STAIR_SHADE);
+    b.line(x + 4, y, x + 4, y + 2, STAIR_DEEP, 1);
+    b.set(x + 1, y + 1, PALETTE.nail);
+    b.line(x + 2, y + 1, x + 3, y + 1, PALETTE.woodMid, 1);
+  }
+
+  // Timber corbel block under the top tread + landing lip
+  b.rect(27, 8, 4, 2, STAIR_SHADE);
+  b.line(27, 8, 30, 8, STAIR_RIDGE, 1);
+  b.set(29, 9, PALETTE.nail);
+  b.rect(26, 4, 6, 2, PALETTE.woodMid);
+  b.line(26, 4, 31, 4, PALETTE.woodLight, 1);
+  b.line(26, 5, 31, 5, STAIR_DEEP, 1);
+}
+
 export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
   // Core Survival (also registered here for 100% SSOT coverage & ghost previews!)
   grill: (b, s) => {
@@ -556,39 +770,29 @@ export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
   },
   stairs: (b, s) => {
     const face = s.facing ?? 0;
-    if (face === 1 || face === 3) {
-      // Side profile: steps climb toward the facing edge (right / left)
-      const flip = face === 3;
-      b.line(5, 36, 31, 36, PALETTE.woodDark, 2);
-      for (let i = 0; i < 6; i++) {
-        const h = 5 + i * 5;
-        const x = flip ? 28 - i * 4 : 4 + i * 4;
-        box(b, x, 36 - h, 5, h, PALETTE.woodHi, PALETTE.woodLight, PALETTE.woodDark);
-      }
-      b.line(flip ? 32 : 4, 5, flip ? 4 : 32, 5, PALETTE.woodLight, 2);
+    if (face === 1) {
+      drawStairsSide(b);
       return;
     }
-    // Front (face 0) climbs up-screen; face 2 shows reverse / underside treads
-    const reverse = face === 2;
-    b.line(5, 36, 11, 6, PALETTE.woodDark, 3);
-    b.line(31, 36, 25, 6, PALETTE.woodDark, 3);
-    for (let i = 0; i < 6; i++) {
-      const y = 32 - i * 5;
-      const inset = i;
-      box(
-        b,
-        6 + inset,
-        y,
-        24 - inset * 2,
-        4,
-        reverse ? PALETTE.woodMid : PALETTE.woodHi,
-        reverse ? PALETTE.woodDark : PALETTE.woodLight,
-        PALETTE.woodDark
-      );
+    if (face === 3) {
+      // Left-facing side profile: mirror the right-facing construction so every surface stays detailed.
+      const tmp = new PixelBuffer(36, 40);
+      drawStairsSide(tmp);
+      for (let y = 0; y < 40; y++) {
+        for (let x = 0; x < 36; x++) {
+          const i = (y * 36 + x) * 4;
+          if (tmp.data[i + 3] > 0) {
+            b.setRGBA(35 - x, y, tmp.data[i], tmp.data[i + 1], tmp.data[i + 2], tmp.data[i + 3]);
+          }
+        }
+      }
+      return;
     }
-    if (reverse) {
-      b.line(10, 30, 26, 10, PALETTE.woodDark, 1);
+    if (face === 2) {
+      drawStairsBack(b);
+      return;
     }
+    drawStairsFront(b);
   },
   ziplinePost: (b) => {
     woodPlanks(b, 14, 10, 8, 27, 4);

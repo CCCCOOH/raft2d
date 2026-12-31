@@ -58,7 +58,8 @@ export class GameRenderer extends CoreRenderer {
       this.smoothRaftX,
       this.smoothRaftZ,
       dt,
-      this.playerTransforms
+      this.playerTransforms,
+      this.cameraYaw
     );
   }
 

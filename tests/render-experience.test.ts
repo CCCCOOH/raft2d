@@ -396,10 +396,14 @@ test('R7b sail mast stays fixed while only boom+cloth rotates', () => {
   assert.notEqual(pixelHash(clothA.data), pixelHash(clothFurled.data), 'furled cloth must differ');
   assert.ok(countOpaque(clothA.data) > 100, 'cloth sprite must be non-empty');
 
-  // Split rendering must rotate only the cloth mesh around the mast pivot.
+  // Split rendering must yaw only the cloth plane around the mast's world Y axis.
   const worldSrc = fs.readFileSync(path.resolve('src/client/render/worldExtension.ts'), 'utf8');
-  const mastBlock = worldSrc.slice(worldSrc.indexOf("t.station === 'sail'", worldSrc.indexOf('let sailAngle = 0')));
-  assert.ok(mastBlock.includes('cm.rotateZ(-sailAngle)'), 'cloth mesh must carry the sail rotation');
+  assert.ok(
+    worldSrc.includes('cm.rotation.set(0, -sailAngle, 0)'),
+    'cloth mesh must yaw around world Y by sail direction'
+  );
+  assert.equal(/cm\.rotateZ\(/.test(worldSrc), false, 'cloth must not spin in screen space (rotateZ)');
+  assert.equal(/cm\.quaternion\.copy\(this\.camera/.test(worldSrc), false, 'cloth must not be camera-locked');
   assert.equal(
     /sm\.rotateZ\(-sailAngle\)/.test(worldSrc),
     false,

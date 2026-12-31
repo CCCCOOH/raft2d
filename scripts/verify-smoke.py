@@ -144,15 +144,10 @@ def main() -> int:
             page.on("pageerror", lambda err: page_errors.append(str(err)))
 
             page.goto(url, wait_until="domcontentloaded", timeout=20000)
-            # Wait for lobby start button & enter gameplay
-            start_btn = page.locator("#lobby-start-btn, button.primary").first
-            start_btn.wait_for(state="visible", timeout=15000)
-            start_btn.click()
-
-            # Wait for playing state + initial snapshots
+            # Deprecated waiting lobby removed: direct ?room= links auto-start and enter play.
             page.wait_for_function(
                 "() => window.__raftDiagnostics && window.__raftDiagnostics().phase === 'playing'",
-                timeout=15000,
+                timeout=20000,
             )
             time.sleep(0.8)
 

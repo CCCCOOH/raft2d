@@ -492,6 +492,8 @@ export interface TileState {
   gz: number;
   floor: FloorLevel; // 0 = 1F, 1 = 2F elevated
   shape: TileShape;
+  /** Quantized yaw (radians: 0 / 90 / 180 / 270 deg) for triangle foundations. */
+  shapeRotation?: number;
   armored: boolean; // Foundation armor makes outer tile immune to shark
   paintColor: string | null;
   wallPaintColor: string | null;
@@ -770,6 +772,8 @@ export interface WorldNode {
   maxHp: number;
   harvested: boolean;
   meta?: string;
+  /** Supply crate loot slots (opened through the shared container UI, emptied on harvest). */
+  containerSlots?: ContainerSlot[];
 }
 
 export interface IslandEntity {
@@ -1011,6 +1015,7 @@ export interface DebugCommand {
     | 'spawnShark'
     | 'clearSharks'
     | 'giveStarterMats'
+    | 'unlockAllItems'
     | 'toggleGodMode'
     | 'toggleLockVitals'
     | 'toggleFreeBuild'
@@ -1171,6 +1176,8 @@ export interface SavedIslandState {
   puzzleProgress: number;
   harvestedNodeIds: number[];
   sinkProgress?: number;
+  /** Remaining supply crate contents keyed by WorldNode id. */
+  crateSlots?: Record<string, ContainerSlot[]>;
 }
 
 export interface SaveFilePayload {

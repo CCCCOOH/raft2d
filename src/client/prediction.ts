@@ -366,7 +366,7 @@ export class LocalPlayerPredictor {
     return true;
   }
 
-  /** Optimistically furl the nearest active sail within Shift+E range. */
+  /** Optimistically furl the nearest active sail within Shift+interact range. */
   optimisticFoldSail(snapshot: GameSnapshot, me: PlayerState, nowMs = performance.now()): boolean {
     let best: TileState | null = null;
     let bestD = 3.0;

@@ -18,6 +18,7 @@ import type {
   ClientActionType,
   ClientMessage,
   CreateRoomRequest,
+  DifficultyId,
   GameEvent,
   PlayerWorldSave,
   ServerMessage,
@@ -116,6 +117,10 @@ const MAX_CHAT_HISTORY = 30;
 const CHAT_RATE_LIMIT_MS = 350;
 const MAX_GZIP_CACHE_ENTRIES = 64;
 const MAX_JSON_BODY_BYTES = 4 * 1024 * 1024;
+// Allow the first deploy of lazy room restore to recover rooms that the previous
+// server binary marked closed during its graceful shutdown (rooms table row keeps
+// the cloud world save; only closed_at was flipped).
+const ROOM_RESTORE_RECENT_CLOSE_MS = 30 * 60_000;
 
 const MILESTONE_ACTIONS = new Set<ClientActionType>([
   'build',
@@ -809,6 +814,64 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       closeRoomRecord(managed);
     },
   });
+
+  /**
+   * Redeploy / restart recovery: rooms live in memory, but an active room record
+   * (closed_at IS NULL) plus its cloud world save survive a server restart.
+   * Lazily rebuild the exact room (same code, worldId, password, host, difficulty)
+   * from the persisted snapshot so refreshing players land straight back in the
+   * save they were playing instead of creating a brand-new world/lobby.
+   */
+  function tryRestorePersistedRoom(rawCode: string, now = Date.now()): Room | null {
+    const code = sanitizeRoomCode(rawCode);
+    if (!code) return null;
+    const live = registry.rooms.get(code);
+    if (live) return live;
+    const stored = accountStore.getRoom(code);
+    if (!stored) return null;
+    if (stored.closedAt !== null && now - stored.closedAt > ROOM_RESTORE_RECENT_CLOSE_MS) return null;
+    const worldMeta = cloudStore.getWorldMeta(stored.worldId);
+    if (!worldMeta) return null;
+    const loaded = cloudStore.loadWorldSave(stored.worldId);
+    if (!loaded) return null;
+
+    const hostUserId = Number(stored.hostUserId);
+    const hostProfile = Number.isInteger(hostUserId) && hostUserId > 0
+      ? accounts.loadProfile(hostUserId)
+      : null;
+    const created = registry.createRoom(
+      {
+        roomId: stored.code,
+        title: stored.title,
+        description: stored.description,
+        maxPlayers: stored.maxPlayers,
+        difficulty: (stored.difficulty || loaded.payload.difficulty) as DifficultyId,
+        hostName: hostProfile?.displayName || '船长',
+        startImmediately: false,
+      },
+      now,
+      {
+        worldId: stored.worldId,
+        worldName: stored.worldName,
+        ownerToken: worldMeta.ownerToken,
+        hostUserId: String(stored.hostUserId),
+        savePayload: loaded.payload,
+      }
+    );
+    if (!created.ok) return null;
+    const room = created.room;
+    room.passwordHash = stored.passwordHash;
+    if (hostProfile?.displayName) room.hostName = hostProfile.displayName;
+    room.createdAt = stored.createdAt;
+    room.updatedAt = stored.updatedAt;
+    room.emptySince = now;
+    room.lastSavedAt = loaded.meta.lastPlayedAt || stored.updatedAt;
+    room.startedAt = stored.updatedAt;
+    // Legacy/waiting snapshots must not trap clients in the deprecated lobby phase.
+    if (room.sim.phase === 'lobby') room.sim.startGame(room.sim.difficulty);
+    console.log(`[Room] Restored active room #${code} (world ${stored.worldId}) after restart`);
+    return room;
+  }
 
   function broadcastRoomInfo(room: Room): void {
     const payload = JSON.stringify({
@@ -1662,7 +1725,9 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       const auth = requireVerifiedRequest(req, reqUrl, res);
       if (!auth) return;
       const rawId = decodeURIComponent(reqUrl.pathname.slice('/api/rooms/'.length));
-      const summary = registry.getPublicSummary(rawId, Date.now());
+      const now = Date.now();
+      tryRestorePersistedRoom(rawId, now);
+      const summary = registry.getPublicSummary(rawId, now);
       if (!summary) {
         sendJson(res, 404, {
           ok: false,
@@ -1891,6 +1956,9 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
         conn.playerToken = identity.token;
 
         const targetCode = sanitizeRoomCode(msg.roomCode);
+        // Rehydrate a persisted active room after server restart/redeploy before
+        // falling back to createIfMissing/ROOM_NOT_FOUND.
+        tryRestorePersistedRoom(targetCode, now);
         const auth = registry.authorizeJoin(
           targetCode,
           conn.id,
@@ -1985,7 +2053,9 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
         if (msg.difficulty && room.sim.phase === 'lobby' && room.hostId === conn.id) {
           room.sim.setDifficulty(msg.difficulty);
         }
-        if (msg.startIfLobby && room.sim.phase === 'lobby') {
+        // The pre-start waiting lobby is deprecated: joining a room always starts
+        // (or resumes) the voyage immediately.
+        if (room.sim.phase === 'lobby') {
           room.sim.startGame(msg.difficulty ?? room.sim.difficulty);
           room.startedAt = now;
           room.matchSettled = false;
@@ -2368,7 +2438,9 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     for (const room of registry.rooms.values()) {
       saveRoomToDiskSync(room);
       persistRoomProgress(room, Date.now());
-      closeRoomRecord(room);
+      // Keep records of rooms that still have players open (closed_at NULL) so a
+      // redeploy can lazily restore them; only mark abandoned/empty rooms closed.
+      if (room.clients.size === 0) closeRoomRecord(room);
     }
     for (const client of wss.clients) {
       client.terminate();

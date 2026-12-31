@@ -26,6 +26,7 @@ import type {
   StationKind,
 } from '../../shared/types';
 import { PALETTE } from '../palette';
+import { keybindings } from '../../shared/keybindings';
 import { sampleGroundInfo, smoothGroundY } from './groundHeight';
 import { uprightBillboardScaleY } from './uprightBillboard';
 import {
@@ -56,6 +57,8 @@ import {
   type IslandLandmarkKind,
   type SpriteLibrary,
 } from '../sprites';
+
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
 export interface PlayerRenderTransform {
   x: number;
@@ -220,6 +223,7 @@ export class WorldRenderExtension {
   private group = new THREE.Group();
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera | null;
+  private cameraYaw = 0;
   private labelsRoot: HTMLDivElement | null;
   private sprites: SpriteLibrary | null;
 
@@ -243,6 +247,18 @@ export class WorldRenderExtension {
   private spriteGeo = new THREE.PlaneGeometry(1.8, 2.0);
   private equipGeo = new THREE.PlaneGeometry(1.38, 1.82);
   private armorTrimGeo = new THREE.BoxGeometry(TILE_SIZE + 0.08, 0.34, TILE_SIZE + 0.08);
+  private armorTrimTriangleGeo = (() => {
+    const h = (TILE_SIZE + 0.08) * 0.5;
+    const shape = new THREE.Shape();
+    shape.moveTo(-h, -h);
+    shape.lineTo(h, -h);
+    shape.lineTo(-h, h);
+    shape.closePath();
+    const g = new THREE.ExtrudeGeometry(shape, { depth: 0.34, bevelEnabled: false });
+    g.rotateX(Math.PI / 2);
+    g.translate(0, 0.17, 0);
+    return g;
+  })();
   private upperTileGeo = new THREE.BoxGeometry(TILE_SIZE - 0.02, 0.22, TILE_SIZE - 0.02);
   private wallPlaneGeo = (() => {
     const g = new THREE.PlaneGeometry(TILE_SIZE * 0.92, 2.2);
@@ -311,6 +327,20 @@ export class WorldRenderExtension {
   private blueprintFrameGeo = (() => {
     const g = new THREE.PlaneGeometry(TILE_SIZE - 0.04, TILE_SIZE - 0.04);
     g.rotateX(-Math.PI / 2);
+    return g;
+  })();
+  private blueprintTriangleFrameGeo = (() => {
+    const h = (TILE_SIZE - 0.04) * 0.5;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute(
+      'position',
+      new THREE.BufferAttribute(
+        new Float32Array([-h, 0, -h, -h, 0, h, h, 0, -h]),
+        3
+      )
+    );
+    g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 1]), 2));
+    g.computeVertexNormals();
     return g;
   })();
   private blueprintFrameTex: THREE.CanvasTexture = createBlueprintGridTexture();
@@ -729,8 +759,10 @@ export class WorldRenderExtension {
     smoothRaftX = snap.nav.raftX,
     smoothRaftZ = snap.nav.raftZ,
     dt = 0.016,
-    playerTransforms?: Map<string, PlayerRenderTransform>
+    playerTransforms?: Map<string, PlayerRenderTransform>,
+    cameraYaw = 0
   ): void {
+    this.cameraYaw = cameraYaw;
     const diving = Boolean(me?.diving);
     const activeFloor = me?.floor ?? 0;
     const animFrame: 0 | 1 = Math.floor(smoothTime * 3.2) % 2 === 0 ? 0 : 1;
@@ -911,6 +943,12 @@ export class WorldRenderExtension {
           this.group.add(am);
           this.overlayTileMeshes.set(ak, am);
         }
+        const armorTriangle = t.shape === 'triangle';
+        const wantArmorGeo = armorTriangle ? this.armorTrimTriangleGeo : this.armorTrimGeo;
+        if (am.geometry !== wantArmorGeo) am.geometry = wantArmorGeo;
+        am.rotation.y = armorTriangle
+          ? buildRotationQuarter(t.shapeRotation ?? 0) * (Math.PI / 2)
+          : 0;
         am.position.set(wc.x, wy + 0.14, wc.z);
       }
 
@@ -1074,11 +1112,11 @@ export class WorldRenderExtension {
             // Push slightly toward the camera so cloth draws over the mast with no z-fighting.
             this.camera.getWorldDirection(this.tempVec);
             cm.position.addScaledVector(this.tempVec, -0.02);
-            cm.quaternion.copy(this.camera.quaternion);
-            cm.rotateZ(-sailAngle);
-          } else {
-            cm.rotation.set(-0.55, 0, -sailAngle);
           }
+          // Pseudo-3D: the boom+sail is a vertical plane that yaws around the mast's world-Y axis.
+          // Its texture-local X maps to the world boom direction (cos θ, 0, sin θ), keeping the
+          // canvas upright and attached to the mast instead of spinning in screen space.
+          cm.rotation.set(0, -sailAngle, 0);
         } else {
           const danglingCloth = this.sailClothMeshes.get(k);
           if (danglingCloth) {
@@ -1162,7 +1200,7 @@ export class WorldRenderExtension {
         ) {
           const lk = `rdy_${k}`;
           seenLabels.add(lk);
-          this.updateExtLabel(lk, wc.x, yLabel, wc.z, '可收取 [E]', null);
+          this.updateExtLabel(lk, wc.x, yLabel, wc.z, `可收取 [${keybindings.getLabel('interact')}]`, null);
         }
       }
     }
@@ -1477,10 +1515,13 @@ export class WorldRenderExtension {
         m.visible = true;
         m.material = this.getSpriteMat(`eq_${eq.itemId}`, tex);
         const zLayer = slotName === 'back' || slotName === 'accessory' ? -0.06 : 0.06 + i * 0.01;
-        m.position.set(px, baseY, pz + zLayer);
-        // Match the player's upright vertical billboard so equipment stays aligned and never
-        // depth-clips through adjacent walls.
-        m.quaternion.identity();
+        const yawC = Math.cos(this.cameraYaw);
+        const yawS = Math.sin(this.cameraYaw);
+        // Layer offset always points toward the orbit camera so back/front gear stays correctly stacked.
+        m.position.set(px + yawS * zLayer, baseY, pz + yawC * zLayer);
+        // Match the player's upright vertical billboard (yawed to the orbit camera) so equipment
+        // stays aligned and never depth-clips through adjacent walls.
+        m.quaternion.setFromAxisAngle(WORLD_UP, this.cameraYaw);
         m.scale.set(pFacing >= 0 ? 1 : -1, playerUprightScaleY, 1);
       }
     }
@@ -1638,7 +1679,13 @@ export class WorldRenderExtension {
         }
       } else {
         vis.spriteMesh.visible = false;
-        vis.frameMesh.rotation.y = bp.rotation;
+        const isTriangleBp = bp.itemId === 'triangleTile';
+        vis.frameMesh.geometry = isTriangleBp
+          ? this.blueprintTriangleFrameGeo
+          : this.blueprintFrameGeo;
+        vis.frameMesh.rotation.y = isTriangleBp
+          ? buildRotationQuarter(bp.rotation) * (Math.PI / 2)
+          : bp.rotation;
       }
     }
     for (const [id, vis] of this.blueprintMeshes.entries()) {
@@ -1661,6 +1708,7 @@ export class WorldRenderExtension {
     this.spriteGeo.dispose();
     this.equipGeo.dispose();
     this.armorTrimGeo.dispose();
+    this.armorTrimTriangleGeo.dispose();
     this.upperTileGeo.dispose();
     this.wallPlaneGeo.dispose();
     this.wallThicknessGeo.dispose();
@@ -1700,6 +1748,7 @@ export class WorldRenderExtension {
     }
     this.blueprintMeshes.clear();
     this.blueprintFrameGeo.dispose();
+    this.blueprintTriangleFrameGeo.dispose();
     this.blueprintFrameTex.dispose();
     for (const es of this.extraSharkVis) {
       this.group.remove(es.group);

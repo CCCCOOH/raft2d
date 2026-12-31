@@ -71,6 +71,28 @@ export function parseTileKey(key: string): { gx: number; gz: number; floor: 0 | 
   return { gx: gx || 0, gz: gz || 0, floor: fl === '1' ? 1 : 0 };
 }
 
+/** Supply crates reuse the storage container UI with a node-scoped chest key. */
+export const CRATE_CHEST_KEY_PREFIX = 'crate:';
+
+export function crateChestKey(islandId: string, nodeId: number): string {
+  return `${CRATE_CHEST_KEY_PREFIX}${islandId}:${nodeId}`;
+}
+
+export function isCrateChestKey(key: string): boolean {
+  return key.startsWith(CRATE_CHEST_KEY_PREFIX);
+}
+
+export function parseCrateChestKey(key: string): { islandId: string; nodeId: number } | null {
+  if (!isCrateChestKey(key)) return null;
+  const rest = key.slice(CRATE_CHEST_KEY_PREFIX.length);
+  const sep = rest.lastIndexOf(':');
+  if (sep <= 0) return null;
+  const islandId = rest.slice(0, sep);
+  const nodeId = Number(rest.slice(sep + 1));
+  if (!islandId || !Number.isFinite(nodeId)) return null;
+  return { islandId, nodeId };
+}
+
 export function tileToWorld(gx: number, gz: number): { x: number; z: number } {
   return {
     x: (gx + 0.5) * TILE_SIZE,

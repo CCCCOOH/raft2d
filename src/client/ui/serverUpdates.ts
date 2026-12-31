@@ -321,7 +321,7 @@ export class ServerUpdateModal {
         : info.reason === 'http426'
           ? '服务端返回 426 Upgrade Required，需要加载新版本。'
           : '检测到 serverBuildId 发生变化，服务端已完成重部署或热更新。';
-    this.descEl.textContent = `${info.message ? `${info.message} ` : ''}${reasonText} 页面输入与自动重连已冻结，请刷新页面加载最新版本；当前对局云存档会在服务端安全保留。`;
+    this.descEl.textContent = `${info.message ? `${info.message} ` : ''}${reasonText} 页面输入与自动重连已冻结，请刷新页面加载最新版本；刷新后会自动回到你刚才游玩的房间与云存档，不会新建存档。`;
     this.saveEl.textContent = describeSaveState(saveStatus, savedAt);
     this.reloginBtn.classList.toggle('hidden', !this.reloginNeeded);
     this.refreshBtn.focus();

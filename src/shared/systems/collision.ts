@@ -568,6 +568,11 @@ function resolveSolidStationCollisions(
   floor: FloorLevel,
   getTile: (gx: number, gz: number, floor: FloorLevel) => TileState | undefined
 ): { x: number; z: number } {
+  const wallPenAt = (px: number, pz: number): number => {
+    const { gx, gz } = worldToTile(px, pz);
+    return wallPenetrationDepth(px, pz, floor, gx, gz, getTile);
+  };
+  let currentWallPen = wallPenAt(x, z);
   const { gx: cgx, gz: cgz } = worldToTile(x, z);
   const minSep = STATION_SOLID_RADIUS + PLAYER_RADIUS;
   for (let gx = cgx - 1; gx <= cgx + 1; gx++) {
@@ -590,8 +595,15 @@ function resolveSolidStationCollisions(
       const d = Math.sqrt(d2);
       const nx = dx / d;
       const nz = dz / d;
-      x = c.x + nx * (minSep + 0.005);
-      z = c.z + nz * (minSep + 0.005);
+      const px = c.x + nx * (minSep + 0.005);
+      const pz = c.z + nz * (minSep + 0.005);
+      // Never let station push-out eject the player across a wall (e.g. pillar/wall squeeze
+      // near the raft edge): reject any push that increases wall penetration.
+      const pushedPen = wallPenAt(px, pz);
+      if (pushedPen > currentWallPen + 0.0001) continue;
+      x = px;
+      z = pz;
+      currentWallPen = pushedPen;
     }
   }
   return { x, z };
@@ -749,6 +761,10 @@ export function resolvePlayerMovementShared(inp: PlayerMoveStepInput): PlayerMov
     // 2. Unified solid island obstacles (radar tower base, landmarks, stone rings, trading post, vine barriers, trees)
     if (moved && dist < col.coreRadius + 3.0) {
       const obstacles = getIslandSolidObstacles(isl);
+      let curWallPen = (() => {
+        const cc = worldToTile(x, z);
+        return wallPenetrationDepth(x, z, floor, cc.gx, cc.gz, inp.getTile);
+      })();
       for (let oi = 0; oi < obstacles.length; oi++) {
         const ob = obstacles[oi];
         const ox = iloc.lx + ob.localX;
@@ -761,8 +777,14 @@ export function resolvePlayerMovementShared(inp: PlayerMoveStepInput): PlayerMov
           const d = Math.sqrt(d2);
           const nx = ndx / d;
           const nz = ndz / d;
-          x = ox + nx * minSep;
-          z = oz + nz * minSep;
+          const px = ox + nx * minSep;
+          const pz = oz + nz * minSep;
+          const cc = worldToTile(px, pz);
+          const pushedPen = wallPenetrationDepth(px, pz, floor, cc.gx, cc.gz, inp.getTile);
+          if (pushedPen > curWallPen + 0.0001) continue;
+          x = px;
+          z = pz;
+          curWallPen = pushedPen;
           const vn = vx * nx + vz * nz;
           if (vn < 0) {
             vx -= vn * nx;

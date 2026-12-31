@@ -531,3 +531,56 @@ test('Shark subsystem per-tick cost stays bounded with no per-tick array/object 
     `Shark subsystem steady-state allocation too high: ${bytesPerTick.toFixed(0)} bytes/tick`
   );
 });
+
+test('Shark only targets non-bridge raft edge tiles so destruction never disconnects the raft', () => {
+  const sim = new RaftSimulation('EDGE', 1234, 'normal');
+  sim.startGame();
+  const p = sim.addPlayer('p1', 'Edge', 0);
+  sim.phase = 'playing';
+  sim.islands = [];
+  sim.nav.raftX = 0;
+  sim.nav.raftZ = 0;
+  sim.nav.raftHeading = 0;
+
+  // Build a 1-wide 5-tile strip raft (gx -2..2, gz 0). Middle tiles are exposed AND are
+  // articulation points: destroying any of them would split the raft into two rigid pieces.
+  const base = sim.tiles.get(tileKey(0, 0, 0))!;
+  sim.tiles.clear();
+  for (let gx = -2; gx <= 2; gx++) {
+    sim.tiles.set(tileKey(gx, 0, 0), {
+      ...base,
+      gx,
+      gz: 0,
+      station: gx === 0 ? 'anchorStationary' : null,
+      stationToggle: gx === 0 ? true : false,
+      chestSlots: [],
+    });
+  }
+  (sim as unknown as { tilesVersion: number }).tilesVersion += 1;
+
+  const internals = sim as unknown as { getExposedEdgeTiles: () => Array<{ gx: number; gz: number }> };
+  const targets = internals.getExposedEdgeTiles().map((t) => `${t.gx},${t.gz}`).sort();
+  assert.deepEqual(
+    targets,
+    ['-2,0', '2,0'],
+    `Only strip endpoints are safely destructible edges, got ${targets.join(' | ')}`
+  );
+
+  // Even if a shark was already latched onto a middle bridge tile, it must abort instead of
+  // damaging it (e.g. topology changed after latching via building).
+  p.x = tileToWorld(0, 0).x;
+  p.z = tileToWorld(0, 0).z;
+  sim.shark.phase = 'telegraph';
+  sim.shark.targetPlayerId = null;
+  sim.shark.targetTileKey = tileKey(0, 0, 0);
+  sim.shark.windupProgress = 0.5;
+  sim.shark.staggerHits = 0;
+  sim.shark.biteCooldown = 0;
+  sim.shark.x = 3.5;
+  sim.shark.z = 0;
+  const mid = sim.tiles.get(tileKey(0, 0, 0))!;
+  sim.step(0.05);
+  assert.equal(sim.shark.targetTileKey, null, 'Latched middle bridge tile must be released');
+  assert.equal(mid.hp, mid.maxHp, 'Middle bridge tile must take zero damage');
+  assert.equal(sim.tiles.size, 5, 'Raft must remain fully connected');
+});

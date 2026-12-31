@@ -2,7 +2,6 @@ import {
   BLUEPRINT_REQUIREMENTS,
   BUILD_COSTS,
   BUILD_SUB_CATEGORIES,
-  CHARACTER_NAMES,
   CONTAINER_CONFIG,
   COSTS,
   CRAFT_RECIPES,
@@ -22,6 +21,7 @@ import {
   computeDemolishRefund,
   countItemInSlots,
   findAvailableFuel,
+  parseCrateChestKey,
   formatCostCompact,
   formatDeficitsShort,
   formatFuelOptionsText,
@@ -75,9 +75,8 @@ import {
   type KeyActionGroup,
   type KeyActionId,
 } from '../../shared/keybindings';
-import { PALETTE } from '../palette';
 import { sound } from '../sound';
-import { getItemIconCanvas, renderStationBuffer, type IconKind, type SpriteLibrary } from '../sprites';
+import { getItemIconCanvas, getUiIconCanvas, renderStationBuffer, type IconKind, type SpriteLibrary } from '../sprites';
 import { createProceduralIcon, type ProceduralIconName } from './proceduralIcons';
 import {
   CODEX_SUB_CATEGORIES,
@@ -118,7 +117,6 @@ function itemToIcon(itemId: ItemId): IconKind {
 }
 
 export interface UIActions {
-  onJoinOrStart: (roomCode: string, name: string, charIndex: number) => void;
   onProfileChange: (name: string, charIndex: number) => void;
   onSelectHotbar: (slotIndex: number) => void;
   onCraft: (recipeId: CraftRecipeId) => void;
@@ -174,8 +172,6 @@ export class GameUI {
   private currentRoom = '';
   private currentName = DEFAULT_NAMES[Math.floor(Math.random() * DEFAULT_NAMES.length)];
   private currentRoomInfo: RoomPublicSummary | null = null;
-  private lobbyRoomMetaEl!: HTMLDivElement;
-  private lobbyBackBrowserBtn!: HTMLButtonElement;
   private hudMenuMiniBtn!: HTMLButtonElement;
 
   private inventoryOpen = false;
@@ -208,7 +204,6 @@ export class GameUI {
   private lastHandbookHash = '';
   private lastSmelterBarHash = '';
   private lastTopStatsHash = '';
-  private lastLobbyHash = '';
   private lastGameoverHash = '';
   private lastContextText = '';
   private lastContextVisible = false;
@@ -228,19 +223,6 @@ export class GameUI {
     thirst: false,
     hp: false,
   };
-
-  // Lobby elements
-  private lobbyOverlay!: HTMLDivElement;
-  private nameInput!: HTMLInputElement;
-  private roomInput!: HTMLInputElement;
-  private charGridEl!: HTMLDivElement;
-  private charCards: HTMLButtonElement[] = [];
-  private lastUnlockedCharsHash = '';
-  private lobbyStatus!: HTMLDivElement;
-  private lobbyError!: HTMLDivElement;
-  private lobbyStartBtn!: HTMLButtonElement;
-  private lobbyCopyBtn!: HTMLButtonElement;
-  private lobbyCrew!: HTMLDivElement;
 
   // Game HUD elements (TOP RESOURCE BAR COMPLETELY REMOVED!)
   private hudWrap!: HTMLDivElement;
@@ -360,28 +342,19 @@ export class GameUI {
 
   getProfile(): { name: string; charIndex: number; roomCode: string } {
     return {
-      name: this.nameInput.value.trim() || this.currentName,
+      name: this.currentName,
       charIndex: this.selectedChar,
-      roomCode: (
-        this.roomInput.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '') || this.currentRoom
-      ).slice(0, 6),
+      roomCode: this.currentRoom,
     };
   }
 
   setProfile(name: string, charIndex: number): void {
     this.currentName = name;
     this.selectedChar = charIndex;
-    if (this.nameInput.value !== name) {
-      this.nameInput.value = name;
-    }
-    this.charCards.forEach((c) => c.classList.toggle('selected', Number(c.dataset.charIndex) === charIndex));
   }
 
   setRoomCode(code: string): void {
     this.currentRoom = code;
-    if (this.roomInput.value !== code) {
-      this.roomInput.value = code;
-    }
   }
 
   setRoomInfo(info: RoomPublicSummary | null): void {
@@ -390,35 +363,10 @@ export class GameUI {
       this.setRoomCode(info.roomId);
     }
     this.lastTopStatsHash = '';
-    this.lastLobbyHash = '';
-    this.updateLobbyRoomMeta();
-  }
-
-  setLobbyHidden(hidden: boolean): void {
-    this.lobbyOverlay.classList.toggle('hidden', hidden);
-    if (hidden) {
-      this.lobbyError.style.display = 'none';
-    }
   }
 
   setHudHidden(hidden: boolean): void {
     this.hudWrap.classList.toggle('hidden', hidden);
-  }
-
-  private updateLobbyRoomMeta(): void {
-    if (!this.lobbyRoomMetaEl) return;
-    const info = this.currentRoomInfo;
-    if (!info) {
-      this.lobbyRoomMetaEl.classList.add('hidden');
-      this.lobbyRoomMetaEl.textContent = '';
-      return;
-    }
-    const lockTxt = info.hasPassword ? '加密房' : '公开房';
-    const diffTxt = DIFFICULTY_CONFIGS[info.difficulty]?.label ?? info.difficulty;
-    const descPart = info.description ? ` · ${info.description}` : '';
-    this.lobbyRoomMetaEl.textContent = `${info.title}（${lockTxt} · ${info.currentPlayers}/${info.maxPlayers}人 · ${diffTxt}）${descPart}`;
-    this.lobbyRoomMetaEl.title = `房间标题：${info.title}\n房间号：${info.roomId}\n描述：${info.description || '无'}\n加密状态：${lockTxt}`;
-    this.lobbyRoomMetaEl.classList.remove('hidden');
   }
 
   isCapturingKey(): boolean {
@@ -1135,110 +1083,7 @@ export class GameUI {
     hbCard.append(hbHead, hbToolbar, this.handbookBody);
     this.handbookOverlay.appendChild(hbCard);
 
-    // 4. Lobby / Title overlay
-    this.lobbyOverlay = document.createElement('div');
-    this.lobbyOverlay.className = 'overlay-backdrop';
-
-    const card = document.createElement('div');
-    card.className = 'lobby-card';
-
-    const header = document.createElement('div');
-    header.className = 'lobby-header';
-    const title = document.createElement('div');
-    title.className = 'lobby-title';
-    title.textContent = '纸片漂流';
-    const sub = document.createElement('div');
-    sub.className = 'lobby-sub';
-    sub.textContent = '实体背包 · 双栏储物箱 · 工具耐久碎裂 · 硬核经济重构';
-    this.lobbyRoomMetaEl = document.createElement('div');
-    this.lobbyRoomMetaEl.className = 'lobby-room-meta hidden';
-    header.append(title, sub, this.lobbyRoomMetaEl);
-
-    const fieldRow = document.createElement('div');
-    fieldRow.className = 'field-row';
-
-    const nameGroup = document.createElement('div');
-    nameGroup.className = 'field-group';
-    const nameLabel = document.createElement('label');
-    nameLabel.className = 'field-label';
-    nameLabel.textContent = '幸存者昵称';
-    this.nameInput = document.createElement('input');
-    this.nameInput.className = 'ink-input';
-    this.nameInput.maxLength = 10;
-    this.nameInput.value = this.currentName;
-    this.nameInput.addEventListener('input', () => {
-      const prof = this.getProfile();
-      this.actions.onProfileChange(prof.name, prof.charIndex);
-    });
-    nameGroup.append(nameLabel, this.nameInput);
-
-    const roomGroup = document.createElement('div');
-    roomGroup.className = 'field-group';
-    const roomLabel = document.createElement('label');
-    roomLabel.className = 'field-label';
-    roomLabel.textContent = '房间号';
-    this.roomInput = document.createElement('input');
-    this.roomInput.className = 'ink-input';
-    this.roomInput.maxLength = 6;
-    this.roomInput.value = this.currentRoom;
-    roomGroup.append(roomLabel, this.roomInput);
-    fieldRow.append(nameGroup, roomGroup);
-
-    const charLabel = document.createElement('div');
-    charLabel.className = 'field-label';
-    charLabel.textContent = '选择你的纸片人';
-    const charGrid = document.createElement('div');
-    charGrid.className = 'char-grid';
-    this.charGridEl = charGrid;
-    this.rebuildLobbyChars([0, 1, 2, 3]);
-
-    this.lobbyCrew = document.createElement('div');
-    this.lobbyCrew.className = 'crew-list';
-
-    this.lobbyError = document.createElement('div');
-    this.lobbyError.className = 'lobby-error';
-
-    const btnRow = document.createElement('div');
-    btnRow.className = 'lobby-actions';
-    this.lobbyStartBtn = document.createElement('button');
-    this.lobbyStartBtn.id = 'lobby-start-btn';
-    this.lobbyStartBtn.className = 'ink-btn primary';
-    this.lobbyStartBtn.textContent = '起航开捞';
-    this.lobbyStartBtn.addEventListener('click', () => {
-      const p = this.getProfile();
-      this.lobbyError.style.display = 'none';
-      this.actions.onJoinOrStart(p.roomCode, p.name, p.charIndex);
-    });
-
-    this.lobbyCopyBtn = document.createElement('button');
-    this.lobbyCopyBtn.className = 'ink-btn secondary';
-    this.lobbyCopyBtn.textContent = '复制联机链接';
-    this.lobbyCopyBtn.addEventListener('click', () => {
-      this.actions.onCopyInvite(this.getProfile().roomCode);
-      this.flashCopyBtn(this.lobbyCopyBtn);
-    });
-
-    this.lobbyBackBrowserBtn = document.createElement('button');
-    this.lobbyBackBrowserBtn.type = 'button';
-    this.lobbyBackBrowserBtn.className = 'ink-btn secondary';
-    this.lobbyBackBrowserBtn.textContent = '联机大厅';
-    this.lobbyBackBrowserBtn.addEventListener('click', () => {
-      this.actions.onOpenServerBrowser();
-    });
-    btnRow.append(this.lobbyStartBtn, this.lobbyCopyBtn, this.lobbyBackBrowserBtn);
-
-    const meta = document.createElement('div');
-    meta.className = 'lobby-meta';
-    this.lobbyStatus = document.createElement('div');
-    this.lobbyStatus.textContent = '正在连接海面...';
-    const note = document.createElement('div');
-    note.textContent = '打开同链接即可中途加入开黑';
-    meta.append(this.lobbyStatus, note);
-
-    card.append(header, fieldRow, charLabel, charGrid, this.lobbyCrew, this.lobbyError, btnRow, meta);
-    this.lobbyOverlay.appendChild(card);
-
-    // 5. Game over overlay
+    // 4. Game over overlay
     this.gameoverOverlay = document.createElement('div');
     this.gameoverOverlay.className = 'overlay-backdrop hidden';
     const goCard = document.createElement('div');
@@ -1284,38 +1129,8 @@ export class GameUI {
       this.invOverlay,
       this.handbookOverlay,
       this.buildSettingsOverlay(),
-      this.lobbyOverlay,
       this.gameoverOverlay
     );
-  }
-
-  private rebuildLobbyChars(unlockedChars: ReadonlyArray<number>): void {
-    const validIndices = unlockedChars.filter((i) => i >= 0 && i < CHARACTER_NAMES.length);
-    const list = validIndices.length > 0 ? validIndices : [0, 1, 2, 3];
-    const hash = list.join(',');
-    if (hash === this.lastUnlockedCharsHash) return;
-    this.lastUnlockedCharsHash = hash;
-    this.charGridEl.innerHTML = '';
-    this.charCards = [];
-    for (const charIdx of list) {
-      const cc = document.createElement('button');
-      cc.className = `char-card${charIdx === this.selectedChar ? ' selected' : ''}`;
-      cc.type = 'button';
-      cc.dataset.charIndex = String(charIdx);
-      const sp = this.sprites.characters[charIdx % this.sprites.characters.length];
-      cc.appendChild(cloneCanvas(sp.portraitCanvas));
-      const nm = document.createElement('span');
-      nm.textContent = CHARACTER_NAMES[charIdx];
-      cc.appendChild(nm);
-      cc.addEventListener('click', () => {
-        this.selectedChar = charIdx;
-        this.charCards.forEach((c) => c.classList.toggle('selected', Number(c.dataset.charIndex) === charIdx));
-        const prof = this.getProfile();
-        this.actions.onProfileChange(prof.name, prof.charIndex);
-      });
-      this.charGridEl.appendChild(cc);
-      this.charCards.push(cc);
-    }
   }
 
   private buildSettingsOverlay(): HTMLDivElement {
@@ -1482,6 +1297,7 @@ export class GameUI {
         '移动',
       ],
       [`滚轮 / ${keybindings.getLabel('zoomIn')}${keybindings.getLabel('zoomOut')}`, '视角缩放'],
+      [`${keybindings.getLabel('rotateCamLeft')} / ${keybindings.getLabel('rotateCamRight')}`, '旋转视角（环绕木筏）'],
       [`${keybindings.getLabel('hotbar1')}–${keybindings.getLabel('hotbar0')}`, '切换快捷栏'],
       [keybindings.getLabel('dive'), '入水后下潜 / 上浮'],
       [keybindings.getLabel('floorToggle'), '楼梯旁切换 1F / 2F'],
@@ -1495,7 +1311,7 @@ export class GameUI {
       [keybindings.getLabel('rotateBuild'), '旋转蓝图 / 建筑'],
       [keybindings.getLabel('demolish'), '拆除 / 取消蓝图'],
       ['Enter', '房间联机聊天'],
-      ['Shift+E', '收起船帆（靠近帆时）'],
+      [`Shift+${keybindings.getLabel('interact')}`, '收起船帆（靠近帆时）'],
       [`左键 / 右键`, '使用工具·放置 / 取消·快收'],
       [keybindings.getLabel('settings'), '自定义改键'],
     ];
@@ -1577,13 +1393,6 @@ export class GameUI {
     });
   }
 
-  setConnectionStatus(connected: boolean): void {
-    this.lobbyStatus.textContent = connected ? '已连接 · 随时起航' : '正在重连服务器...';
-    if (!connected) {
-      this.updateNetTelemetry(null, null);
-    }
-  }
-
   setNetMetricsVisible(visible: boolean): void {
     this.netMetricsVisible = visible;
     this.fpsBadge.classList.toggle('hidden', !visible);
@@ -1655,27 +1464,14 @@ export class GameUI {
     }
   }
 
-  showError(message: string): void {
-    this.lobbyError.textContent = message;
-    this.lobbyError.style.display = 'block';
-  }
-
-  enterPlayMode(): void {
-    this.lobbyOverlay.classList.add('hidden');
-    this.hudWrap.classList.remove('hidden');
-  }
-
   update(
     snapshot: GameSnapshot,
     localPlayerId: string | null,
     selectedHotbar: number,
     buildMode: BuildMode,
-    inLobbyModal: boolean,
-    suppressLobbyCard = false,
     buildRotation = 0
   ): void {
-    if (snapshot.phase === 'gameover' && !inLobbyModal && !suppressLobbyCard) {
-      this.lobbyOverlay.classList.add('hidden');
+    if (snapshot.phase === 'gameover') {
       this.hudWrap.classList.add('hidden');
       this.invOverlay.classList.add('hidden');
       this.handbookOverlay.classList.add('hidden');
@@ -1717,33 +1513,6 @@ export class GameUI {
     this.gameoverOverlay.classList.add('hidden');
     this.lastGameoverHash = '';
 
-    if (inLobbyModal) {
-      this.lobbyOverlay.classList.toggle('hidden', suppressLobbyCard);
-      this.hudWrap.classList.add('hidden');
-      this.invOverlay.classList.add('hidden');
-      this.handbookOverlay.classList.add('hidden');
-      this.settingsOverlay.classList.add('hidden');
-      this.helpPopover.classList.add('hidden');
-      this.rebuildLobbyChars(snapshot.story.unlockedChars);
-      const lobbyHash = `${snapshot.phase}|${snapshot.story.unlockedChars.join(',')}|${snapshot.players.map((p) => `${p.id}:${p.name}:${p.charIndex}`).join(',')}`;
-      if (lobbyHash !== this.lastLobbyHash) {
-        this.lastLobbyHash = lobbyHash;
-        this.lobbyCrew.innerHTML = '';
-        for (const p of snapshot.players) {
-          const chip = document.createElement('span');
-          chip.className = 'crew-chip';
-          chip.style.borderColor = PALETTE.ink;
-          chip.textContent = `${p.name} · ${CHARACTER_NAMES[p.charIndex % CHARACTER_NAMES.length]}`;
-          this.lobbyCrew.appendChild(chip);
-        }
-        this.lobbyStartBtn.textContent =
-          snapshot.phase === 'playing' ? '加入正在进行的游戏' : '起航开捞';
-      }
-      return;
-    }
-
-    this.lastLobbyHash = '';
-    this.lobbyOverlay.classList.add('hidden');
     this.hudWrap.classList.remove('hidden');
 
     const timeStr = formatTime(snapshot.elapsed);
@@ -1886,12 +1655,12 @@ export class GameUI {
         }
 
         const isRotatableMode =
-          buildMode !== 'tile' &&
-          buildMode !== 'demolish' &&
-          buildMode !== 'triangleTile' &&
-          buildMode !== 'elevatedTile' &&
-          buildMode !== 'armor' &&
-          buildMode !== 'paint';
+          buildMode === 'triangleTile' ||
+          (buildMode !== 'tile' &&
+            buildMode !== 'demolish' &&
+            buildMode !== 'elevatedTile' &&
+            buildMode !== 'armor' &&
+            buildMode !== 'paint');
         if (isRotatableMode && STATION_META[buildMode as StationKind]?.isWall) {
           const hint = document.createElement('span');
           hint.className = 'bmp-lbl';
@@ -1934,22 +1703,36 @@ export class GameUI {
     this.renderHotbar(me, selectedHotbar, buildMode);
     this.updateContextPrompt(snapshot, me);
 
-    // Open inventory / dual-pane chest modal if requested or server opened a chest (small, medium, locker!)
+    // Open inventory / dual-pane container modal if requested or server opened a chest/crate!
     const chestKey = me.openChestKey;
-    const chestTile = chestKey
-      ? snapshot.tiles.find(
-          (t) =>
-            (t.floor === 0 ? `${t.gx},${t.gz}` : `${t.gx},${t.gz}@${t.floor}`) === chestKey &&
-            (t.station === 'storageSmall' || t.station === 'storageMedium' || t.station === 'locker')
-        )
-      : undefined;
-
-    if (this.inventoryOpen || chestTile) {
-      this.invOverlay.classList.remove('hidden');
-      this.renderInventoryModal(
-        me,
-        chestTile ? { key: chestKey!, name: STATION_META[chestTile.station!].name, slots: chestTile.chestSlots } : null
+    let chest: { key: string; name: string; slots: ContainerSlot[] } | null = null;
+    if (chestKey) {
+      const chestTile = snapshot.tiles.find(
+        (t) =>
+          (t.floor === 0 ? `${t.gx},${t.gz}` : `${t.gx},${t.gz}@${t.floor}`) === chestKey &&
+          (t.station === 'storageSmall' || t.station === 'storageMedium' || t.station === 'locker')
       );
+      if (chestTile) {
+        chest = {
+          key: chestKey,
+          name: STATION_META[chestTile.station!].name,
+          slots: chestTile.chestSlots,
+        };
+      } else {
+        const crateRef = parseCrateChestKey(chestKey);
+        if (crateRef) {
+          const isl = snapshot.islands.find((i) => i.id === crateRef.islandId);
+          const node = isl?.nodes.find((n) => n.id === crateRef.nodeId && n.kind === 'crate');
+          if (node && !node.harvested && Array.isArray(node.containerSlots)) {
+            chest = { key: chestKey, name: '补给箱', slots: node.containerSlots };
+          }
+        }
+      }
+    }
+
+    if (this.inventoryOpen || chest) {
+      this.invOverlay.classList.remove('hidden');
+      this.renderInventoryModal(me, chest);
     } else {
       this.invOverlay.classList.add('hidden');
     }
@@ -3030,7 +2813,7 @@ export class GameUI {
       demBtn.addEventListener('click', () => this.actions.onPickBuildMode('demolish'));
       const bpNote = document.createElement('span');
       bpNote.className = 'hb-build-note';
-      bpNote.textContent = '缺材料可点「放蓝图」占位 · 靠近按 E 补料 · R 旋转';
+      bpNote.textContent = `缺材料可点「放蓝图」占位 · 靠近按 ${keybindings.getLabel('interact')} 补料 · ${keybindings.getLabel('rotateBuild')} 旋转`;
       topBar.append(bpNote, demBtn);
       this.handbookBody.appendChild(topBar);
 
@@ -3056,7 +2839,7 @@ export class GameUI {
       }> = [
         { mode: 'tile', name: '方形地基', desc: `1F 主甲板扩展 · 修复 ${formatCostCompact(BUILD_COSTS.foundation_repair)}`, keywords: ['地板', '地基', '扩建', '修复', 'tile'] },
         { mode: 'triangleTile', name: '三角地基', desc: '1F 斜边甲板扩展', keywords: ['三角', '地板', '地基', 'triangle'] },
-        { mode: 'elevatedTile', name: '2F 二层楼板', desc: '需立柱/墙体/楼梯或相邻支撑', keywords: ['二层', '楼板', '2F', 'floor'] },
+        { mode: 'elevatedTile', name: '2F 二层楼板', desc: '需正下方 1F 立柱/墙体/楼梯支撑，不可悬空', keywords: ['二层', '楼板', '2F', 'floor'] },
         { mode: 'armor', name: '防鲨加固镶边', desc: '使外圈地基免疫鲨鱼啃咬', keywords: ['防鲨', '加固', '铁边', 'armor'] },
       ];
 
@@ -3120,7 +2903,9 @@ export class GameUI {
         card.className = `hb-item${!e.unlocked ? ' locked' : afford ? ' ready' : ''}`;
         card.dataset.hbHighlight = e.mode;
         if (e.isSpecialTile) {
-          card.appendChild(cloneCanvas(this.sprites.iconCanvases.tile, 'pixel-icon hb-icon'));
+          const specialIconKind: IconKind =
+            e.mode === 'triangleTile' || e.mode === 'elevatedTile' || e.mode === 'armor' ? e.mode : 'tile';
+          card.appendChild(cloneCanvas(getUiIconCanvas(specialIconKind), 'pixel-icon hb-icon'));
         } else {
           card.appendChild(this.getStationThumbCanvas(e.mode as StationKind));
         }
@@ -3157,7 +2942,7 @@ export class GameUI {
             return;
           }
           if (!afford) {
-            this.showToast(`材料不足 · 已进入「${e.name}」蓝图规划模式（R 旋转，靠近按 E 补料）`, 'info');
+            this.showToast(`材料不足 · 已进入「${e.name}」蓝图规划模式（${keybindings.getLabel('rotateBuild')} 旋转，靠近按 ${keybindings.getLabel('interact')} 补料）`, 'info');
           }
           this.actions.onPickBuildMode(e.mode);
         });

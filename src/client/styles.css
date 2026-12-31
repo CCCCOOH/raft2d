@@ -697,43 +697,6 @@ body {
   box-shadow: 0 0 0 2px #c98c3e;
 }
 
-.char-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 8px;
-}
-
-.char-card {
-  pointer-events: auto;
-  cursor: pointer;
-  background: #bfb08e;
-  border: 2.5px solid var(--ink);
-  border-radius: 6px;
-  padding: 5px 4px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  transition: transform 0.08s ease, background 0.1s ease;
-}
-
-.char-card canvas {
-  width: 54px;
-  height: 64px;
-}
-
-.char-card span {
-  font-size: 11px;
-  font-weight: 900;
-  color: var(--ink);
-}
-
-.char-card.selected {
-  background: #f0e6cc;
-  transform: translateY(-2px);
-  box-shadow: 0 3px 0 var(--ink);
-}
-
 .lobby-actions {
   display: flex;
   gap: 8px;
@@ -748,26 +711,6 @@ body {
 .lobby-actions .secondary {
   padding: 10px 12px;
   font-size: 13px;
-}
-
-.lobby-meta {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 11px;
-  font-weight: 800;
-  color: #4a3f30;
-}
-
-.lobby-error {
-  padding: 6px 8px;
-  background: #d98077;
-  border: 2px solid var(--ink);
-  border-radius: 4px;
-  color: var(--ink);
-  font-size: 12px;
-  font-weight: 800;
-  display: none;
 }
 
 .gameover-stats {
@@ -2523,23 +2466,6 @@ body {
   text-overflow: ellipsis;
   color: #f3dfad;
   cursor: help;
-}
-
-.lobby-switch-mini {
-  background: #c9b994;
-}
-
-.lobby-room-meta {
-  margin-top: 4px;
-  padding: 3px 8px;
-  font-size: 11px;
-  font-weight: 800;
-  color: #362e23;
-  background: rgba(235, 226, 204, 0.85);
-  border: 2px solid var(--ink);
-  border-radius: 4px;
-  max-width: 100%;
-  text-align: center;
 }
 
 .sb-overlay {

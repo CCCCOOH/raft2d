@@ -1,4 +1,5 @@
-import type { DebugCommand, GameSnapshot } from '../../shared/types';
+import { BLUEPRINT_REQUIREMENTS, RESEARCH_ITEMS } from '../../shared/gameConfig';
+import type { BlueprintId, DebugCommand, GameSnapshot } from '../../shared/types';
 import type { PerfStats } from '../render';
 import type { NetTelemetryReport } from '../telemetry';
 
@@ -49,6 +50,7 @@ export class DebugModifierPanel {
   private godBtn!: HTMLButtonElement;
   private lockBtn!: HTMLButtonElement;
   private freeBuildBtn!: HTMLButtonElement;
+  private unlockAllBtn!: HTMLButtonElement;
   private lowSpecBtn!: HTMLButtonElement;
   private telemetryBtn!: HTMLButtonElement;
   private anchorBtn!: HTMLButtonElement;
@@ -240,6 +242,7 @@ export class DebugModifierPanel {
     const triggerSharkBtn = mkBtn('测试咬船', () => this.cb.onSendDebug({ kind: 'triggerSharkAttack' }));
     this.spawnSharkBtn = mkBtn('生成鲨鱼', () => this.cb.onSendDebug({ kind: 'spawnShark' }));
     this.clearSharksBtn = mkBtn('清理鲨鱼', () => this.cb.onSendDebug({ kind: 'clearSharks' }));
+    this.unlockAllBtn = mkBtn('全物品一键解锁', () => this.cb.onSendDebug({ kind: 'unlockAllItems' }));
     const matsBtn = mkBtn('刷常用资源与工具', () => this.cb.onSendDebug({ kind: 'giveStarterMats' }));
     const debrisBtn = mkBtn('刷漂浮物波', () => this.cb.onSendDebug({ kind: 'spawnDebrisWave' }));
     this.godBtn = mkBtn('无敌: 关', () => this.cb.onSendDebug({ kind: 'toggleGodMode' }));
@@ -264,6 +267,7 @@ export class DebugModifierPanel {
       triggerSharkBtn,
       this.spawnSharkBtn,
       this.clearSharksBtn,
+      this.unlockAllBtn,
       matsBtn,
       debrisBtn,
       this.godBtn,
@@ -381,6 +385,13 @@ export class DebugModifierPanel {
     this.lockBtn.classList.toggle('is-on', lock);
     this.freeBuildBtn.textContent = `建造不消耗材料: ${freeBuild ? '开' : '关'}`;
     this.freeBuildBtn.classList.toggle('is-on', freeBuild);
+    const allResearchDone = RESEARCH_ITEMS.every((ri) => snap.researched.includes(ri.id));
+    const allBlueprintsDone = (Object.keys(BLUEPRINT_REQUIREMENTS) as BlueprintId[]).every((bp) =>
+      snap.unlockedBlueprints.includes(bp)
+    );
+    const allUnlocked = allResearchDone && allBlueprintsDone;
+    this.unlockAllBtn.textContent = allUnlocked ? '全物品已解锁' : '全物品一键解锁';
+    this.unlockAllBtn.classList.toggle('is-on', allUnlocked);
     this.lowSpecBtn.textContent = `低配降载: ${low ? '开' : '关'}`;
     this.lowSpecBtn.classList.toggle('is-on', low);
     this.telemetryBtn.textContent = `遥测: ${telOn ? '开' : '关'}`;

@@ -1,5 +1,6 @@
 import { DAY_LENGTH_SECONDS } from '../constants.js';
 import { BIOMES, STORY_CHAPTERS, WEATHER_CONFIG } from '../data/index.js';
+import { createSupplyCrateSlots } from './diving.js';
 import type {
   BiomeId,
   DayPhase,
@@ -75,7 +76,7 @@ function makeNode(
   meta?: string,
   idOverride?: number
 ): WorldNode {
-  return {
+  const node: WorldNode = {
     id: idOverride ?? nextNodeId++,
     kind,
     localX,
@@ -86,42 +87,54 @@ function makeNode(
     harvested: false,
     meta,
   };
+  if (kind === 'crate') node.containerSlots = createSupplyCrateSlots();
+  return node;
 }
 
 export function createStoryIslands(): IslandEntity[] {
   return STORY_CHAPTERS.map((ch) => {
     const rng = createRng(10000 + ch.chapter * 977);
     const nodes: WorldNode[] = [];
+    const idBase = (ch.chapter + 1) * 1000;
+    let localSeq = 0;
+    const storyNode = (
+      kind: WorldNode['kind'],
+      localX: number,
+      localZ: number,
+      submerged = false,
+      hp = 3,
+      meta?: string
+    ): WorldNode => makeNode(kind, localX, localZ, submerged, hp, meta, idBase + localSeq++);
 
     // Core story console & blueprint loot
-    nodes.push(makeNode('storyConsole', 0, -2, false, 1, ch.id));
-    nodes.push(makeNode('storyLoot', 3, -1, false, 1, ch.id));
+    nodes.push(storyNode('storyConsole', 0, -2, false, 1, ch.id));
+    nodes.push(storyNode('storyLoot', 3, -1, false, 1, ch.id));
 
     // Chapter-specific interactive puzzle nodes
     if (ch.id === 'balboa') {
-      nodes.push(makeNode('vineBarrier', -4, 3, false, 3));
-      nodes.push(makeNode('vineBarrier', 4, 3, false, 3));
-      nodes.push(makeNode('relayStation', -8, -5, false, 1, '1'));
-      nodes.push(makeNode('relayStation', 8, -5, false, 1, '2'));
-      nodes.push(makeNode('relayStation', 0, 8, false, 1, '3'));
-      nodes.push(makeNode('beeSwarm', -5, -2, false, 1));
+      nodes.push(storyNode('vineBarrier', -4, 3, false, 3));
+      nodes.push(storyNode('vineBarrier', 4, 3, false, 3));
+      nodes.push(storyNode('relayStation', -8, -5, false, 1, '1'));
+      nodes.push(storyNode('relayStation', 8, -5, false, 1, '2'));
+      nodes.push(storyNode('relayStation', 0, 8, false, 1, '3'));
+      nodes.push(storyNode('beeSwarm', -5, -2, false, 1));
     } else if (ch.id === 'caravanTown') {
-      nodes.push(makeNode('waterPump', -6, 0, false, 1, '1'));
-      nodes.push(makeNode('waterPump', 6, 0, false, 1, '2'));
-      nodes.push(makeNode('waterPump', 0, 7, false, 1, '3'));
-      nodes.push(makeNode('giantClam', -3, 12, true, 2));
+      nodes.push(storyNode('waterPump', -6, 0, false, 1, '1'));
+      nodes.push(storyNode('waterPump', 6, 0, false, 1, '2'));
+      nodes.push(storyNode('waterPump', 0, 7, false, 1, '3'));
+      nodes.push(storyNode('giantClam', -3, 12, true, 2));
     } else if (ch.id === 'tangaroa') {
-      nodes.push(makeNode('generator', -6, -4, false, 1, '1'));
-      nodes.push(makeNode('generator', 6, -4, false, 1, '2'));
+      nodes.push(storyNode('generator', -6, -4, false, 1, '1'));
+      nodes.push(storyNode('generator', 6, -4, false, 1, '2'));
     } else if (ch.id === 'varunaPoint') {
-      nodes.push(makeNode('pillarTarget', -7, -6, true, 4, 'pillar'));
-      nodes.push(makeNode('pillarTarget', 7, -6, true, 4, 'pillar'));
-      nodes.push(makeNode('pillarTarget', 0, 7, true, 4, 'pillar'));
-      nodes.push(makeNode('metalOre', -5, 11, true, 3));
-      nodes.push(makeNode('seaweed', 5, 10, true, 2));
+      nodes.push(storyNode('pillarTarget', -7, -6, true, 4, 'pillar'));
+      nodes.push(storyNode('pillarTarget', 7, -6, true, 4, 'pillar'));
+      nodes.push(storyNode('pillarTarget', 0, 7, true, 4, 'pillar'));
+      nodes.push(storyNode('metalOre', -5, 11, true, 3));
+      nodes.push(storyNode('seaweed', 5, 10, true, 2));
     } else if (ch.id === 'utopia') {
-      nodes.push(makeNode('bridgeGear', -8, 2, false, 1, '1'));
-      nodes.push(makeNode('bridgeGear', 8, 2, false, 1, '2'));
+      nodes.push(storyNode('bridgeGear', -8, 2, false, 1, '1'));
+      nodes.push(storyNode('bridgeGear', 8, 2, false, 1, '2'));
     }
 
     // Surrounding resource flora + seabed diving ring
@@ -129,18 +142,18 @@ export function createStoryIslands(): IslandEntity[] {
       const a = rng() * Math.PI * 2;
       const r = ch.radius * (0.45 + rng() * 0.4);
       const treeKind: WorldNode['kind'] = ch.id === 'balboa' || ch.id === 'temperance' ? 'pine' : 'palm';
-      nodes.push(makeNode(treeKind, Math.cos(a) * r, Math.sin(a) * r, false, 4));
+      nodes.push(storyNode(treeKind, Math.cos(a) * r, Math.sin(a) * r, false, 4));
     }
     for (let i = 0; i < 4; i++) {
       const a = rng() * Math.PI * 2;
       const r = ch.radius * (0.35 + rng() * 0.45);
-      nodes.push(makeNode('crate', Math.cos(a) * r, Math.sin(a) * r, false, 1));
+      nodes.push(storyNode('crate', Math.cos(a) * r, Math.sin(a) * r, false, 1));
     }
     const reefTypes: WorldNode['kind'][] = ['sand', 'clay', 'stone', 'scrap', 'metalOre', 'copperOre', 'seaweed', 'giantClam'];
     for (let i = 0; i < 10; i++) {
       const a = (i / 10) * Math.PI * 2 + rng() * 0.3;
       const r = ch.radius + 3 + rng() * 5;
-      nodes.push(makeNode(reefTypes[i % reefTypes.length], Math.cos(a) * r, Math.sin(a) * r, true, 2));
+      nodes.push(storyNode(reefTypes[i % reefTypes.length], Math.cos(a) * r, Math.sin(a) * r, true, 2));
     }
 
     return {
@@ -185,6 +198,7 @@ export function generateProceduralIsland(
 
   // Abandoned raft variant (~14%)
   if (frac > 0.86) {
+    const raftSeed = Math.floor(rng() * 1e6);
     return {
       id: `raft_${chunkX}_${chunkZ}`,
       name: '废弃木筏',
@@ -192,14 +206,14 @@ export function generateProceduralIsland(
       wx,
       wz,
       radius: 5.5,
-      seed: Math.floor(rng() * 1e6),
+      seed: raftSeed,
       hasTradingPost: false,
       sinking: false,
       sinkProgress: 0,
       nodes: [
-        makeNode('crate', -1.8, -1.2, false, 1),
-        makeNode('crate', 1.9, 1.1, false, 1),
-        makeNode('scrap', 0.2, -1.6, false, 2),
+        makeNode('crate', -1.8, -1.2, false, 1, undefined, raftSeed * 100 + 1),
+        makeNode('crate', 1.9, 1.1, false, 1, undefined, raftSeed * 100 + 2),
+        makeNode('scrap', 0.2, -1.6, false, 2, undefined, raftSeed * 100 + 3),
       ],
       puzzleProgress: 0,
       completed: false,

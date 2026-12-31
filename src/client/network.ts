@@ -594,15 +594,39 @@ export class GameNetwork {
     if (!code) {
       return { ok: false, code: 'ROOM_NOT_FOUND', error: '请输入有效的房间号' };
     }
-    const res = await this.fetchRooms({ q: code });
-    if (!res.ok) {
-      return { ok: false, error: res.error };
+    const t0 = performance.now();
+    try {
+      // Use the single-room endpoint so the server can lazily restore a room that
+      // was active before a redeploy (same room code + persisted cloud world).
+      const resp = await fetch(`/api/rooms/${encodeURIComponent(code)}`, {
+        cache: 'no-store',
+        headers: this.authHeaders(),
+      });
+      this.noteBuildHeader(resp);
+      const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        room?: RoomPublicSummary;
+        error?: string;
+        code?: RoomErrorCode;
+      };
+      if (!resp.ok || !data.ok || !data.room) {
+        if (this.handleOfflineMismatch(resp, data)) {
+          return { ok: false, code: 'BUILD_MISMATCH', error: '服务已更新，请刷新页面' };
+        }
+        if (resp.status === 401 || resp.status === 403) {
+          this.notifyAuthFailure(data.code || 'SESSION_INVALID', data.error || '请先登录并完成邮箱验证');
+        }
+        return {
+          ok: false,
+          code: data.code ?? (resp.status === 404 ? 'ROOM_NOT_FOUND' : undefined),
+          error: data.error || `房间 ${code} 不存在或已关闭`,
+        };
+      }
+      return { ok: true, room: data.room, latencyMs };
+    } catch {
+      return { ok: false, error: '连接服务器失败，请检查网络或重试' };
     }
-    const exact = res.rooms.find((r) => r.roomId === code);
-    if (!exact) {
-      return { ok: false, code: 'ROOM_NOT_FOUND', error: `房间 ${code} 不存在或已关闭` };
-    }
-    return { ok: true, room: exact, latencyMs: res.latencyMs };
   }
 
   async createRoom(

@@ -40,7 +40,12 @@ import {
   canPlayerContributeToBlueprint,
   formatBlueprintProgressText,
 } from '../../shared/systems/blueprints';
-import { hasElevatedSupport } from '../../shared/systems/building';
+import {
+  hasElevatedSupport,
+  isElevatedSupportStation,
+  isSupportingWallKind,
+  tileProvidesElevatedSupport,
+} from '../../shared/systems/building';
 import {
   distanceToWallSegment,
   findWallEdgeNearPoint,
@@ -111,6 +116,7 @@ interface TileVisual {
   badgeMat: THREE.MeshBasicMaterial;
   warnRing: THREE.Mesh;
   variantKey: string;
+  shapeKey: 'square' | 'triangle';
   lastTopColor: string;
 }
 
@@ -223,6 +229,17 @@ export interface PerfStats {
 }
 
 const ROPE_SEGMENTS = 14;
+const WORLD_Y_AXIS = new THREE.Vector3(0, 1, 0);
+function normalizeYaw(a: number): number {
+  const twoPi = Math.PI * 2;
+  return ((a % twoPi) + twoPi) % twoPi;
+}
+function shortestYawDelta(from: number, to: number): number {
+  let d = (to - from) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
 const MAX_FLOATING_TEXTS = 24;
 const INTERACT_BADGE_RANGE = 2.65;
 const CORE_STATIONS = new Set<StationKind>([
@@ -266,6 +283,21 @@ export class GameRenderer {
   private ghostGroup: THREE.Group;
   private ghostTileMesh: THREE.Mesh;
   private ghostTileMat: THREE.MeshBasicMaterial;
+  private ghostTileSquareGeo!: THREE.BufferGeometry;
+  private ghostTriangleGeo = (() => {
+    const h = (TILE_SIZE - 0.08) * 0.5;
+    const g = new THREE.BufferGeometry();
+    // Same footprint as triangleTileGeo: corners (-h,-h), (h,-h), (-h,h) on XZ, normal +Y.
+    g.setAttribute(
+      'position',
+      new THREE.BufferAttribute(
+        new Float32Array([-h, 0, -h, -h, 0, h, h, 0, -h]),
+        3
+      )
+    );
+    g.computeVertexNormals();
+    return g;
+  })();
   private ghostSpriteMesh: THREE.Mesh;
   private ghostSpriteMat: THREE.MeshBasicMaterial;
   private ghostArrowMesh: THREE.Mesh;
@@ -312,6 +344,9 @@ export class GameRenderer {
   private camFocusZ = 0;
   private camYCur = 15.05;
   private camInitialized = false;
+  /** Don't-Starve-style orbit yaw (radians around world Y). 0 = camera south of focus. */
+  protected cameraYaw = 0;
+  private cameraYawTarget = 0;
   private lookAheadX = 0;
   private lookAheadZ = 0;
   private localTime = 0;
@@ -358,6 +393,19 @@ export class GameRenderer {
     const g = new THREE.ExtrudeGeometry(shape, { depth: 0.28, bevelEnabled: false });
     g.rotateX(Math.PI / 2);
     g.translate(0, 0.14, 0);
+    // Remap top-face UVs from raw shape coords into normalized 0..1 tile space
+    // (ExtrudeGeometry's default top UV uses world units, which clamped the wood texture).
+    const pos = g.getAttribute('position');
+    const uv = g.getAttribute('uv');
+    if (pos && uv) {
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i);
+        const y = pos.getY(i);
+        const z = pos.getZ(i);
+        if (y > 0) uv.setXY(i, (x + h) / (2 * h), (h - z) / (2 * h));
+      }
+      uv.needsUpdate = true;
+    }
     return g;
   })();
   private tileFoamGeo = (() => {
@@ -562,6 +610,7 @@ export class GameRenderer {
     this.ghostGroup = new THREE.Group();
     const gGeo = new THREE.PlaneGeometry(TILE_SIZE - 0.08, TILE_SIZE - 0.08);
     gGeo.rotateX(-Math.PI / 2);
+    this.ghostTileSquareGeo = gGeo;
     this.ghostTileMat = new THREE.MeshBasicMaterial({
       color: PALETTE.good,
       transparent: true,
@@ -627,7 +676,7 @@ export class GameRenderer {
     );
     this.aimRing.visible = false;
     this.scene.add(this.aimRing);
-    this.sharedGeometries.push(gGeo, gsGeo, this.ghostFlatGeo, this.ghostArrowGeo, this.aimArcGeo, ringGeo);
+    this.sharedGeometries.push(gGeo, this.ghostTriangleGeo, gsGeo, this.ghostFlatGeo, this.ghostArrowGeo, this.aimArcGeo, ringGeo);
 
     this.hoverBadgeEl = document.createElement('div');
     this.hoverBadgeEl.className = 'hover-cost-badge';
@@ -687,6 +736,18 @@ export class GameRenderer {
 
   adjustZoom(delta: number): void {
     this.cameraDist = Math.max(15.5, Math.min(28.5, this.cameraDist + delta * 0.014));
+  }
+
+  /** Rotate the 2.5D orbit camera with Q/E (dir > 0 = view turns left, dir < 0 = view turns right). */
+  updateCameraOrbit(dir: number, dt: number): void {
+    if (dir === 0) return;
+    const speed = 2.6; // rad/s -> 90° in ~0.6s
+    this.cameraYawTarget = normalizeYaw(this.cameraYawTarget + dir * speed * dt);
+  }
+
+  /** Current smoothed camera orbit yaw (used by client movement input to stay screen-relative). */
+  getCameraYaw(): number {
+    return this.cameraYaw;
   }
 
   private handlePointerMove = (e: PointerEvent): void => {
@@ -871,8 +932,12 @@ export class GameRenderer {
     if (vis) return vis;
 
     const group = new THREE.Group();
+    const healthyPool =
+      tile.shape === 'triangle'
+        ? this.sprites.raftTriangles.healthy
+        : this.sprites.raftTiles.healthy;
     const topMat = new THREE.MeshBasicMaterial({
-      map: this.sprites.raftTiles.healthy[tile.seed % this.sprites.raftTiles.healthy.length],
+      map: healthyPool[tile.seed % healthyPool.length],
     });
     const materials = [
       this.tileSideMat,
@@ -882,11 +947,14 @@ export class GameRenderer {
       this.tileSideMat,
       this.tileSideMat,
     ];
-    const mesh =
-      tile.shape === 'triangle'
-        ? new THREE.Mesh(this.triangleTileGeo, [topMat, this.tileSideMat])
-        : new THREE.Mesh(this.tileGeo, materials);
+    const isTriangle = tile.shape === 'triangle';
+    const mesh = isTriangle
+      ? new THREE.Mesh(this.triangleTileGeo, [topMat, this.tileSideMat])
+      : new THREE.Mesh(this.tileGeo, materials);
     mesh.position.y = 0.02;
+    mesh.rotation.y = isTriangle
+      ? buildRotationQuarter(tile.shapeRotation ?? 0) * (Math.PI / 2)
+      : 0;
 
     const foamSkirt = new THREE.Mesh(this.tileFoamGeo, this.tileFoamMat);
     foamSkirt.position.y = -0.09;
@@ -926,6 +994,7 @@ export class GameRenderer {
       badgeMat,
       warnRing,
       variantKey: 'healthy',
+      shapeKey: isTriangle ? 'triangle' : 'square',
       lastTopColor: '',
     };
     this.tileVisuals.set(key, vis);
@@ -1581,14 +1650,34 @@ export class GameRenderer {
         badgeText = reasonText;
       } else if (demoWall) {
         const w = demoWall.wall;
-        validBuild = true;
-        badgeKind = 'warn';
         hoverEdge = demoWall.edge;
-        const refund = computeDemolishRefund(COSTS[w.kind]);
-        badgeText = `拆除${STATION_META[w.kind].short} (返${formatRefundText(refund)})`;
-        hoverRotation = wallRotationFromEdge(demoWall.edge);
-      } else if (existing.station) {
+        const hasUpper = snapshot.tiles.some((t) => t.floor === 1 && t.gx === gx && t.gz === gz);
         if (
+          existing.floor === 0 &&
+          hasUpper &&
+          isSupportingWallKind(w.kind) &&
+          !tileProvidesElevatedSupport(existing, { ignoreEdge: demoWall.edge })
+        ) {
+          reasonText = '上方 2F 楼板依赖此支撑，请先拆除 2F 楼板';
+          badgeText = reasonText;
+        } else {
+          validBuild = true;
+          badgeKind = 'warn';
+          const refund = computeDemolishRefund(COSTS[w.kind]);
+          badgeText = `拆除${STATION_META[w.kind].short} (返${formatRefundText(refund)})`;
+          hoverRotation = wallRotationFromEdge(demoWall.edge);
+        }
+      } else if (existing.station) {
+        const hasUpper = snapshot.tiles.some((t) => t.floor === 1 && t.gx === gx && t.gz === gz);
+        if (
+          existing.floor === 0 &&
+          hasUpper &&
+          isElevatedSupportStation(existing.station) &&
+          !tileProvidesElevatedSupport(existing, { ignoreStation: true })
+        ) {
+          reasonText = '上方 2F 楼板依赖此支撑，请先拆除 2F 楼板';
+          badgeText = reasonText;
+        } else if (
           (existing.station === 'storageSmall' ||
             existing.station === 'storageMedium' ||
             existing.station === 'locker') &&
@@ -1597,7 +1686,7 @@ export class GameRenderer {
           reasonText = '储物箱内有物品，请先清空';
           badgeText = reasonText;
         } else if ((existing.station === 'net' || existing.station === 'netAdv') && existing.stationLoot.length > 0) {
-          reasonText = '收集网内有漂流物，请先按 E 收网';
+          reasonText = `收集网内有漂流物，请先按 ${keybindings.getLabel('interact')} 收网`;
           badgeText = reasonText;
         } else {
           validBuild = true;
@@ -1664,7 +1753,7 @@ export class GameRenderer {
           badgeText = '不可穿入岛屿陆地';
         } else if (bpAtTarget) {
           reasonText = '该格已有规划蓝图';
-          badgeText = '已有蓝图 · E 补料 / X 取消';
+          badgeText = `已有蓝图 · ${keybindings.getLabel('interact')} 补料 / ${keybindings.getLabel('demolish')} 取消`;
         } else {
           const defs = isCreative ? [] : computeCostDeficits(inv, BUILD_COSTS.foundation_build);
           validBuild = true;
@@ -1728,8 +1817,8 @@ export class GameRenderer {
           reasonText = '2F 楼板下方必须有 1F 地基，不可悬空搭建';
           badgeText = '需下方 1F 地基';
         } else if (buildMode === 'elevatedTile' && !hasElevatedSupport(tileMap, gx, gz)) {
-          reasonText = '2F 楼板需立柱/墙体/楼梯或相邻 2F 支撑';
-          badgeText = '缺少 2F 支撑';
+          reasonText = '2F 楼板正下方需有立柱/墙体/楼梯支撑，不可悬空搭建';
+          badgeText = '需正下方支撑';
         } else if (
           buildMode === 'triangleTile' &&
           wouldTileOverlapIsland(gx, gz, snapshot.nav, snapshot.islands)
@@ -1738,7 +1827,7 @@ export class GameRenderer {
           badgeText = '不可穿入岛屿陆地';
         } else if (bpAtTarget) {
           reasonText = '该格已有规划蓝图';
-          badgeText = '已有蓝图 · E 补料 / X 取消';
+          badgeText = `已有蓝图 · ${keybindings.getLabel('interact')} 补料 / ${keybindings.getLabel('demolish')} 取消`;
         } else if (defs.length === 0) {
           validBuild = true;
           badgeKind = 'ok';
@@ -1769,7 +1858,7 @@ export class GameRenderer {
         badgeText = '该边缘已有墙体';
       } else if (bpAtTarget) {
         reasonText = '该格边已有规划蓝图';
-        badgeText = '已有蓝图 · E 补料 / X 取消';
+        badgeText = `已有蓝图 · ${keybindings.getLabel('interact')} 补料 / ${keybindings.getLabel('demolish')} 取消`;
       } else {
         const defs = isCreative ? [] : computeCostDeficits(inv, COSTS[buildMode]);
         validBuild = true;
@@ -1801,7 +1890,7 @@ export class GameRenderer {
         badgeText = '距离太远';
       } else if (bpAtTarget) {
         reasonText = '该格已有规划蓝图';
-        badgeText = '已有蓝图 · E 补料 / X 取消';
+        badgeText = `已有蓝图 · ${keybindings.getLabel('interact')} 补料 / ${keybindings.getLabel('demolish')} 取消`;
       } else {
         const defs = isCreative ? [] : computeCostDeficits(inv, COSTS[buildMode]);
         validBuild = true;
@@ -1987,9 +2076,20 @@ export class GameRenderer {
           ? localPlayer.z
           : 0;
 
+    // Smoothly ease orbit yaw toward target so Q/E rotation feels like a storybook turntable.
+    this.cameraYaw = normalizeYaw(
+      this.cameraYaw + shortestYawDelta(this.cameraYaw, this.cameraYawTarget) * (1 - Math.exp(-dt * 16))
+    );
+    const camYaw = this.cameraYaw;
+    const yawCos = Math.cos(camYaw);
+    const yawSin = Math.sin(camYaw);
+
     const enableLookAhead = snapshot.phase === 'playing' && !modalOpen && Boolean(pointerNdc);
-    const wantLookX = enableLookAhead && pointerNdc ? Math.max(-1, Math.min(1, pointerNdc.x)) * 1.15 : 0;
-    const wantLookZ = enableLookAhead && pointerNdc ? Math.max(-1, Math.min(1, -pointerNdc.y)) * 0.82 : 0;
+    const rawLookX = enableLookAhead && pointerNdc ? Math.max(-1, Math.min(1, pointerNdc.x)) * 1.15 : 0;
+    const rawLookZ = enableLookAhead && pointerNdc ? Math.max(-1, Math.min(1, -pointerNdc.y)) * 0.82 : 0;
+    // Rotate screen-space look-ahead into the raft-local frame (screen right/down -> local axes).
+    const wantLookX = rawLookX * yawCos + rawLookZ * yawSin;
+    const wantLookZ = -rawLookX * yawSin + rawLookZ * yawCos;
     const lookBlend = 1 - Math.exp(-dt * 4.5);
     this.lookAheadX += (wantLookX - this.lookAheadX) * lookBlend;
     this.lookAheadZ += (wantLookZ - this.lookAheadZ) * lookBlend;
@@ -2019,10 +2119,12 @@ export class GameRenderer {
     const shY = (Math.random() - 0.5) * this.shakeMag * 0.7;
 
     const camYTarget = this.cameraDist * 0.70;
-    const camZOffset = this.cameraDist * 0.76;
+    const camHoriz = this.cameraDist * 0.76;
+    const camXOffset = yawSin * camHoriz;
+    const camZOffset = yawCos * camHoriz;
     this.camYCur += (camYTarget - this.camYCur) * (1 - Math.exp(-dt * 8));
     this.camera.position.set(
-      this.camFocusX + shX,
+      this.camFocusX + camXOffset + shX,
       this.camYCur + shY,
       this.camFocusZ + camZOffset
     );
@@ -2066,6 +2168,30 @@ export class GameRenderer {
       const wy = sampleWaveHeight(wc.x, wc.z, t);
       const slope = sampleWaveSlope(wc.x, wc.z, t);
 
+      const renderShape = tile.shape === 'triangle' ? 'triangle' : 'square';
+      if (vis.shapeKey !== renderShape) {
+        vis.shapeKey = renderShape;
+        vis.variantKey = '';
+        if (renderShape === 'triangle') {
+          vis.mesh.geometry = this.triangleTileGeo;
+          vis.mesh.material = [vis.topMat, this.tileSideMat];
+        } else {
+          vis.mesh.geometry = this.tileGeo;
+          vis.mesh.material = [
+            this.tileSideMat,
+            this.tileSideMat,
+            vis.topMat,
+            this.tileSideMat,
+            this.tileSideMat,
+            this.tileSideMat,
+          ];
+        }
+      }
+      vis.mesh.rotation.y =
+        renderShape === 'triangle'
+          ? buildRotationQuarter(tile.shapeRotation ?? 0) * (Math.PI / 2)
+          : 0;
+
       const hpRatio = tile.hp / tile.maxHp;
       const sink = hpRatio < 0.4 ? -0.1 : hpRatio < 0.75 ? -0.04 : 0;
       const jitterMag = tile.shakeTimer > 0 ? Math.min(0.11, tile.shakeTimer * 0.16) : 0;
@@ -2079,7 +2205,9 @@ export class GameRenderer {
       const desiredVariant = hpRatio < 0.42 ? 'critical' : hpRatio < 0.82 ? 'damaged' : 'healthy';
       if (vis.variantKey !== desiredVariant) {
         vis.variantKey = desiredVariant;
-        const pool = this.sprites.raftTiles[desiredVariant];
+        const pools =
+          renderShape === 'triangle' ? this.sprites.raftTriangles : this.sprites.raftTiles;
+        const pool = pools[desiredVariant];
         vis.topMat.map = pool[tile.seed % pool.length];
         vis.topMat.needsUpdate = true;
       }
@@ -2425,6 +2553,11 @@ export class GameRenderer {
       vis.renderY += (targetBaseY - vis.renderY) * yBlend;
 
       const hop = isMoving && !p.downed ? Math.abs(Math.sin(effWalkPhase)) * 0.14 : 0;
+      // Screen-space facing: transform local aim angle into the rotated camera frame so the
+      // character keeps facing the pointer (mirroring correctly at every orbit yaw).
+      const scrAimX = Math.cos(effAimAngle + camYaw);
+      const renderFacing = Math.abs(scrAimX) > 0.08 ? (scrAimX >= 0 ? 1 : -1) : effFacingX >= 0 ? 1 : -1;
+      effFacingX = renderFacing;
       vis.group.position.set(vis.renderX, vis.renderY + hop, vis.renderZ);
       // Upright vertical body plane (no camera-pitch tilt) so walls never depth-clip the head;
       // Y compensation preserves exact on-screen sprite height.
@@ -2438,8 +2571,8 @@ export class GameRenderer {
         inWater: effInWater,
       });
 
-      // Upright billboard with Don't Starve paper sway (yaw fixed to camera = 0, no pitch tilt).
-      vis.spritePivot.quaternion.identity();
+      // Upright billboard with Don't Starve paper sway: yaw to face the orbit camera (no pitch tilt).
+      vis.spritePivot.quaternion.setFromAxisAngle(WORLD_Y_AXIS, camYaw);
       const charSet = this.sprites.characters[p.charIndex % this.sprites.characters.length];
       const injuryStage = getDamageVisualStage(p.hp, p.maxHp);
       if (p.hitFlash > 0) {
@@ -2470,7 +2603,7 @@ export class GameRenderer {
         vis.reviveRing.scale.setScalar(0.62 + prog * 0.52 + Math.sin(t * 9) * 0.04);
         vis.reviveRingMat.opacity = 0.34 + prog * 0.5 + Math.sin(t * 11) * 0.06;
       }
-      vis.body.scale.x = effFacingX >= 0 ? 1 : -1;
+      vis.body.scale.x = renderFacing;
       const swayZ = p.downed
         ? 0
         : isMoving
@@ -2512,8 +2645,8 @@ export class GameRenderer {
               ? this.sprites.tools.spearMetal
               : (genericToolTex ?? this.sprites.tools.spearMetal);
         const thrust = effSpearSwing > 0 ? Math.sin((effSpearSwing / 0.24) * Math.PI) * 0.78 : 0;
-        const aimScreenX = Math.cos(effAimAngle);
-        const aimScreenY = -Math.sin(effAimAngle) * 0.45;
+        const aimScreenX = Math.cos(effAimAngle + camYaw);
+        const aimScreenY = -Math.sin(effAimAngle + camYaw) * 0.45;
         const ang2d = Math.atan2(aimScreenY, aimScreenX);
         vis.toolPivot.position.set(
           Math.cos(ang2d) * (0.28 + thrust),
@@ -2855,6 +2988,8 @@ export class GameRenderer {
         this.ghostTileMesh.scale.set(1, 1, 1);
         this.ghostTileMesh.position.set(0, 0.16, 0);
       }
+      this.ghostTileMesh.geometry =
+        buildMode === 'triangleTile' ? this.ghostTriangleGeo : this.ghostTileSquareGeo;
       this.ghostTileMesh.rotation.y = ghostYaw;
       this.ghostArrowMesh.visible = isStationGhost && !wallGhost;
       if (isStationGhost) {
@@ -3113,7 +3248,7 @@ export class GameRenderer {
         dirt: '挖掘泥土',
         treasure: '挖掘宝藏',
         beeSwarm: '捕捉蜂群 (捕虫网)',
-        crate: '搜刮补给箱',
+        crate: '打开补给箱',
         vineBarrier: '砍断藤蔓',
         storyConsole: '激活主线控制台',
         storyLoot: '拾取蓝图与笔记',
@@ -3305,7 +3440,7 @@ export class GameRenderer {
           const windLabel = sailEff >= 0.78 ? '顺风' : sailEff >= 0.42 ? '侧风' : '逆风';
           const sailDeg = Math.round(((tile.stationRotation * 180) / Math.PI + 360) % 360);
           label = tile.stationToggle
-            ? `调整船帆 ${sailDeg}° · ${windLabel}${Math.round(sailEff * 100)}% · Shift+E 收起`
+            ? `调整船帆 ${sailDeg}° · ${windLabel}${Math.round(sailEff * 100)}% · Shift+${keybindings.getLabel('interact')} 收起`
             : '展开船帆 · 顺风推力待命';
         } else if (tile.station === 'steeringWheel') {
           label = '转向 90°';
@@ -3475,7 +3610,13 @@ export class GameRenderer {
     const h = this.canvas.clientHeight || window.innerHeight;
     const dx = targetX - originX;
     const dz = targetZ - originZ;
-    const ang = Math.atan2(dz, dx); // +X right, +Z down in screen space
+    // Rotate raft-local delta into screen space so edge pills follow the orbit camera.
+    const cosY = Math.cos(this.cameraYaw);
+    const sinY = Math.sin(this.cameraYaw);
+    const screenDirX = dx * cosY - dz * sinY;
+    const screenDirY = dx * sinY + dz * cosY;
+    const ang = Math.atan2(screenDirY, screenDirX); // +X right, +Y down in screen space
+    const worldAng = Math.atan2(dz, dx); // compass bearing stays world-aligned
     const padX = 76;
     const padY = 82;
     const cx = w * 0.5;
@@ -3491,7 +3632,7 @@ export class GameRenderer {
     const sx = Math.max(padX, Math.min(w - padX, cx + cos * scale));
     const sy = Math.max(padY, Math.min(h - padY, cy + sin * scale));
     const arrows = ['东', '东南', '南', '西南', '西', '西北', '北', '东北'];
-    const sector = Math.round(((ang + Math.PI * 2) % (Math.PI * 2)) / (Math.PI / 4)) % 8;
+    const sector = Math.round(((worldAng + Math.PI * 2) % (Math.PI * 2)) / (Math.PI / 4)) % 8;
     const fullText = `${arrows[sector]} ${text}`;
 
     if (isIsland) {

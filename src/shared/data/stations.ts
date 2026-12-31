@@ -42,7 +42,7 @@ export const STATION_META: Record<StationKind, StationMetaEntry> = {
   // Core Survival
   grill: { name: '简易烤架', short: '烤架', group: 'survival', uiCategory: 'survival', searchKeywords: ['烤', '肉', '食', 'grill'], desc: `耗 ${formatFuelOptionsText()} 燃料，8s 烤熟` },
   purifier: { name: '简易净水器', short: '净水', group: 'survival', uiCategory: 'survival', searchKeywords: ['水', '净', '喝', 'purifier'], desc: `耗 ${formatFuelOptionsText()} 燃料，8s 蒸馏海水` },
-  storageSmall: { name: '小型储物箱', short: '小箱', group: 'survival', uiCategory: 'storage', searchKeywords: ['箱', '储', '存', 'chest'], desc: '12 格共享储物箱，按 E 存取' },
+  storageSmall: { name: '小型储物箱', short: '小箱', group: 'survival', uiCategory: 'storage', searchKeywords: ['箱', '储', '存', 'chest'], desc: '12 格共享储物箱，靠近交互存取' },
   researchTable: { name: '研究台', short: '研究', group: 'survival', uiCategory: 'nav', searchKeywords: ['研', '蓝图', 'research'], desc: '提交新材料解锁全队蓝图' },
   net: { name: '收集网', short: '集网', group: 'survival', uiCategory: 'collect', searchKeywords: ['网', '收', '漂', 'net'], desc: '拦截漂流物 (上限10)', blueprint: 'net', walkable: true },
   netAdv: { name: '高级收集网', short: '高网', group: 'survival', uiCategory: 'collect', searchKeywords: ['网', '收', '漂', 'net'], desc: '大容量拦截漂流物 (上限25)', blueprint: 'net', walkable: true },
@@ -60,7 +60,7 @@ export const STATION_META: Record<StationKind, StationMetaEntry> = {
 
   // Navigation & Propulsion
   streamer: { name: '风向标', short: '风标', group: 'nav', uiCategory: 'nav', searchKeywords: ['风', '旗', 'streamer'], desc: '实时指示当前世界风向' },
-  sail: { name: '船帆', short: '船帆', group: 'nav', uiCategory: 'nav', searchKeywords: ['帆', '航', '风', 'sail'], desc: '按 E 调整 360° 受风角度推进木筏' },
+  sail: { name: '船帆', short: '船帆', group: 'nav', uiCategory: 'nav', searchKeywords: ['帆', '航', '风', 'sail'], desc: '靠近交互调整 360° 受风角度推进木筏' },
   anchorThrow: { name: '抛投石锚', short: '石锚', group: 'nav', uiCategory: 'nav', searchKeywords: ['锚', '停', 'anchor'], desc: '放下锁定位置，起锚即消耗', blueprint: 'anchorThrow' },
   anchorStationary: { name: '固定锚', short: '固锚', group: 'nav', uiCategory: 'nav', searchKeywords: ['锚', '停', 'anchor'], desc: '可反复升降锁定木筏', blueprint: 'anchorStationary' },
   anchorAdv: { name: '高级固定锚', short: '高锚', group: 'nav', uiCategory: 'nav', searchKeywords: ['锚', '停', '电', 'anchor'], desc: '支持引擎联动自动升降', blueprint: 'anchorAdv', needsPower: true },
@@ -71,7 +71,7 @@ export const STATION_META: Record<StationKind, StationMetaEntry> = {
   // 2F Building & Architecture
   wallWood: { name: '木墙', short: '木墙', group: 'build', uiCategory: 'storage', searchKeywords: ['墙', '楼', 'wall'], desc: '遮蔽与二层支撑墙体', isWall: true },
   wallWindow: { name: '带窗木墙', short: '窗墙', group: 'build', uiCategory: 'storage', searchKeywords: ['窗', '墙', 'window'], desc: '采光与观景墙体', isWall: true },
-  wallDoor: { name: '木门', short: '木门', group: 'build', uiCategory: 'storage', searchKeywords: ['门', '墙', 'door'], desc: '按 E 开关门', isWall: true, walkable: true },
+  wallDoor: { name: '木门', short: '木门', group: 'build', uiCategory: 'storage', searchKeywords: ['门', '墙', 'door'], desc: '靠近交互开关门', isWall: true, walkable: true },
   pillar: { name: '立柱', short: '立柱', group: 'build', uiCategory: 'storage', searchKeywords: ['柱', '支撑', 'pillar'], desc: '支撑 2F 楼板的木立柱' },
   stairs: { name: '楼梯', short: '楼梯', group: 'build', uiCategory: 'storage', searchKeywords: ['梯', '楼', 'stairs'], desc: '上下往返 1F / 2F 楼层', walkable: true },
   ziplinePost: { name: '滑索柱', short: '滑索', group: 'build', uiCategory: 'storage', searchKeywords: ['滑', '索', 'zipline'], desc: '2F 跨区域高速滑索', blueprint: 'ziplineTool', floorReq: 1 },

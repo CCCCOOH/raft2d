@@ -303,6 +303,8 @@ export function renderGuideEntries(container: HTMLDivElement, snapshot: GameSnap
   const kDemolish = keybindings.getLabel('demolish');
   const kRot = keybindings.getLabel('rotateBuild');
   const kEat = keybindings.getLabel('eatFood');
+  const kCamL = keybindings.getLabel('rotateCamLeft');
+  const kCamR = keybindings.getLabel('rotateCamRight');
 
   const steps: Array<{ icon: ItemId; title: string; body: string[]; meta?: string }> = [
     {
@@ -347,7 +349,7 @@ export function renderGuideEntries(container: HTMLDivElement, snapshot: GameSnap
       title: '5. 死亡复活与常用快捷键',
       body: [
         `单人倒地后会在 ${SURVIVAL_CONFIG.RESPAWN_COUNTDOWN_SECONDS} 秒后于木筏安全地块自动复活（期间队友可按 [${kInteract}] 救援）；全队团灭后 ${SURVIVAL_CONFIG.WIPE_RESPAWN_COUNTDOWN_SECONDS} 秒集体复活，绝不删档或重置木筏。`,
-        `常用按键：WASD 移动 · 鼠标左键使用工具或钩索 · [${kInteract}] 交互/拾取/救援 · [${kEat}] 快捷进食 · [${kInv}] 背包 · [${kCraft}] 制作与图鉴 · [${kBuild}] 扩建地基 · [${kDemolish}] 拆除 · [${kRot}] 旋转 · 数字键 1-0 切换快捷栏。`,
+        `常用按键：WASD 移动 · 鼠标左键使用工具或钩索 · [${kCamL}]/[${kCamR}] 旋转视角 · [${kInteract}] 使用/交互/拾取/救援 · [${kEat}] 快捷进食 · [${kInv}] 背包 · [${kCraft}] 制作与图鉴 · [${kBuild}] 扩建地基 · [${kDemolish}] 拆除 · [${kRot}] 旋转 · 数字键 1-0 切换快捷栏。`,
         '可在右上角调试菜单（需 OP/房主权限）使用「建造不消耗材料」等辅助开关测试建筑与配方。',
       ],
       meta: `当前难度：${diffCfg.label} · 复活保护无敌窗口 ${SURVIVAL_CONFIG.RESPAWN_INVULN_SECONDS} 秒 · 复活后恢复至 ${SURVIVAL_CONFIG.RESPAWN_HP} HP`,

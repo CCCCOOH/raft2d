@@ -73,6 +73,21 @@ test('Debug simulator commands: spawn/clear sharks, time/weather/wind, and lockV
   assert.equal(sim.extraSharks.length, 0);
   assert.equal(sim.shark.phase, 'dead');
 
+  // One-click unlock all items/blueprints (research + story blueprints)
+  const invBefore = JSON.stringify(p.inventory);
+  const unlockRes = sim.handleDebugCommand('p1', { kind: 'unlockAllItems' });
+  assert.equal(unlockRes.ok, true);
+  for (const id of ['rope', 'scrap', 'titaniumIngot', 'circuit', 'trashCube'] as const) {
+    assert.equal(sim.researched.has(id), true, `research ${id} must be unlocked`);
+  }
+  for (const bp of ['net', 'receiver', 'engine', 'batteryAdv', 'hookTitanium'] as const) {
+    assert.equal(sim.unlockedBlueprints.has(bp), true, `blueprint ${bp} must be unlocked`);
+  }
+  // Unlocking must not inject free materials into the inventory
+  assert.equal(JSON.stringify(p.inventory), invBefore);
+  // Idempotent re-run
+  assert.equal(sim.handleDebugCommand('p1', { kind: 'unlockAllItems' }).ok, true);
+
   const dayBefore = sim.clock.day;
   assert.equal(sim.handleDebugCommand('p1', { kind: 'setTimeOfDay', timeOfDay: 0.92 }).ok, true);
   assert.equal(sim.clock.phase, 'night');
@@ -134,6 +149,25 @@ test('Server OP guard: room host is authorized, non-host guest is denied with DE
       5000
     );
     assert.match(hostChat.type === 'chat' ? hostChat.message.text : '', /锁饥饿/);
+
+    // Host unlock-all must be recognized by the server (never '未知调试指令') and broadcast to delta
+    hostQ.send({ type: 'debug', command: { kind: 'unlockAllItems' } });
+    const unlockChat = await hostQ.next(
+      (m) =>
+        m.type === 'chat' &&
+        m.message.system === true &&
+        m.message.senderName === '调试' &&
+        /解锁全部物品/.test(m.message.text),
+      5000
+    );
+    assert.match(unlockChat.type === 'chat' ? unlockChat.message.text : '', /已一键解锁全部物品\/蓝图/);
+    const unlockState = await hostQ.next(
+      (m) =>
+        (m.type === 'delta' && Array.isArray(m.delta.researched) && m.delta.researched.includes('rope')) ||
+        (m.type === 'state' && m.state.researched.includes('rope')),
+      5000
+    );
+    assert.ok(unlockState.type === 'delta' || unlockState.type === 'state');
   } finally {
     for (const ws of sockets) ws.close();
     await srv.close();

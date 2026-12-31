@@ -4,7 +4,6 @@ import {
   COOKING_RECIPES,
   COSTS,
   DIFFICULTY_CONFIGS,
-  DIFFICULTY_ORDER,
   ITEMS,
   STATION_META,
   STORY_CHAPTERS,
@@ -19,7 +18,6 @@ import type {
   BuildMode,
   CloudSaveStatus,
   CookingRecipeId,
-  DifficultyId,
   EquipSlot,
   GameSnapshot,
   ItemId,
@@ -28,9 +26,10 @@ import type {
   StationKind,
 } from '../../shared/types';
 import type { GameNetwork } from '../network';
-import { getItemIconCanvas, renderStationBuffer } from '../sprites';
+import { getItemIconCanvas, getUiIconCanvas, renderStationBuffer, type IconKind } from '../sprites';
 import { formatClockHHMM } from './navigationOverlays';
 import { drawRadarScope, RadarHudWidget } from './radarScope';
+import { keybindings } from '../../shared/keybindings';
 
 const EQUIP_LABELS: Record<EquipSlot, string> = {
   head: '头部',
@@ -79,6 +78,18 @@ function getStationThumb(kind: StationKind): HTMLCanvasElement {
   return copy;
 }
 
+function cloneUiIcon(kind: IconKind, size = 32): HTMLCanvasElement {
+  const src = getUiIconCanvas(kind);
+  const c = document.createElement('canvas');
+  c.width = src.width;
+  c.height = src.height;
+  c.style.cssText = `width:${size}px;height:${size}px;image-rendering:pixelated;flex-shrink:0;`;
+  const ctx = c.getContext('2d')!;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(src, 0, 0);
+  return c;
+}
+
 function cloneItemIcon(itemId: ItemId, size = 24): HTMLCanvasElement {
   const src = getItemIconCanvas(itemId);
   const c = document.createElement('canvas');
@@ -110,7 +121,6 @@ export interface ExtendedPanelsCallbacks {
 export class ExtendedUIPanels {
   private net: GameNetwork;
   private cb: ExtendedPanelsCallbacks;
-  private selectedDifficulty: DifficultyId = 'normal';
   private notebookOpen = false;
   private buildDrawerOpen = false;
   private receiverLocalOpen = false;
@@ -128,12 +138,10 @@ export class ExtendedUIPanels {
   private lastOxyVisible = false;
   private modalOverlay: HTMLDivElement;
   private modalContent: HTMLDivElement;
-  private lobbyExtEl: HTMLDivElement;
   private victoryBanner: HTMLDivElement;
 
   private lastStripHash = '';
   private lastModalHash = '';
-  private lastLobbyHash = '';
   private lastVictory = false;
   private buildGroupFilter: 'all' | 'survival' | 'nav' | 'build' | 'farm' | 'power' | 'story' = 'all';
 
@@ -188,16 +196,7 @@ export class ExtendedUIPanels {
     });
     document.body.appendChild(this.modalOverlay);
 
-    // 4. Lobby Extension Bar (5 Difficulties + Save Import)
-    this.lobbyExtEl = document.createElement('div');
-    this.lobbyExtEl.id = 'raft-lobby-ext';
-    this.lobbyExtEl.style.cssText =
-      'position:fixed;bottom:18px;left:50%;transform:translateX(-50%);z-index:55;' +
-      'display:none;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px;padding:8px 12px;' +
-      'background:rgba(28,24,20,0.92);border:2px solid #151210;border-radius:8px;color:#e6deca;font-size:12px;';
-    document.body.appendChild(this.lobbyExtEl);
-
-    // 5. Victory Banner (continue sailing freely!)
+    // 4. Victory Banner (continue sailing freely!)
     this.victoryBanner = document.createElement('div');
     this.victoryBanner.style.cssText =
       'position:fixed;top:96px;left:50%;transform:translateX(-50%);z-index:45;display:none;' +
@@ -212,10 +211,6 @@ export class ExtendedUIPanels {
       this.buildDrawerOpen = false;
       this.lastModalHash = '';
     });
-  }
-
-  getSelectedDifficulty(): DifficultyId {
-    return this.selectedDifficulty;
   }
 
   isAnyOpen(snap: GameSnapshot | null, myId: string | null): boolean {
@@ -253,9 +248,9 @@ export class ExtendedUIPanels {
   }
 
   /** Lightweight ~15fps canvas tick for the 2D radar sweep without touching DOM nodes. */
-  tickRadar(snap: GameSnapshot | null, inLobby: boolean): void {
-    this.miniRadar.update(snap, inLobby);
-    if (!snap || inLobby || !this.receiverCanvas || this.modalOverlay.style.display === 'none') {
+  tickRadar(snap: GameSnapshot | null): void {
+    this.miniRadar.update(snap, false);
+    if (!snap || !this.receiverCanvas || this.modalOverlay.style.display === 'none') {
       return;
     }
     const now = performance.now();
@@ -290,57 +285,23 @@ export class ExtendedUIPanels {
     }
   }
 
-  update(snap: GameSnapshot, myId: string | null, inLobby: boolean, hideLobbyBar = false): void {
+  update(snap: GameSnapshot, myId: string | null): void {
     const me = myId ? snap.players.find((p) => p.id === myId) : undefined;
 
-    // Lobby bar (5 Difficulties)
-    this.lobbyExtEl.style.display = inLobby && !hideLobbyBar ? 'flex' : 'none';
-    if (inLobby && !hideLobbyBar) {
-      this.selectedDifficulty = snap.difficulty;
-      const lh = `${snap.difficulty}`;
-      if (lh !== this.lastLobbyHash) {
-        this.lastLobbyHash = lh;
-        this.lobbyExtEl.innerHTML = '';
-        const lbl = document.createElement('span');
-        lbl.textContent = '难度:';
-        lbl.style.color = '#c2b69e';
-        this.lobbyExtEl.appendChild(lbl);
-        for (const d of DIFFICULTY_ORDER) {
-          const cfg = DIFFICULTY_CONFIGS[d];
-          const btn = document.createElement('button');
-          btn.textContent = cfg.label;
-          btn.title = cfg.desc;
-          btn.style.cssText =
-            `padding:3px 9px;border:2px solid #151210;border-radius:4px;cursor:pointer;font-size:12px;` +
-            (this.selectedDifficulty === d
-              ? 'background:#c49a4c;color:#151210;font-weight:bold;'
-              : 'background:#3b342d;color:#e6deca;');
-          btn.onclick = () => {
-            this.selectedDifficulty = d;
-            this.net.send({ type: 'setDifficulty', difficulty: d });
-            this.lastLobbyHash = '';
-          };
-          this.lobbyExtEl.appendChild(btn);
-        }
-      }
-    }
-
     // Telemetry strip (text-only update, zero button recreation!)
-    this.stripEl.style.display = inLobby ? 'none' : 'flex';
-    if (!inLobby) {
-      const wName = WEATHER_CONFIG[snap.clock.weather].name;
-      const windDeg = Math.round(((snap.nav.windAngle * 180) / Math.PI + 360) % 360);
-      const speedTxt = snap.nav.anchored ? '已下锚' : `${snap.nav.raftSpeed.toFixed(1)}m/s`;
-      const sh = `${snap.clock.day}|${snap.clock.phase}|${wName}|${windDeg}|${speedTxt}|${snap.difficulty}|${me?.floor ?? 0}`;
-      if (sh !== this.lastStripHash) {
-        this.lastStripHash = sh;
-        this.stripInfoEl.textContent =
-          `第${snap.clock.day}天 · ${wName} · 风${windDeg}° · ${speedTxt} · ${DIFFICULTY_CONFIGS[snap.difficulty].label} · ${(me?.floor ?? 0) === 1 ? '2F' : '1F'}`;
-      }
+    this.stripEl.style.display = 'flex';
+    const wName = WEATHER_CONFIG[snap.clock.weather].name;
+    const windDeg = Math.round(((snap.nav.windAngle * 180) / Math.PI + 360) % 360);
+    const speedTxt = snap.nav.anchored ? '已下锚' : `${snap.nav.raftSpeed.toFixed(1)}m/s`;
+    const sh = `${snap.clock.day}|${snap.clock.phase}|${wName}|${windDeg}|${speedTxt}|${snap.difficulty}|${me?.floor ?? 0}`;
+    if (sh !== this.lastStripHash) {
+      this.lastStripHash = sh;
+      this.stripInfoEl.textContent =
+        `第${snap.clock.day}天 · ${wName} · 风${windDeg}° · ${speedTxt} · ${DIFFICULTY_CONFIGS[snap.difficulty].label} · ${(me?.floor ?? 0) === 1 ? '2F' : '1F'}`;
     }
 
     // Oxygen bar (dirty-checked DOM writes)
-    const showOxy = Boolean(!inLobby && me && (me.diving || me.oxygen < me.maxOxygen - 0.5));
+    const showOxy = Boolean(me && (me.diving || me.oxygen < me.maxOxygen - 0.5));
     if (showOxy !== this.lastOxyVisible) {
       this.lastOxyVisible = showOxy;
       this.oxyWrap.style.display = showOxy ? 'flex' : 'none';
@@ -356,7 +317,7 @@ export class ExtendedUIPanels {
     }
 
     // Victory banner
-    const showVic = !inLobby && snap.story.victoryAchieved;
+    const showVic = snap.story.victoryAchieved;
     if (showVic !== this.lastVictory) {
       this.lastVictory = showVic;
       this.victoryBanner.style.display = showVic ? 'block' : 'none';
@@ -374,7 +335,7 @@ export class ExtendedUIPanels {
           ? 'receiver'
           : me?.openPanel ?? 'none';
 
-    if (inLobby || panel === 'none') {
+    if (panel === 'none') {
       this.modalOverlay.style.display = 'none';
       this.receiverCanvas = null;
       return;
@@ -533,11 +494,11 @@ export class ExtendedUIPanels {
       this.modalContent.appendChild(paintRow);
     }
 
-    const specialModes: Array<[BuildMode, string, string, ResourceCost | null]> = [
+    const specialModes: Array<['tile' | 'triangleTile' | 'armor' | 'elevatedTile', string, string, ResourceCost | null]> = [
       ['tile', '方形地基', '1F 主甲板扩展', COSTS.tile],
-      ['triangleTile', '三角地基', '1F 自由斜边扩展', COSTS.triangleTile],
+      ['triangleTile', '三角地基', '1F 自由斜边扩展（R 旋转朝向）', COSTS.triangleTile],
       ['armor', '防鲨加固镶边', '使外圈地基免疫鲨鱼啃咬', COSTS.armor],
-      ['elevatedTile', '2F 二层楼板', '需立柱/墙体/楼梯或相邻楼板支撑', COSTS.elevatedTile],
+      ['elevatedTile', '2F 二层楼板', '需正下方 1F 立柱/墙体/楼梯支撑，不可悬空', COSTS.elevatedTile],
     ];
 
     const grid = document.createElement('div');
@@ -549,6 +510,7 @@ export class ExtendedUIPanels {
         const card = document.createElement('button');
         card.style.cssText =
           `display:flex;align-items:flex-start;gap:8px;text-align:left;padding:8px;background:${canBuild ? '#3a352c' : '#2b2520'};border:2px solid #151210;border-radius:6px;color:#e6deca;cursor:pointer;opacity:${canBuild ? 1 : 0.72};`;
+        card.appendChild(cloneUiIcon(mode));
         const info = document.createElement('div');
         info.style.flex = '1';
         info.innerHTML = `<div style="font-weight:bold;color:#f0cf7d;">${label}</div><div style="font-size:11px;color:#c2b69e;">${desc}${canBuild ? '' : ' · <span style="color:#7cd8ff;">可先放蓝图</span>'}</div>`;
@@ -556,7 +518,7 @@ export class ExtendedUIPanels {
         card.appendChild(info);
         card.onclick = () => {
           if (!canBuild) {
-            this.cb.onToast?.(`材料不足 · 已进入「${label}」蓝图规划模式（R 旋转，靠近按 E 补料）`, 'info');
+            this.cb.onToast?.(`材料不足 · 已进入「${label}」蓝图规划模式（${keybindings.getLabel('rotateBuild')} 旋转，靠近按 ${keybindings.getLabel('interact')} 补料）`, 'info');
           }
           this.cb.onPickBuildMode(mode);
           this.closeAll();
@@ -600,7 +562,7 @@ export class ExtendedUIPanels {
           return;
         }
         if (deficits.length > 0) {
-          this.cb.onToast?.(`材料不足 · 已进入「${meta.name}」蓝图规划模式（R 旋转，靠近按 E 补料）`, 'info');
+          this.cb.onToast?.(`材料不足 · 已进入「${meta.name}」蓝图规划模式（${keybindings.getLabel('rotateBuild')} 旋转，靠近按 ${keybindings.getLabel('interact')} 补料）`, 'info');
         }
         this.cb.onPickBuildMode(stKey);
         this.closeAll();
@@ -919,7 +881,6 @@ export class ExtendedUIPanels {
     this.stripEl.style.display = 'none';
     this.oxyWrap.style.display = 'none';
     this.modalOverlay.style.display = 'none';
-    this.lobbyExtEl.style.display = 'none';
     this.victoryBanner.style.display = 'none';
     this.miniRadar.update(null, true);
     this.lastOxyVisible = false;
@@ -932,7 +893,6 @@ export class ExtendedUIPanels {
     this.stripEl.remove();
     this.oxyWrap.remove();
     this.modalOverlay.remove();
-    this.lobbyExtEl.remove();
     this.victoryBanner.remove();
   }
 }
