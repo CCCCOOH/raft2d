@@ -50,19 +50,12 @@ export class AtmosphereOverlay {
     const ctx = this.ctx;
     if (!ctx) return;
 
-    const tod = snap.clock.timeOfDay;
-    let nightAlpha = 0;
-    if (tod < 0.2 || tod > 0.85) nightAlpha = 0.42;
-    else if (tod < 0.28) nightAlpha = ((0.28 - tod) / 0.08) * 0.42;
-    else if (tod > 0.72) nightAlpha = ((tod - 0.72) / 0.13) * 0.42;
-
-    const hasNight = nightAlpha > 0.01;
     const hasDive = Boolean(me?.diving);
     const hasRain = snap.clock.rainIntensity > 0.05;
     const hasFog = snap.clock.fogIntensity > 0.05;
 
-    // Fast path: clear daytime -> skip full-screen 2D canvas repaint completely!
-    if (!hasNight && !hasDive && !hasRain && !hasFog) {
+    // Fast path: clear daytime with no weather/dive -> skip full-screen 2D canvas repaint completely!
+    if (!hasDive && !hasRain && !hasFog) {
       if (this.canvasDirty) {
         ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
         this.canvasDirty = false;
@@ -75,34 +68,33 @@ export class AtmosphereOverlay {
     ctx.clearRect(0, 0, w, h);
     this.canvasDirty = true;
 
-    // 1. Day/Night gentle dusk/night ink wash
-    if (hasNight) {
-      ctx.fillStyle = `rgba(14, 22, 32, ${nightAlpha.toFixed(3)})`;
-      ctx.fillRect(0, 0, w, h);
-
-      const hasLight =
-        Boolean(me?.equipment.head && (me.equipment.head.itemId === 'headlamp' || me.equipment.head.itemId === 'headlampAdv')) ||
-        Boolean(me && me.inventory[me.selectedHotbar]?.itemId === 'torch') ||
-        snap.tiles.some((t) => t.station === 'lantern' || t.station === 'fireplace');
-      if (hasLight) {
-        const g = ctx.createRadialGradient(w * 0.5, h * 0.48, 30, w * 0.5, h * 0.48, Math.min(w, h) * 0.36);
-        g.addColorStop(0, 'rgba(240, 200, 120, 0.22)');
-        g.addColorStop(1, 'rgba(240, 200, 120, 0)');
-        ctx.fillStyle = g;
-        ctx.fillRect(0, 0, w, h);
-      }
-    }
-
-    // 2. Underwater diving scattering filter
+    // 1. Underwater: depth scatter + pixel-hard caustic stripes (no screen-center dirty radial blob!)
     if (hasDive) {
-      const g = ctx.createRadialGradient(w * 0.5, h * 0.5, 40, w * 0.5, h * 0.5, Math.max(w, h) * 0.65);
-      g.addColorStop(0, 'rgba(30, 108, 122, 0.18)');
-      g.addColorStop(1, 'rgba(12, 46, 58, 0.48)');
-      ctx.fillStyle = g;
+      const depth = Math.max(0, Math.min(1, 1 - (me?.oxygen ?? 0) / Math.max(1, me?.maxOxygen ?? 100)));
+      ctx.fillStyle = `rgba(14, 64, 78, ${(0.22 + depth * 0.16).toFixed(3)})`;
       ctx.fillRect(0, 0, w, h);
+      // Horizontal depth bands (hard stepped scatter, no blur)
+      const bands = this.lowSpec ? 5 : 8;
+      for (let b = 0; b < bands; b++) {
+        const u = (b + 1) / bands;
+        ctx.fillStyle = `rgba(10, 42, 56, ${(0.06 + u * (0.12 + depth * 0.1)).toFixed(3)})`;
+        ctx.fillRect(0, Math.floor(h * (1 - u * 0.55)), w, Math.ceil(h * 0.14));
+      }
+      // Deterministic caustic stripes drifting with time
+      const t = snap.time;
+      const stripeW = this.lowSpec ? 14 : 10;
+      ctx.save();
+      for (let x = -40, i = 0; x < w + 40; x += stripeW, i++) {
+        const wave = Math.sin(x * 0.035 + t * 1.15) + Math.sin(x * 0.017 - t * 0.7);
+        const alpha = 0.05 + Math.max(0, wave) * 0.075;
+        const offset = Math.round(Math.sin(t * 0.9 + i * 0.7) * 10);
+        ctx.fillStyle = `rgba(150, 226, 224, ${alpha.toFixed(3)})`;
+        ctx.fillRect(x + offset, Math.floor(h * 0.12 + Math.sin(i * 1.3) * 12), 3, Math.floor(h * 0.78));
+      }
+      ctx.restore();
     }
 
-    // 3. Rain streaks (half count in low-spec mode)
+    // 2. Rain streaks (half count in low-spec mode)
     if (hasRain) {
       const count = this.lowSpec ? 28 : this.drops.length;
       ctx.strokeStyle = `rgba(182, 206, 214, ${(snap.clock.rainIntensity * 0.38).toFixed(3)})`;
@@ -122,10 +114,18 @@ export class AtmosphereOverlay {
       ctx.stroke();
     }
 
-    // 4. Sea fog veil
+    // 3. Sea fog: stepped pixel veil bands (no blurred center gradient)
     if (hasFog) {
-      ctx.fillStyle = `rgba(182, 198, 202, ${(snap.clock.fogIntensity * 0.18).toFixed(3)})`;
+      const fog = snap.clock.fogIntensity * 0.18;
+      ctx.fillStyle = `rgba(182, 198, 202, ${fog.toFixed(3)})`;
       ctx.fillRect(0, 0, w, h);
+      const bands = this.lowSpec ? 4 : 7;
+      const drift = Math.sin(snap.time * 0.35) * 0.04;
+      for (let b = 0; b < bands; b++) {
+        const y = Math.floor(((b / bands + drift) % 1) * h);
+        ctx.fillStyle = `rgba(206, 216, 214, ${(fog * 0.55).toFixed(3)})`;
+        ctx.fillRect(0, y, w, Math.max(2, Math.floor(h * 0.025)));
+      }
     }
   }
 

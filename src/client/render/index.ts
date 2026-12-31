@@ -2,6 +2,7 @@ import type * as THREE from 'three';
 import type { BuildMode, GameSnapshot, PlayerState } from '../../shared/types';
 import type { PredictedLocalState } from '../prediction';
 import { AtmosphereOverlay } from './atmosphere';
+import { LightingSystem } from './lighting';
 import { GameRenderer as CoreRenderer, type HoverInfo, type PerfStats } from './core';
 import { WorldRenderExtension } from './worldExtension';
 
@@ -16,6 +17,7 @@ export type { HoverInfo, PerfStats };
 export class GameRenderer extends CoreRenderer {
   private worldExt: WorldRenderExtension;
   private atmosphere: AtmosphereOverlay;
+  private lighting: LightingSystem;
 
   constructor(
     sceneCanvas: HTMLCanvasElement,
@@ -34,11 +36,13 @@ export class GameRenderer extends CoreRenderer {
       this.getSprites()
     );
     this.atmosphere = new AtmosphereOverlay();
+    this.lighting = new LightingSystem();
   }
 
   override setLowSpecMode(enabled: boolean): void {
     super.setLowSpecMode(enabled);
     this.atmosphere.setLowSpec(enabled);
+    this.lighting.setLowSpec(enabled);
   }
 
   protected override onBeforeWebGLRender(
@@ -85,11 +89,23 @@ export class GameRenderer extends CoreRenderer {
       buildRotation
     );
     this.atmosphere.render(snap, me, dt);
+    const lightMe =
+      me && predictedLocal
+        ? { ...me, x: predictedLocal.x, z: predictedLocal.z, floor: predictedLocal.floor }
+        : me;
+    const visible = snap.phase === 'playing' || snap.phase === 'lobby';
+    this.lighting.render(
+      snap,
+      lightMe,
+      (x, y, z) => this.worldToScreen(x, y, z),
+      visible
+    );
   }
 
   override dispose(): void {
     this.worldExt.dispose();
     this.atmosphere.dispose();
+    this.lighting.dispose();
     super.dispose();
   }
 }

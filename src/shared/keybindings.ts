@@ -31,6 +31,7 @@ export type KeyActionId =
   | 'demolish'
   | 'interact'
   | 'eatFood'
+  | 'dropItem'
   | 'cancelHook'
   | 'cancel'
   | 'settings'
@@ -67,6 +68,7 @@ export const KEY_ACTIONS: ReadonlyArray<KeyActionDef> = [
   // Actions & Panels
   { id: 'interact', label: '交互 / 开箱', group: 'actions', defaultKey: 'e' },
   { id: 'eatFood', label: '快捷进食', group: 'actions', defaultKey: 'f' },
+  { id: 'dropItem', label: '丢弃物品', group: 'actions', defaultKey: 'g' },
   { id: 'inventory', label: '背包与装备', group: 'actions', defaultKey: 'tab' },
   { id: 'handbook', label: '制作 / 研究', group: 'actions', defaultKey: 'c' },
   { id: 'notebook', label: '航海笔记本', group: 'actions', defaultKey: 't' },

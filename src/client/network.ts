@@ -1091,6 +1091,10 @@ export class GameNetwork {
     this.send({ type: 'action', action: 'invQuickTransfer', from, fromIndex });
   }
 
+  sendDropItem(slotIndex: number, qty?: number): void {
+    this.send({ type: 'action', action: 'dropItem', slotIndex, qty });
+  }
+
   sendCloseChest(): void {
     this.send({ type: 'action', action: 'closeChest' });
   }

@@ -261,16 +261,9 @@ const elevatedFloorTexCache = new Map<string, THREE.CanvasTexture>();
 
 export const ELEVATED_FLOOR_VARIANTS = 4;
 
-export function getElevatedFloorTexture(
-  seed: number,
-  variant = 0
-): THREE.CanvasTexture {
+export function renderElevatedFloorBuffer(seed: number, variant = 0): PixelBuffer {
   const v = ((Math.floor(variant) % ELEVATED_FLOOR_VARIANTS) + ELEVATED_FLOOR_VARIANTS) % ELEVATED_FLOOR_VARIANTS;
   const s = Math.abs(Math.floor(seed)) + v * 17;
-  const key = `elev_${s}_${v}`;
-  const cached = elevatedFloorTexCache.get(key);
-  if (cached) return cached;
-
   const S = 64;
   const buf = new PixelBuffer(S, S);
   const plankCount = 5;
@@ -343,7 +336,19 @@ export function getElevatedFloorTexture(
     buf.line(44, 10, 52, 18, PALETTE.woodHi, 1);
   }
 
-  const tex = buf.toTexture();
+  return buf;
+}
+
+export function getElevatedFloorTexture(
+  seed: number,
+  variant = 0
+): THREE.CanvasTexture {
+  const v = ((Math.floor(variant) % ELEVATED_FLOOR_VARIANTS) + ELEVATED_FLOOR_VARIANTS) % ELEVATED_FLOOR_VARIANTS;
+  const s = Math.abs(Math.floor(seed)) + v * 17;
+  const key = `elev_${s}_${v}`;
+  const cached = elevatedFloorTexCache.get(key);
+  if (cached) return cached;
+  const tex = renderElevatedFloorBuffer(seed, variant).toTexture();
   elevatedFloorTexCache.set(key, tex);
   return tex;
 }

@@ -5,6 +5,7 @@ import {
   localToOceanWorld,
   oceanWorldToLocal,
   tileKey,
+  tileToWorld,
 } from '../shared/constants.js';
 import {
   MAX_CLIENT_INPUT_DT,
@@ -14,16 +15,25 @@ import {
   type IslandCollider,
 } from '../shared/systems/collision.js';
 import type {
+  ContainerSlot,
   FloorLevel,
   GameSnapshot,
   HookPhase,
   HookState,
+  ItemId,
   NavigationState,
   PlayerState,
   SurfaceZone,
   TileState,
 } from '../shared/types.js';
 import type { NetTelemetryRecorder } from './telemetry.js';
+
+export interface PendingDropState {
+  itemId: ItemId;
+  lastServerQty: number;
+  pendingQty: number;
+  issuedAt: number;
+}
 
 export interface PendingInput {
   seq: number;
@@ -65,6 +75,37 @@ export const HARD_SNAP_ERR_PX = 48.0;
 const IGNORE_ERR_METERS = IGNORE_ERR_PX / PX_PER_METER;
 const HARD_SNAP_METERS = HARD_SNAP_ERR_PX / PX_PER_METER;
 const STOP_LOCK_GRACE_MS = 420;
+
+export const SAIL_STEP_RAD = Math.PI / 4;
+export const SAIL_OPTIMISTIC_TTL_MS = 2400;
+
+export function normalizeAngleRad(angle: number): number {
+  const twoPi = Math.PI * 2;
+  return ((angle % twoPi) + twoPi) % twoPi;
+}
+
+/** Shortest signed angular delta from `from` to `to` in [-PI, PI] (handles 315° -> 0° wrapping). */
+export function shortestAngleDelta(from: number, to: number): number {
+  let d = (to - from) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+export function dampAngleRad(from: number, to: number, dt: number, rate = 18): number {
+  const delta = shortestAngleDelta(from, to);
+  const blend = 1 - Math.exp(-Math.max(0, dt) * rate);
+  return normalizeAngleRad(from + delta * blend);
+}
+
+interface SailOptimisticState {
+  key: string;
+  lastAuthRot: number;
+  lastAuthToggle: boolean;
+  pendingRotSteps: number;
+  pendingToggle: boolean | null;
+  issuedAt: number;
+}
 const SURFACE_DEBOUNCE_MS = 180;
 const DIVE_TOGGLE_GRACE_MS = 280;
 
@@ -135,6 +176,11 @@ export class LocalPlayerPredictor {
   // Optional toggleable telemetry recorder
   private telemetry: NetTelemetryRecorder | null = null;
 
+  // Optimistic inventory drop feedback (deduct immediately, reconcile when authoritative snapshot catches up)
+  private pendingDrops = new Map<number, PendingDropState>();
+  // Optimistic sail orientation / furl state (client-side +45° per E; authoritative reconciliation with shortest path)
+  private sailOverrides = new Map<string, SailOptimisticState>();
+
   // Local immediate action prediction (spear swing, hook charge/throw)
   private localSpearSwing = 0;
   private localSpearCooldown = 0;
@@ -194,6 +240,244 @@ export class LocalPlayerPredictor {
     this.localSpearCooldown = 0;
     this.localHookActive = false;
     this.localHookPhase = 'idle';
+    this.pendingDrops.clear();
+    this.sailOverrides.clear();
+  }
+
+  hasPendingDrops(): boolean {
+    return this.pendingDrops.size > 0;
+  }
+
+  hasDisplayOverrides(): boolean {
+    return this.pendingDrops.size > 0 || this.sailOverrides.size > 0;
+  }
+
+  /**
+   * Record an optimistic item drop from a hotbar/backpack slot.
+   * Returns the actual quantity deducted locally (respecting previous unacked drops on the same slot).
+   */
+  queueLocalDrop(
+    serverMe: PlayerState,
+    slotIndex: number,
+    requestedQty: number | 'all',
+    nowMs = performance.now()
+  ): { qty: number; itemId: ItemId } | null {
+    const slot = serverMe.inventory[slotIndex];
+    if (!slot || slot.qty <= 0) return null;
+    const existing = this.pendingDrops.get(slotIndex);
+    let state: PendingDropState;
+    if (existing && existing.itemId === slot.itemId) {
+      state = existing;
+    } else {
+      state = {
+        itemId: slot.itemId,
+        lastServerQty: slot.qty,
+        pendingQty: 0,
+        issuedAt: nowMs,
+      };
+      this.pendingDrops.set(slotIndex, state);
+    }
+    const available = Math.max(0, slot.qty - state.pendingQty);
+    if (available <= 0) return null;
+    const qty = requestedQty === 'all' ? available : Math.min(Math.max(1, Math.floor(requestedQty)), available);
+    if (qty <= 0) return null;
+    state.pendingQty += qty;
+    state.issuedAt = nowMs;
+    return { qty, itemId: slot.itemId };
+  }
+
+  private reconcilePendingDrops(serverMe: PlayerState, nowMs: number): void {
+    if (this.pendingDrops.size === 0) return;
+    for (const [slotIndex, state] of this.pendingDrops.entries()) {
+      if (nowMs - state.issuedAt > 2600) {
+        this.pendingDrops.delete(slotIndex);
+        continue;
+      }
+      const slot = serverMe.inventory[slotIndex];
+      if (!slot || slot.itemId !== state.itemId || slot.qty <= 0) {
+        this.pendingDrops.delete(slotIndex);
+        continue;
+      }
+      if (slot.qty < state.lastServerQty) {
+        const acked = state.lastServerQty - slot.qty;
+        state.pendingQty = Math.max(0, state.pendingQty - acked);
+        state.lastServerQty = slot.qty;
+      } else if (slot.qty > state.lastServerQty) {
+        // Server refilled/changed the stack (e.g. craft/swap): trust authority.
+        state.lastServerQty = slot.qty;
+      }
+      if (state.pendingQty <= 0) {
+        this.pendingDrops.delete(slotIndex);
+      }
+    }
+  }
+
+  private getPreviewInventory(me: PlayerState): ContainerSlot[] {
+    if (this.pendingDrops.size === 0) return me.inventory;
+    const inv = me.inventory.map((s) => (s ? { ...s } : null));
+    for (const [slotIndex, state] of this.pendingDrops.entries()) {
+      const slot = inv[slotIndex];
+      if (!slot || slot.itemId !== state.itemId) continue;
+      const qty = slot.qty - state.pendingQty;
+      inv[slotIndex] = qty > 0 ? { ...slot, qty } : null;
+    }
+    return inv;
+  }
+
+  /** Add an optimistic +45° / unfold step on the nearest sail within interact range. */
+  optimisticSailInteract(
+    snapshot: GameSnapshot,
+    me: PlayerState,
+    nowMs = performance.now()
+  ): boolean {
+    let best: TileState | null = null;
+    let bestD = 2.6;
+    for (let i = 0; i < snapshot.tiles.length; i++) {
+      const t = snapshot.tiles[i];
+      if (!t.station) continue;
+      const wc = tileToWorld(t.gx, t.gz);
+      const d = Math.hypot(wc.x - me.x, wc.z - me.z);
+      if (d < bestD) {
+        bestD = d;
+        best = t;
+      }
+    }
+    if (!best || best.station !== 'sail') return false;
+    const key = tileKey(best.gx, best.gz, best.floor);
+    let state = this.sailOverrides.get(key);
+    if (!state) {
+      state = {
+        key,
+        lastAuthRot: normalizeAngleRad(best.stationRotation),
+        lastAuthToggle: best.stationToggle,
+        pendingRotSteps: 0,
+        pendingToggle: null,
+        issuedAt: nowMs,
+      };
+      this.sailOverrides.set(key, state);
+    }
+    const curToggle = state.pendingToggle !== null ? state.pendingToggle : state.lastAuthToggle;
+    if (!curToggle) {
+      state.pendingToggle = true;
+    } else {
+      state.pendingRotSteps += 1;
+    }
+    state.issuedAt = nowMs;
+    return true;
+  }
+
+  /** Optimistically furl the nearest active sail within Shift+E range. */
+  optimisticFoldSail(snapshot: GameSnapshot, me: PlayerState, nowMs = performance.now()): boolean {
+    let best: TileState | null = null;
+    let bestD = 3.0;
+    for (let i = 0; i < snapshot.tiles.length; i++) {
+      const t = snapshot.tiles[i];
+      if (t.station !== 'sail' || !t.stationToggle) continue;
+      const wc = tileToWorld(t.gx, t.gz);
+      const d = Math.hypot(wc.x - me.x, wc.z - me.z);
+      if (d <= bestD) {
+        bestD = d;
+        best = t;
+      }
+    }
+    if (!best) return false;
+    const key = tileKey(best.gx, best.gz, best.floor);
+    let state = this.sailOverrides.get(key);
+    if (!state) {
+      state = {
+        key,
+        lastAuthRot: normalizeAngleRad(best.stationRotation),
+        lastAuthToggle: best.stationToggle,
+        pendingRotSteps: 0,
+        pendingToggle: null,
+        issuedAt: nowMs,
+      };
+      this.sailOverrides.set(key, state);
+    }
+    state.pendingToggle = false;
+    state.issuedAt = nowMs;
+    return true;
+  }
+
+  private getSailOptimisticTransform(state: SailOptimisticState): { rotation: number; toggle: boolean } {
+    return {
+      rotation: normalizeAngleRad(state.lastAuthRot + state.pendingRotSteps * SAIL_STEP_RAD),
+      toggle: state.pendingToggle !== null ? state.pendingToggle : state.lastAuthToggle,
+    };
+  }
+
+  getOptimisticSailState(key: string): { rotation: number; toggle: boolean } | null {
+    const state = this.sailOverrides.get(key);
+    if (!state) return null;
+    return this.getSailOptimisticTransform(state);
+  }
+
+  private reconcileSailOverrides(
+    snapshot: GameSnapshot,
+    headingJumped: boolean,
+    nowMs: number
+  ): void {
+    if (this.sailOverrides.size === 0) return;
+    for (const [key, state] of this.sailOverrides.entries()) {
+      if (headingJumped || nowMs - state.issuedAt > SAIL_OPTIMISTIC_TTL_MS) {
+        this.sailOverrides.delete(key);
+        continue;
+      }
+      const tile = snapshot.tiles.find((t) => tileKey(t.gx, t.gz, t.floor) === key);
+      if (!tile || tile.station !== 'sail') {
+        this.sailOverrides.delete(key);
+        continue;
+      }
+      if (tile.stationToggle !== state.lastAuthToggle) {
+        state.lastAuthToggle = tile.stationToggle;
+        if (state.pendingToggle === tile.stationToggle) state.pendingToggle = null;
+      }
+      const authRot = normalizeAngleRad(tile.stationRotation);
+      const delta = shortestAngleDelta(state.lastAuthRot, authRot);
+      if (Math.abs(delta) > 0.01) {
+        if (state.pendingRotSteps > 0) {
+          const steps = Math.round(delta / SAIL_STEP_RAD);
+          if (steps > 0) state.pendingRotSteps = Math.max(0, state.pendingRotSteps - steps);
+          else state.pendingRotSteps = 0;
+        }
+        state.lastAuthRot = authRot;
+      }
+      if (state.pendingRotSteps === 0 && state.pendingToggle === null) {
+        this.sailOverrides.delete(key);
+      }
+    }
+  }
+
+  /** Shallow snapshot copy with optimistic drop + sail overlays applied for render/UI feedback. */
+  applyInventoryPreview(snapshot: GameSnapshot, localPlayerId: string): GameSnapshot {
+    const hasDrops = this.pendingDrops.size > 0;
+    const hasSails = this.sailOverrides.size > 0;
+    if (!hasDrops && !hasSails) return snapshot;
+    let changed = false;
+    let players = snapshot.players;
+    if (hasDrops) {
+      players = snapshot.players.map((p) => {
+        if (p.id !== localPlayerId) return p;
+        changed = true;
+        return { ...p, inventory: this.getPreviewInventory(p) };
+      });
+    }
+    let tiles = snapshot.tiles;
+    if (hasSails) {
+      let tilesChanged = false;
+      tiles = snapshot.tiles.map((t) => {
+        if (t.station !== 'sail') return t;
+        const st = this.sailOverrides.get(tileKey(t.gx, t.gz, t.floor));
+        if (!st) return t;
+        const next = this.getSailOptimisticTransform(st);
+        tilesChanged = true;
+        return { ...t, stationToggle: next.toggle, stationRotation: next.rotation };
+      });
+      if (tilesChanged) changed = true;
+      else tiles = snapshot.tiles;
+    }
+    if (!changed) return snapshot;
+    return { ...snapshot, players, tiles };
   }
 
   private ensureTileMap(tiles: TileState[]): Map<string, TileState> {
@@ -482,6 +766,7 @@ export class LocalPlayerPredictor {
     if (snapshot.tick > this.lastReconciledTick) {
       this.lastReconciledTick = snapshot.tick;
       const headingJumped = Math.abs(snapshot.nav.raftHeading - this.lastRaftHeading) > 0.1;
+      this.reconcileSailOverrides(snapshot, headingJumped, nowMs);
       const raftWarped =
         Math.hypot(snapshot.nav.raftX - this.lastRaftX, snapshot.nav.raftZ - this.lastRaftZ) > 12;
       this.lastRaftHeading = snapshot.nav.raftHeading;
@@ -689,6 +974,8 @@ export class LocalPlayerPredictor {
         }
       }
     }
+
+    this.reconcilePendingDrops(serverMe, nowMs);
 
     // 3. Frame-level local simulation (60fps) in the active coordinate frame
     let frameMoved = false;

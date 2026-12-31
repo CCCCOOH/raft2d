@@ -13,6 +13,7 @@ export interface StationVisualState {
   isTree?: boolean;
   filled?: boolean; // net / tank / battery indicator
   rotation?: number; // radians (sail direction etc.)
+  wallFace?: 0 | 1 | 2 | 3; // 0=front, 1=right side, 2=back, 3=left side
 }
 
 export type StationDrawer = (b: PixelBuffer, s: StationVisualState) => void;
@@ -86,6 +87,89 @@ function drawPlotStation(b: PixelBuffer, s: StationVisualState, w: number, treeP
       }
     }
   }
+}
+
+type WallSpriteKind = 'wallWood' | 'wallWindow' | 'wallDoor';
+
+/**
+ * Four-direction wall sprite family: 0=front, 1=right side, 2=back, 3=left side.
+ * Front carries door/window detail, back shows structural cross-bracing, sides show thick timber profile.
+ */
+function drawWallFamily(b: PixelBuffer, kind: WallSpriteKind, s: StationVisualState): void {
+  const face = s.wallFace ?? 0;
+  if (face === 1 || face === 3) {
+    // Narrow side profile timber with end-grain cap and shaded edge
+    woodPlanks(b, 11, 3, 14, 34, 6);
+    const shade = face === 3 ? PALETTE.woodDark : PALETTE.woodMid;
+    b.rect(11, 3, 3, 34, shade);
+    b.line(25, 4, 25, 36, PALETTE.woodDark, 1);
+    b.rect(13, 3, 10, 2, PALETTE.woodHi);
+    b.rect(13, 35, 10, 2, PALETTE.woodDark);
+    return;
+  }
+
+  const isBack = face === 2;
+  // Timber base + plank panel
+  woodPlanks(b, 4, 3, 28, 34, 5);
+  // Outer structural frame posts + top/bottom rails
+  b.line(4, 3, 31, 3, PALETTE.woodHi, 2);
+  b.line(4, 36, 31, 36, PALETTE.woodDark, 2);
+  b.line(4, 3, 4, 36, PALETTE.woodLight, 2);
+  b.line(31, 3, 31, 36, PALETTE.woodDark, 2);
+
+  if (isBack) {
+    // Back face: exposed diagonal braces + studs (reads clearly as reverse side)
+    b.line(7, 7, 28, 33, PALETTE.woodDark, 2);
+    b.line(28, 7, 7, 33, PALETTE.woodDark, 2);
+    b.line(17, 4, 17, 36, PALETTE.woodMid, 1);
+    b.rect(14, 19, 6, 2, PALETTE.ironMid);
+    b.set(15, 20, PALETTE.nail);
+    b.set(18, 20, PALETTE.nail);
+    return;
+  }
+
+  if (kind === 'wallWindow') {
+    // Window opening + glass panes (light-transmitting pale sky tint)
+    b.rect(9, 10, 18, 16, PALETTE.woodDark);
+    b.rect(10, 11, 16, 14, PALETTE.oceanCrest);
+    b.rect(11, 12, 14, 12, PALETTE.waterLight, 215);
+    b.rect(12, 13, 5, 4, PALETTE.waterHi, 150);
+    b.line(18, 11, 18, 25, PALETTE.woodDark, 2);
+    b.line(10, 18, 26, 18, PALETTE.woodDark, 2);
+    b.line(12, 13, 15, 16, PALETTE.paperWhite, 1);
+    b.line(21, 21, 24, 24, PALETTE.paperWhite, 1);
+    // Sill shadow
+    b.line(9, 26, 27, 26, PALETTE.woodHi, 1);
+    return;
+  }
+
+  if (kind === 'wallDoor') {
+    if (s.toggle) {
+      // Open doorway with dark interior + door leaf edge hint
+      b.rect(9, 9, 18, 27, PALETTE.inkDeep);
+      b.rect(10, 10, 4, 26, PALETTE.woodDark);
+      b.line(26, 10, 26, 35, PALETTE.woodDark, 1);
+      b.rect(9, 9, 18, 2, PALETTE.woodHi);
+    } else {
+      // Closed door panel with iron hinges, planks and brass knob
+      b.rect(8, 8, 20, 29, PALETTE.woodDark);
+      woodPlanks(b, 9, 9, 18, 27, 5);
+      b.rect(9, 14, 5, 2, PALETTE.ironMid);
+      b.rect(9, 28, 5, 2, PALETTE.ironMid);
+      b.set(10, 15, PALETTE.ironHi);
+      b.set(10, 29, PALETTE.ironHi);
+      b.ellipse(23, 24, 2, 2, PALETTE.fireCore);
+      b.set(22, 23, PALETTE.fireMid);
+    }
+    return;
+  }
+
+  // Plain wood wall front: vertical studs + center rail
+  b.line(12, 5, 12, 35, PALETTE.woodDark, 1);
+  b.line(24, 5, 24, 35, PALETTE.woodDark, 1);
+  b.rect(5, 19, 26, 2, PALETTE.woodLight);
+  b.set(7, 20, PALETTE.nail);
+  b.set(28, 20, PALETTE.nail);
 }
 
 export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
@@ -292,9 +376,8 @@ export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
     b.line(20, 11, 30, 12 + wave, '#e68c7d', 1);
   },
   sail: (b, s) => {
-    const rot = s.rotation ?? -Math.PI / 2;
-    const dir = ((Math.round(((rot * 180) / Math.PI) / 90) % 4) + 4) % 4; // 0=E 1=S 2=W 3=N
-    // Mast & deck base
+    // Canonical East-pointing sail texture. Continuous orientation is applied in 3D by
+    // rotating the camera-facing billboard plane around Z, so only unfold/furl + bulge frame vary here.
     b.rect(16, 3, 4, 34, PALETTE.woodMid);
     b.line(16, 4, 16, 36, PALETTE.woodHi, 1);
     b.rect(13, 35, 10, 3, PALETTE.woodDark);
@@ -305,75 +388,31 @@ export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
       b.line(9, 15, 26, 15, PALETTE.ropeMid, 1);
       b.line(9, 18, 26, 18, PALETTE.ropeMid, 1);
       b.rect(16, 12, 2, 10, PALETTE.ropeHi);
-      // Small rust-gold pennant showing stored sail direction
-      if (dir === 0) b.polygon([[20, 5], [30, 7], [20, 10]], '#c9a54c');
-      else if (dir === 1) b.polygon([[16, 12], [20, 12], [18, 16]], '#c9a54c');
-      else if (dir === 2) b.polygon([[16, 5], [6, 7], [16, 10]], '#c9a54c');
-      else b.polygon([[14, 6], [22, 6], [18, 1]], '#c9a54c');
+      // Small rust-gold pennant showing stored sail direction (canonical East)
+      b.polygon([[20, 5], [30, 7], [20, 10]], PALETTE.ropeMid);
       return;
     }
 
     const bulge = s.frame === 1 ? 2 : 0;
-    if (dir === 0 || dir === 2) {
-      // East / West billowed 2.5D sail
-      const sign = dir === 0 ? 1 : -1;
-      const x0 = 18;
-      const tipX = x0 + sign * (12 + bulge);
-      b.polygon(
-        [
-          [x0, 8],
-          [tipX, 12],
-          [tipX - sign * 2, 27],
-          [x0, 29],
-        ],
-        PALETTE.paperWhite
-      );
-      b.line(x0, 14, tipX - sign * 2, 15, PALETTE.paperDim, 1);
-      b.line(x0, 21, tipX - sign * 2, 21, PALETTE.paperDim, 1);
-      b.line(x0, 9, x0, 28, PALETTE.ropeMid, 1);
-      b.line(tipX, 12, tipX - sign * 2, 27, PALETTE.paperDim, 1);
-      const ax = dir === 0 ? 32 : 3;
-      b.line(ax, 8, ax - sign * 4, 8, '#e0c06a', 1);
-      b.line(ax, 8, ax - sign * 2, 6, '#e0c06a', 1);
-      b.line(ax, 8, ax - sign * 2, 10, '#e0c06a', 1);
-    } else {
-      // North / South billowed 2.5D sail
-      const up = dir === 3;
-      const yTop = up ? 10 : 15;
-      const yBot = up ? 25 : 30;
-      const tipY = up ? yTop - 4 - bulge : yBot + 4 + bulge;
-      b.polygon(
-        [
-          [8, yBot],
-          [28, yBot],
-          [27, yTop],
-          [18, up ? tipY : yTop],
-          [9, yTop],
-        ],
-        PALETTE.paperWhite
-      );
-      if (!up) {
-        b.polygon(
-          [
-            [8, yBot],
-            [28, yBot],
-            [27, yTop],
-            [28, yTop],
-            [26, tipY],
-            [10, tipY],
-            [8, yTop],
-            [9, yTop],
-          ],
-          PALETTE.paperWhite
-        );
-      }
-      b.line(10, (yTop + yBot) / 2, 26, (yTop + yBot) / 2, PALETTE.paperDim, 1);
-      b.line(18, up ? tipY : yTop, 18, up ? yTop : tipY, PALETTE.ropeMid, 1);
-      const ay = up ? 4 : 33;
-      b.line(31, ay, 30, ay + (up ? 4 : -4), '#e0c06a', 1);
-      b.line(31, ay, 28, ay + (up ? 2 : -2), '#e0c06a', 1);
-      b.line(31, ay, 33, ay + (up ? 2 : -2), '#e0c06a', 1);
-    }
+    const x0 = 18;
+    const tipX = x0 + 12 + bulge;
+    b.polygon(
+      [
+        [x0, 8],
+        [tipX, 12],
+        [tipX - 2, 27],
+        [x0, 29],
+      ],
+      PALETTE.paperWhite
+    );
+    b.line(x0, 14, tipX - 2, 15, PALETTE.paperDim, 1);
+    b.line(x0, 21, tipX - 2, 21, PALETTE.paperDim, 1);
+    b.line(x0, 9, x0, 28, PALETTE.ropeMid, 1);
+    b.line(tipX, 12, tipX - 2, 27, PALETTE.paperDim, 1);
+    const ax = 32;
+    b.line(ax, 8, ax - 4, 8, PALETTE.ropeHi, 1);
+    b.line(ax, 8, ax - 2, 6, PALETTE.ropeHi, 1);
+    b.line(ax, 8, ax - 2, 10, PALETTE.ropeHi, 1);
   },
   anchorThrow: (b, s) => {
     if (s.toggle) {
@@ -461,32 +500,9 @@ export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
   },
 
   // 2F Building & Architecture
-  wallWood: (b) => {
-    woodPlanks(b, 3, 4, 30, 33, 5);
-    b.line(6, 6, 30, 34, PALETTE.woodDark, 2);
-  },
-  wallWindow: (b) => {
-    woodPlanks(b, 3, 4, 30, 33, 5);
-    b.rect(10, 11, 16, 13, PALETTE.oceanCrest);
-    b.rect(11, 12, 14, 11, '#82b5c4');
-    b.line(18, 11, 18, 24, PALETTE.woodDark, 2);
-    b.line(10, 17, 26, 17, PALETTE.woodDark, 2);
-    b.line(12, 13, 15, 16, PALETTE.paperWhite, 1);
-  },
-  wallDoor: (b, s) => {
-    woodPlanks(b, 3, 4, 30, 33, 5);
-    if (s.toggle) {
-      // Open doorway
-      b.rect(10, 10, 16, 27, PALETTE.inkDeep);
-      woodPlanks(b, 22, 11, 6, 25, 3);
-    } else {
-      // Closed wooden door with iron hinges & brass knob
-      woodPlanks(b, 10, 10, 16, 27, 4);
-      b.rect(10, 14, 4, 2, PALETTE.ironMid);
-      b.rect(10, 28, 4, 2, PALETTE.ironMid);
-      b.ellipse(23, 24, 1.8, 1.8, PALETTE.fireCore);
-    }
-  },
+  wallWood: (b, s) => drawWallFamily(b, 'wallWood', s),
+  wallWindow: (b, s) => drawWallFamily(b, 'wallWindow', s),
+  wallDoor: (b, s) => drawWallFamily(b, 'wallDoor', s),
   pillar: (b) => {
     woodPlanks(b, 14, 2, 8, 35, 6);
     b.rect(11, 2, 14, 4, PALETTE.woodLight);
@@ -727,11 +743,12 @@ export function getStationTexture(kind: StationKind, state: StationVisualState):
         : state.growth < 0.85
           ? '1'
           : '2';
-  const rotBin =
-    state.rotation === undefined
-      ? 'n'
-      : String(((Math.round(((state.rotation * 180) / Math.PI) / 45) % 8) + 8) % 8);
-  const cacheKey = `${kind}|${state.phase}|${state.frame}|${state.toggle ? 1 : 0}|${gBin}|${state.wet ? 1 : 0}|${state.isFlower ? 1 : 0}|${state.filled ? 1 : 0}|${rotBin}`;
+  const faceBin = state.wallFace ?? 0;
+  // Sail orientation is rendered continuously in 3D; only unfold/furl and bulge frame vary its texture.
+  const cacheKey =
+    kind === 'sail'
+      ? `sail|${state.toggle ? 1 : 0}|${state.frame}`
+      : `${kind}|${state.phase}|${state.frame}|${state.toggle ? 1 : 0}|${gBin}|${state.wet ? 1 : 0}|${state.isFlower ? 1 : 0}|${state.filled ? 1 : 0}|${faceBin}`;
   const cached = stationTexCache.get(cacheKey);
   if (cached) return cached;
   const tex = renderStationBuffer(kind, state).toTexture();

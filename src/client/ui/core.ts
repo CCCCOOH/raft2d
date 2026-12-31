@@ -115,6 +115,7 @@ export interface UIActions {
   onInvMove: (from: ContainerRef, fromIdx: number, to: ContainerRef, toIdx: number) => void;
   onInvSplit: (from: ContainerRef, fromIdx: number) => void;
   onInvQuickTransfer: (from: ContainerRef, fromIdx: number) => void;
+  onInvDrop?: (slotIndex: number, qty: number | 'all') => void;
   onEquipItem: (slotIndex: number) => void;
   onUnequipItem: (equipSlot: EquipSlot) => void;
   onCloseChest: () => void;
@@ -181,6 +182,7 @@ export class GameUI {
   // Drag / click-to-move state
   private dragSource: { ref: ContainerRef; index: number } | null = null;
   private pickedSource: { ref: ContainerRef; index: number } | null = null;
+  private slotMenuEl: HTMLDivElement | null = null;
 
   private lastHotbarHash = '';
   private lastInvHash = '';
@@ -446,6 +448,7 @@ export class GameUI {
   }
 
   toggleInventory(): void {
+    this.closeSlotMenu();
     this.handbookOpen = false;
     this.settingsOpen = false;
     this.helpOpen = false;
@@ -520,6 +523,7 @@ export class GameUI {
   }
 
   closeAllModals(): void {
+    this.closeSlotMenu();
     this.inventoryOpen = false;
     this.handbookOpen = false;
     this.settingsOpen = false;
@@ -531,6 +535,70 @@ export class GameUI {
     this.handbookOverlay.classList.add('hidden');
     this.settingsOverlay.classList.add('hidden');
     this.helpPopover.classList.add('hidden');
+  }
+
+  private closeSlotMenu = (): void => {
+    if (!this.slotMenuEl) return;
+    window.removeEventListener('pointerdown', this.handleSlotMenuOutside, true);
+    this.slotMenuEl.remove();
+    this.slotMenuEl = null;
+  };
+
+  private handleSlotMenuOutside = (e: PointerEvent): void => {
+    if (!this.slotMenuEl) return;
+    const target = e.target as Node | null;
+    if (target && this.slotMenuEl.contains(target)) return;
+    this.closeSlotMenu();
+  };
+
+  private openSlotContextMenu(
+    e: MouseEvent,
+    slot: NonNullable<ContainerSlot>,
+    ref: ContainerRef,
+    index: number
+  ): void {
+    this.closeSlotMenu();
+    const menu = document.createElement('div');
+    menu.className = 'inv-context-menu';
+    menu.style.left = `${Math.min(window.innerWidth - 148, Math.max(6, e.clientX))}px`;
+    menu.style.top = `${Math.min(window.innerHeight - 120, Math.max(6, e.clientY))}px`;
+
+    const addBtn = (label: string, handler: () => void): void => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'inv-context-item';
+      btn.textContent = label;
+      btn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.closeSlotMenu();
+        handler();
+      });
+      menu.appendChild(btn);
+    };
+
+    if (slot.qty >= 2) {
+      addBtn('拆分一半', () => {
+        this.actions.onInvSplit(ref, index);
+        this.lastInvHash = '';
+      });
+    }
+    if (ref.kind === 'player' && this.actions.onInvDrop) {
+      addBtn('丢弃整堆', () => {
+        this.pickedSource = null;
+        this.actions.onInvDrop?.(index, 'all');
+        this.lastInvHash = '';
+      });
+      addBtn('丢弃 1 个', () => {
+        this.pickedSource = null;
+        this.actions.onInvDrop?.(index, 1);
+        this.lastInvHash = '';
+      });
+    }
+    if (!menu.childElementCount) return;
+    document.body.appendChild(menu);
+    this.slotMenuEl = menu;
+    window.addEventListener('pointerdown', this.handleSlotMenuOutside, true);
   }
 
   private setSideBtnContent(btn: HTMLButtonElement, keyLabel: string, text: string, extra?: Node): void {
@@ -1394,6 +1462,7 @@ export class GameUI {
       [keybindings.getLabel('floorToggle'), '楼梯旁切换 1F / 2F'],
       [keybindings.getLabel('interact'), '交互 / 开箱 / 采集 / 救援'],
       [keybindings.getLabel('eatFood'), '快捷进食'],
+      [keybindings.getLabel('dropItem'), '丢弃当前选中物品'],
       [keybindings.getLabel('inventory'), '背包与装备'],
       [keybindings.getLabel('handbook'), '制作 / 建造 / 研究'],
       [keybindings.getLabel('notebook'), '航海笔记本 (主线频率)'],
@@ -2003,13 +2072,13 @@ export class GameUI {
       this.lastInvHash = '';
     });
 
-    // Right-click split stack in half
+    // Right-click opens slot action menu (split / drop whole stack / drop 1)
     el.addEventListener('contextmenu', (e) => {
       e.preventDefault();
-      if (!slot || slot.qty < 2) return;
+      e.stopPropagation();
+      if (!slot) return;
       this.pickedSource = null;
-      this.actions.onInvSplit(ref, index);
-      this.lastInvHash = '';
+      this.openSlotContextMenu(e, slot, ref, index);
     });
 
     // HTML5 drag-and-drop

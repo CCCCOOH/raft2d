@@ -556,6 +556,21 @@ function selectHotbar(idx: number): void {
   network.sendSelectHotbar(selectedHotbar);
 }
 
+function dropInventoryItem(slotIndex: number, qty: number | 'all'): void {
+  if (!latestSnapshot || latestSnapshot.phase !== 'playing' || !network.playerId) return;
+  const me = latestSnapshot.players.find((p) => p.id === network.playerId);
+  if (!me || me.downed) return;
+  const queued = predictor.queueLocalDrop(me, slotIndex, qty);
+  if (!queued) return;
+  network.sendDropItem(slotIndex, queued.qty);
+  uiDirty = true;
+}
+
+function getDisplaySnapshot(snapshot: GameSnapshot): GameSnapshot {
+  if (!network.playerId || !predictor.hasDisplayOverrides()) return snapshot;
+  return predictor.applyInventoryPreview(snapshot, network.playerId);
+}
+
 function setBuildMode(mode: BuildMode): void {
   buildMode = mode;
   if (mode !== 'none') predictor.cancelLocalHook();
@@ -668,6 +683,7 @@ const ui = new GameUI(
     onInvMove: (from, fromIdx, to, toIdx) => network.sendInvMove(from, fromIdx, to, toIdx),
     onInvSplit: (from, fromIdx) => network.sendInvSplit(from, fromIdx),
     onInvQuickTransfer: (from, fromIdx) => network.sendInvQuickTransfer(from, fromIdx),
+    onInvDrop: (slotIndex, qty) => dropInventoryItem(slotIndex, qty),
     onEquipItem: (slotIdx) => network.sendAction('equipItem', { slotIndex: slotIdx }),
     onUnequipItem: (equipSlot) => network.sendAction('unequipItem', { equipSlot }),
     onCloseChest: () => {
@@ -1643,6 +1659,7 @@ window.addEventListener('keydown', (e) => {
             return Math.hypot(wc.x - me.x, wc.z - me.z) <= 2.8;
           });
           if (nearSail) {
+            if (predictor.optimisticFoldSail(latestSnapshot, me)) uiDirty = true;
             network.sendAction('foldSail');
             sendCurrentInput(true, 0);
             return;
@@ -1663,6 +1680,7 @@ window.addEventListener('keydown', (e) => {
           uiDirty = true;
           return;
         }
+        if (predictor.optimisticSailInteract(latestSnapshot, me)) uiDirty = true;
         network.sendAction('interact');
       }
     }
@@ -1670,6 +1688,10 @@ window.addEventListener('keydown', (e) => {
   } else if (k === keybindings.get('eatFood')) {
     if (!e.repeat && !isAnyModalOpen()) {
       network.sendAction('eatFood');
+    }
+  } else if (k === keybindings.get('dropItem')) {
+    if (!e.repeat && !isAnyModalOpen() && latestSnapshot?.phase === 'playing') {
+      dropInventoryItem(selectedHotbar, 'all');
     }
   } else if (k === keybindings.get('cancelHook')) {
     if (!isAnyModalOpen()) {
@@ -1905,9 +1927,10 @@ function frame(now: number): void {
       x: (pointerX / Math.max(1, window.innerWidth)) * 2 - 1,
       y: -((pointerY / Math.max(1, window.innerHeight)) * 2 - 1),
     };
+    const displaySnapshot = getDisplaySnapshot(latestSnapshot);
 
     renderer.render(
-      latestSnapshot,
+      displaySnapshot,
       network.playerId,
       buildMode,
       hover,
@@ -1954,9 +1977,9 @@ function frame(now: number): void {
     if (latestSnapshot.tick !== lastUiTick || uiDirty) {
       lastUiTick = latestSnapshot.tick;
       uiDirty = false;
-      extPanels.update(latestSnapshot, network.playerId, inLobbyModal, overlayBlocking);
+      extPanels.update(displaySnapshot, network.playerId, inLobbyModal, overlayBlocking);
       ui.update(
-        latestSnapshot,
+        displaySnapshot,
         network.playerId,
         selectedHotbar,
         buildMode,
