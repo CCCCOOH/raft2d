@@ -525,6 +525,25 @@ export interface DebrisItem {
   hookedBy: string | null;
   spawnBounce: number;
   strandedTime?: number;
+  // --- Player-dropped item extension (all optional for save/network compatibility) ---
+  itemId?: ItemId;
+  qty?: number;
+  durability?: number;
+  maxDurability?: number;
+  charge?: number;
+  /** Simulation time (seconds) when this dropped item naturally despawns (180s). */
+  expireAt?: number;
+  /** Short automatic-pickup grace window so a fresh drop is not instantly re-collected. */
+  pickupDelayUntil?: number;
+  /** True when dropped on solid ground/deck (no ocean drift/hook snag). */
+  grounded?: boolean;
+  /** Ground floor for grounded drops (0 = 1F deck/island, 1 = 2F elevated deck). */
+  floor?: FloorLevel;
+  /** True when grounded drop is anchored in ocean-world space (island) instead of raft-local. */
+  worldLocked?: boolean;
+  /** Ocean-world coordinates for worldLocked grounded drops. */
+  worldX?: number;
+  worldZ?: number;
 }
 
 export interface HookState {
@@ -659,6 +678,12 @@ export interface SharkState {
   biteResolved: boolean;
   aggroSuppressed: boolean;
   biteTimer: number;
+  /** Re-sample counter inside the single-bite hit-tolerance window (0 -> 1 retry). */
+  biteSamples?: number;
+  /** Whether the latest bite attempt connected (false = miss -> short retry cooldown). */
+  biteHit?: boolean;
+  /** Elapsed approach time for unreachable/shore-safe timeout recovery. */
+  approachTimer?: number;
   hitFlash: number;
   biteAnim: number;
   windupProgress: number;
@@ -1303,6 +1328,7 @@ export type ClientActionType =
   | 'toggleFloor'
   | 'setSailAngle'
   | 'foldSail'
+  | 'dropItem'
   | 'setEngineState'
   | 'setReceiverCode'
   | 'setSignText'
@@ -1329,6 +1355,8 @@ export interface ClientActionMessage {
   aimZ?: number;
   buildMode?: BuildMode;
   slotIndex?: number;
+  /** Drop quantity for dropItem; omitted or <=0 means the whole stack. */
+  qty?: number;
   equipSlot?: EquipSlot;
   recipeId?: CraftRecipeId | SmelterRecipeId | CookingRecipeId;
   researchItem?: ResearchMaterial;

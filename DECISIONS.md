@@ -164,3 +164,39 @@
 - **鲨鱼渲染遮挡与停靠防抖**：逻辑层保持既有禁泳区防穿透约束；渲染层按与木筏甲板投影边界的距离淡出/隐藏背鳍，仅在 `telegraph`/`bite` 露出头部，保留暗影与水波。停靠近岛时巡逻目标会被强制钳制到外侧开阔水域，转向响应降低，卡死 1.35 秒自动切换/反向 `RETREAT`。
 - **船帆交互**：`E` 首次展开船帆、再次按下按 45 度旋转并反馈顺风/侧风/逆风与航向；`Shift+E` 收起船帆。像素精灵按 4 个朝向绘制不同受风帆面与箭头标记，3D 层展开/收起具有明显缩放与摆动差异。
 - **角色头顶标签**：默认仅在指针悬浮命中角色包围盒（含容差）时显示；移出窗口、失焦或全屏弹窗打开立即隐藏；仅 `/op` 调试面板本地叠加层可开启「角色标签常驻」。
+
+
+## 2026-12-31 渲染与体验专项修复（图鉴可读性 / 2F 楼板 / 墙体体积 / 地面高度 / 丢弃物品 / 光影 / 船帆乐观同步）
+
+- **R1 图鉴与教程可读性**：图鉴与教程卡片统一米色卡面 `#e6dcc2`、2px 墨线描边与 11.5px/1.5 行高完整换行，不再使用 `nowrap + ellipsis` 裁切；获取/合成关联/教程 meta 改用语义 class（`codex-acq`/`codex-rel`/`guide-meta`），对比度均大于 4.5:1。仅调整样式与呈现，tabs、搜索、筛选与交互逻辑不变。
+- **R2 高级收集网层次**：`netAdv` 按 `木排底座 -> 内腔暗部 -> 半透水体 -> 渔获/漂浮物 -> 金属网与绳网 -> 外框/铆钉/内阴影 -> 装载度` 自后向前绘制，颜色全部收敛至 `PALETTE`，与 `net` 共用 `woodPlanks`/`box` 与 1px 墨线描边口径。
+- **R3 2F 楼板美术与资源回收**：在 `src/client/sprites/world.ts` 新增与 1F `raftTiles` 同 64x64 像素密度、5 条板缝节距、同色阶与磨损变体族的 `getElevatedFloorTexture(seed, variant)`，加暗金描边与 4 套磨损变体；2F 使用带贴图 BoxGeometry（顶面木板、侧面深色板厚、底面压暗），材质按变体/上色/剖切透明度缓存复用，移除逐格 `new MeshBasicMaterial` 与释放泄漏；被 2F 覆盖的 1F 格整体压暗 0.55，无覆盖恢复原亮度；切到 1F 沿用 `nearUnder` 半透剖切。
+- **R4 墙体四向体积**：按 `STATION_META[*].isWall` 从 billboard 分支拆出墙体渲染，复用 `stationRotation` 对齐四格边（0/π/2/π/3π/2）：竖直贴图片 + 0.12 厚度侧棱 + 墙端立柱，正面亮度 1.0、背面/侧面 0.72；木墙/带窗木墙/木门提供 0/1/2/3 四向像素贴图族（正/右侧/背/左侧），木门绕铰链 90° 开合，窗墙保留透光玻璃高光。老存档缺省 `stationRotation=0` 按默认朝向渲染；不改 `isWall` 语义与碰撞。
+- **R5-A 地面高度 SSOT**：新增 `src/client/render/groundHeight.ts` 的 `sampleGroundInfo/sampleGroundY`，统一回答 2F 楼板（+2.36）、1F 甲板（+0.16）、岛屿顶面（0.45-sink）、大岛台地（0.80-sink）、海面波高与水下（-0.55）高度，并返回岸际 0..1 过渡系数；玩家渲染、牲畜、交互气泡与掉落物全部接入，牲畜高度用指数阻尼平滑并新增贴地椭圆阴影（renderOrder 2 低于岛屿 topCap 3，岸际按系数缩放）。不改动物 AI/产出/捕捉/搬运。
+- **R5-B 丢弃物品**：
+  - 键位 SSOT 新增 `dropItem`（默认 G，可改键）；`ClientActionMessage.qty` 与 `DebrisItem` 新增可选字段（`itemId/qty/durability/maxDurability/charge/expireAt/grounded/floor/worldLocked/worldX/worldZ`），完全向后兼容旧存档/旧客户端。
+  - 服务端权威校验槽位、数量、0.18s 冷却，并拒绝在开箱或容器面板打开时丢弃；落水生成可钩/近身拾取的漂浮物，甲板/2F/岛屿生成贴地掉落物（岛屿落地用世界坐标锁定），两者统一 180 秒自然消失；掉落物不被收集网吞入也不参与远海回收，确保只通过“拾取/到期”结束，数量严格守恒。
+  - 客户端预测管线新增本地乐观扣减（`queueLocalDrop/reconcilePendingDrops`），背包右键菜单提供“拆分一半 / 丢弃整堆 / 丢弃 1 个”，快捷栏按 `dropItem` 键丢出当前选中整堆；权威快照到达后按差值核销本地预扣，超时回退。
+- **R6 低分辨率 Lightmap 光影**：新增 `src/client/render/lighting.ts`，使用约 1/4 分辨率（lowSpec 约 1/6）内部 canvas，`imageSmoothingEnabled=false` 与 `image-rendering: pixelated` 保持像素阶梯；乘算层按四段昼夜关键色（夜/晨/昼/昏）压暗，屏幕层以世界坐标投影绘制暖色径向光池。光源来自 `STATION_META[*].isLight/lightRadius`、玩家火把/头灯与烟花弹瞬态光源，容量上限常规 16 / 高配 32 / lowSpec 8，超限按与玩家距离裁剪，强度上限 1.35；火焰与灯芯用 seed+time 确定性噪声。雨天闪电为确定性脉冲。`atmosphere.ts` 移除旧整屏夜间灰罩与屏幕中心径向渐变，仅保留雨/雾与水下深度散射+像素硬边焦散条纹；白天无光源走隐藏零重绘快路径。
+- **R7 船帆乐观同步与连续旋转**：客户端 `LocalPlayerPredictor` 新增船帆乐观状态（`optimisticSailInteract/optimisticFoldSail`）：按 E 时立刻按本地状态展开或 +45°，`Shift+E` 立刻收起；权威快照到达后按最短角差核销未确认步数（315° 到 0° 走 +45° 最短路径），部分确认期间保持本地目标不回弹，2.4s 超时回退。帆贴图只保留“展开/收起 × 鼓胀帧”变体，渲染层取消 `rotBin` 字符串换贴图，改用连续角度绕 billboard 平面 Z 轴旋转并对视觉角度做约 100ms 最短路径缓动；HUD/交互提示经 displaySnapshot 直接读取本地乐观值，权威始终为准。
+
+
+## 2026-01-01 鲨鱼水下攻击平衡强化与性能优化决策
+
+### 对照《Raft》原作的推演与降级边界
+1. **三口水下咬击致死（6-9 秒窗口）**：原作鲨鱼在水中的撕咬是明确且高压的致死威胁，玩家不反抗不逃脱时应在数秒内被击倒。保留 `PLAYER_BITE_DAMAGE = 35`（无护甲 100HP 恰好 3 口），将水下攻击恢复冷却从 4.0-5.0s 下调至 1.8-2.4s，配合 `SWIMMER_TELEGRAPH_DURATION = 0.85s`（保持 0.55-0.95s 可反制前摇区间）、`BITE_ANIM_DURATION = 0.42s`、`RETREAT_DURATION = 0.9s`，实测贴脸不反抗玩家在 8.05s 被 3 口咬死（3 次 `playerHurt` 事件时间戳约 1.15s / 4.60s / 8.05s）。护甲仍按既有 `getPlayerArmorReduction` 公式（上限 75%）减伤，满护甲玩家仍会在持续水下滞留中被逐步咬死，不存在无风险常驻。
+2. **可反制窗口完整保留**：水下前摇 0.85s 内仍可被长矛打断（`INTERRUPT_HITS_BASE = 2`，咬击阶段 1 次即可打断），打断立刻进入 `RETREAT_DURATION` 撤退并承担完整冷却；咬中保留 `PLAYER_BITE_KNOCKBACK = 2.2m` 击退、`PLAYER_BITE_INVULN_DURATION = 0.85s` 受击硬直与 `playerHurt` 提示；复活保护 `invulnTimer` 仍会阻止鲨鱼锁定刚重生玩家。木筏啃咬节奏（22-36s 冷却、1.65s 前摇、34 伤害、锚泊/靠岛 0.6 冷却速率）保持不变。
+3. **命中宽容与空咬惩罚**：原先仅在 `bite` 起始帧判一次木筏局部坐标距离 <=3.8，擦身即整轮空咬并吃满 4-5s 冷却。现改为 `PLAYER_BITE_RANGE = 4.2m` + 朝向前方半角 68 度锥形判定，1.9m 内贴身忽略朝向，并在 `BITE_ANIM_DURATION` 过半时允许对目标位置重采样一次（仍严格每轮至多结算 1 次伤害）。两次采样均未命中则进入 1.0-1.4s 的短重试冷却（`PLAYER_BITE_MISS_COOLDOWN_MIN/MAX`），不再进入木筏 22-36s 或旧水下长冷却。2.5D 垂直维度上浅水（`inWater && !diving`）与深潜（`inWater && diving`）统一使用同一命中判定。
+4. **贴脸高优先抢占**：当合法游泳者与鲨鱼距离 <= `PLAYER_HIGH_PRIORITY_DIST = 14m` 时，鲨鱼会立即中断当前木筏 `approach / telegraph / bite` 并转火玩家，不受 `biteCooldown` 阻塞，且紧贴时免除独立 `playerAggroCooldown` 的恢复阻塞；`retreat` 必须按剩余时间自然结束，玩家目标自身的前摇/咬击命中宽容窗口内不互相抢占。长矛打断后的撤退同样不可抢占。
+5. **浅水/岸际可及性与显式安全区**：移除了旧逻辑把岛屿干陆核心外 1.0m 内游泳者直接排除出目标列表的隐性过滤（该过滤会吞掉所有贴岸浅水玩家）。现在以「玩家周围存在可站立清楚水域点」作为可达性判定：浅水贴身玩家可被 4.2m 锥形宽容咬到（实测大岛岸际浅水命中 35 伤害）；若玩家处于两块岛屿/木筏夹缝等几何上完全无法接近的封闭浅水口袋，则裁剪为显式安全区，向玩家发出 `浅滩安全区 · 鲨鱼无法下口` 可见浮字提示，鲨鱼不再进入无限前摇空转。接近目标超过 `PLAYER_APPROACH_TIMEOUT = 6s` 或目标移出可达区时以短重试冷却撤退。
+6. **多人与难度缩放**：保留 `getMaxHp(playerCount)` 与 `diff.enemyDamageMult` 的既有缩放语义；长矛打断所需命中次数与队伍人数关系不变。旧的 `PLAYER_BITE_COOLDOWN_MIN >= 4.0` 断言随本轮有意的下调同步更新为 1.5-2.5s 恢复节奏断言。
+
+### 性能优化前后对比（2 鲨鱼、4 名水中玩家、49 地块、4 岛屿，2000 tick）
+- 优化前：约 0.95-1.21 ms/tick，逐 tick 采样堆分配约 851-901 KB/tick，GC 掉落采样约 673-683 次。
+- 优化后：约 0.068-0.076 ms/tick，逐 tick 采样堆分配约 5.3 KB/tick，GC 掉落采样约 5-7 次。
+- 手段：
+  - `SharkNavCache` 每 tick 只准备一次：地块盒与 1F 数值查表按 `tilesVersion + tiles.size` 脏缓存；岛屿圆形碰撞体写入复用对象池；`evaluate / isClear / project / steer` 全部就地写入复用结果对象，并移除热路径 `Math.hypot` 分配。
+  - No-Swim 点查询加入 0.5m 固定容量 typed-array 空间哈希（保守整格判定 + 边界格精确回退），远海/常规点 O(1) 命中缓存。
+  - `getExposedEdgeTiles()` 与 `computeRaftOrbitParams` 按 `tilesVersion + tiles.size` 脏缓存；`updateShark` 仅在进入木筏攻击锚点选择时计算锚点，`approach` 阶段复用已选锚点。
+  - `prepareSharkTick` 每 tick 只构建一次活动玩家与合法游泳者候选列表供所有鲨鱼共享；玩家/岛屿检查使用无分配内联运算。
+  - 客户端主鲨与困难模式额外鲨复用现有红圈几何/材质池（按服务端 `telegraph/bite` 快照与 `windupProgress` 驱动缩放和透明度），咬击特效复用既有粒子/涟漪/音效系统，无每帧新建几何体或材质。

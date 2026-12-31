@@ -8,6 +8,7 @@ import {
   MAX_RAFT_RADIUS,
   PERF_CONFIG,
   PLAYER_SPEED_DIVING,
+  SHARK_CONFIG,
   PLAYER_SPEED_RAFT,
   PLAYER_SPEED_WATER,
   SMELTER_RECIPES,
@@ -50,6 +51,7 @@ import type {
   DebrisItem,
   GameEvent,
   GameSnapshot,
+  ItemId,
   NavigationState,
   PlayerState,
   StationKind,
@@ -68,10 +70,12 @@ import {
   disposeCharacterSpriteCache,
   disposeItemSpriteCache,
   getHandheldToolTexture,
+  getItemIconCanvas,
   getStationTexture,
   type SpriteLibrary,
 } from '../sprites';
 import type { PlayerRenderTransform } from './worldExtension';
+import { sampleGroundInfo } from './groundHeight';
 
 interface TileVisual {
   group: THREE.Group;
@@ -229,6 +233,8 @@ export class GameRenderer {
   private sharkHeadMesh: THREE.Mesh;
   private sharkHeadMat: THREE.MeshBasicMaterial;
   private sharkShadow: THREE.Mesh;
+  private sharkPlayerWarnRing: THREE.Mesh;
+  private sharkPlayerWarnMat: THREE.MeshBasicMaterial;
   private sharkHpEl: HTMLDivElement;
   private sharkHpFill: HTMLDivElement;
   private sharkRenderX = 7;
@@ -316,6 +322,7 @@ export class GameRenderer {
   // Shared immutable geometries & cached materials (zero per-frame/per-entity GPU leaks)
   private sharedGeometries: THREE.BufferGeometry[] = [];
   private sharedTexMats = new Map<string, THREE.MeshBasicMaterial>();
+  private droppedItemTextures = new Map<string, THREE.CanvasTexture>();
   private oceanGeo: THREE.PlaneGeometry;
   private tileGeo = new THREE.BoxGeometry(TILE_SIZE - 0.015, 0.28, TILE_SIZE - 0.015);
   private triangleTileGeo = (() => {
@@ -490,6 +497,21 @@ export class GameRenderer {
 
     this.sharkGroup.add(this.sharkShadow, this.sharkFinMesh, this.sharkHeadMesh);
     this.scene.add(this.sharkGroup);
+
+    // Pooled swimmer bite-warning red circle (driven by authoritative shark phase/windupProgress)
+    const pWarnGeo = new THREE.RingGeometry(0.86, 1.0, 20);
+    pWarnGeo.rotateX(-Math.PI / 2);
+    this.sharkPlayerWarnMat = new THREE.MeshBasicMaterial({
+      color: PALETTE.danger,
+      transparent: true,
+      opacity: 0.62,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.sharkPlayerWarnRing = new THREE.Mesh(pWarnGeo, this.sharkPlayerWarnMat);
+    this.sharkPlayerWarnRing.visible = false;
+    this.scene.add(this.sharkPlayerWarnRing);
+    this.sharedGeometries.push(pWarnGeo);
 
     // Floating shark HP bar
     this.sharkHpEl = document.createElement('div');
@@ -980,16 +1002,32 @@ export class GameRenderer {
     return vis;
   }
 
+  private getDroppedItemTexture(itemId: ItemId): THREE.CanvasTexture {
+    const cached = this.droppedItemTextures.get(itemId);
+    if (cached) return cached;
+    const canvas = getItemIconCanvas(itemId);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = THREE.NearestFilter;
+    tex.generateMipmaps = false;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    this.droppedItemTextures.set(itemId, tex);
+    return tex;
+  }
+
   private getOrCreateDebrisVisual(item: DebrisItem): DebrisVisual {
     let vis = this.debrisVisuals.get(item.id);
     if (vis) return vis;
 
     const group = new THREE.Group();
-    const isLarge = item.kind === 'barrel' || item.kind === 'crate';
+    const isLarge = item.itemId === undefined && (item.kind === 'barrel' || item.kind === 'crate');
+    const spriteTex = item.itemId
+      ? this.getDroppedItemTexture(item.itemId)
+      : (this.sprites.debris[item.kind] ?? this.sprites.debris.barrel!);
     const sprite = new THREE.Mesh(
       isLarge ? this.debrisGeoLarge : this.debrisGeoSmall,
-      this.getCachedTexMat(this.sprites.debris[item.kind] ?? this.sprites.debris.barrel!, {
-        alphaTest: 0.45,
+      this.getCachedTexMat(spriteTex, {
+        alphaTest: item.itemId ? 0.25 : 0.45,
         doubleSide: true,
       })
     );
@@ -1260,7 +1298,14 @@ export class GameRenderer {
         case 'playerDown':
         case 'playerRevive':
         case 'playerHurt':
-          if (ev.kind === 'playerHurt') this.shakeMag = Math.max(this.shakeMag, 0.24);
+          if (ev.kind === 'playerHurt') {
+            this.shakeMag = Math.max(this.shakeMag, 0.24);
+            if (ev.text && ev.text.includes('咬')) {
+              sound.playBite();
+              this.ocean.addRipple(ev.x, ev.z, time, 1.35);
+              this.spawnParticles(ev.x, wy + 0.45, ev.z, 8, this.sprites.effects.particleFoam, 2.6, 3.2, 9.0, 1.0, 0.5);
+            }
+          }
           if (ev.kind === 'research') {
             sound.playCraft();
             this.spawnParticles(ev.x, wy + 1.1, ev.z, 12, this.sprites.effects.particleFire, 2.6, 3.6, 6.0, 1.0, 0.7);
@@ -2096,12 +2141,18 @@ export class GameRenderer {
       const sampled = this.interp.sample(`deb_${d.id}`, t, d.x, d.z);
       vis.renderX = sampled.x;
       vis.renderZ = sampled.z;
-      const wy = sampleWaveHeight(vis.renderX, vis.renderZ, t);
-      const bob = Math.sin(t * 2.2 + d.swayPhase) * 0.06;
+      const ground = sampleGroundInfo(snapshot, vis.renderX, vis.renderZ, t, {
+        floor: d.floor ?? 0,
+        nav: smoothNav,
+      });
+      const bob = ground.kind === 'water' ? Math.sin(t * 2.2 + d.swayPhase) * 0.06 : 0;
       const bounceLift = d.spawnBounce * Math.sin(d.spawnBounce * Math.PI) * 0.7;
-      vis.group.position.set(vis.renderX, wy + bob + bounceLift - 0.04, vis.renderZ);
+      const groundLift = ground.kind === 'water' ? -0.04 : 0.0;
+      vis.group.position.set(vis.renderX, ground.y + bob + bounceLift * (d.grounded ? 0.4 : 1) + groundLift, vis.renderZ);
       vis.sprite.quaternion.copy(this.camera.quaternion);
-      vis.sprite.rotateZ(Math.sin(t * 1.9 + d.swayPhase) * 0.14 + d.rot * 0.25);
+      vis.sprite.rotateZ(
+        ground.kind === 'water' ? Math.sin(t * 1.9 + d.swayPhase) * 0.14 + d.rot * 0.25 : d.rot * 0.08
+      );
       const s = d.scale * (d.hookedBy ? 1.08 : 1.0);
       vis.sprite.scale.setScalar(s);
     }
@@ -2125,6 +2176,7 @@ export class GameRenderer {
       const isMe = p.id === localPlayerId;
       let effFloor = p.floor;
       let effInWater = p.inWater;
+      let effDiving = p.diving;
       let effFacingX = p.facingX;
       let effAimAngle = p.aimAngle;
       let effWalkPhase = p.walkPhase;
@@ -2137,6 +2189,7 @@ export class GameRenderer {
         vis.renderZ = predictedLocal.z;
         effFloor = predictedLocal.floor;
         effInWater = predictedLocal.inWater;
+        effDiving = predictedLocal.diving;
         effFacingX = predictedLocal.facingX;
         effAimAngle = predictedLocal.aimAngle;
         effWalkPhase = predictedLocal.walkPhase;
@@ -2168,19 +2221,21 @@ export class GameRenderer {
         vis.renderZ = sampled.z;
       }
 
-      const wy = sampleWaveHeight(vis.renderX, vis.renderZ, t);
-      const onIslandCol =
-        effFloor === 0 && !effInWater
-          ? getDryIslandAtLocal(vis.renderX, vis.renderZ, smoothNav, snapshot.islands)
-          : null;
+      const ground = sampleGroundInfo(snapshot, vis.renderX, vis.renderZ, t, {
+        floor: effFloor,
+        nav: smoothNav,
+        underwater: effInWater && effDiving,
+      });
       const targetBaseY =
         effFloor === 1
-          ? wy + 2.38
-          : onIslandCol
-            ? onIslandCol.groundTopY + 0.04
-            : effInWater
-              ? wy - 0.26
-              : wy + 0.13;
+          ? ground.y + 0.02
+          : ground.kind === 'island' || ground.kind === 'terrace'
+            ? ground.y + 0.04
+            : ground.kind === 'underwater'
+              ? ground.y + 0.32
+              : ground.kind === 'water'
+                ? ground.y - 0.26
+                : ground.y - 0.03;
       vis.renderY += (targetBaseY - vis.renderY) * yBlend;
 
       const hop = isMoving && !p.downed ? Math.abs(Math.sin(effWalkPhase)) * 0.14 : 0;
@@ -2528,6 +2583,23 @@ export class GameRenderer {
       }
     }
 
+    // Swimmer-targeted bite warning ring (same duration/radius SSOT as server telegraph + bite)
+    const swimmerTarget =
+      s.targetPlayerId && (s.phase === 'telegraph' || s.phase === 'bite')
+        ? snapshot.players.find((pl) => pl.id === s.targetPlayerId)
+        : undefined;
+    this.sharkPlayerWarnRing.visible = Boolean(swimmerTarget);
+    if (swimmerTarget) {
+      const pwy = sampleWaveHeight(swimmerTarget.x, swimmerTarget.z, t);
+      const windup = s.phase === 'telegraph' ? s.windupProgress : 1;
+      const pulse = 0.94 + Math.sin(this.localTime * 16) * 0.06;
+      this.sharkPlayerWarnRing.position.set(swimmerTarget.x, pwy + 0.14, swimmerTarget.z);
+      this.sharkPlayerWarnRing.scale.setScalar(
+        SHARK_CONFIG.PLAYER_BITE_RANGE * (0.86 + 0.14 * windup) * pulse
+      );
+      this.sharkPlayerWarnMat.opacity = 0.45 + 0.32 * windup;
+    }
+
     // Shark HP bar when attacking/telegraphing/biting or injured
     const showSharkHp =
       snapshot.phase === 'playing' &&
@@ -2767,6 +2839,13 @@ export class GameRenderer {
     const aimDx = Math.cos(me.aimAngle);
     const aimDz = Math.sin(me.aimAngle);
     const hasFuel = findAvailableFuel(me.inventory) !== null;
+    const smoothNav = {
+      raftX: this.smoothRaftX,
+      raftZ: this.smoothRaftZ,
+      raftHeading: snapshot.nav.raftHeading,
+    };
+    const groundAt = (x: number, z: number, floor: 0 | 1 = 0): number =>
+      sampleGroundInfo(snapshot, x, z, time, { floor, nav: smoothNav }).y;
     const hasMeat = countItemInSlots(me.inventory, 'rawMeat') > 0;
 
     let bestScore = Infinity;
@@ -2784,7 +2863,7 @@ export class GameRenderer {
         bestScore = d - 0.8;
         bestX = ally.x;
         bestZ = ally.z;
-        bestY = sampleWaveHeight(ally.x, ally.z, time) + 2.45;
+        bestY = groundAt(ally.x, ally.z, ally.floor) + 2.45;
         bestLabel = '按住 救援';
         bestMuted = false;
       }
@@ -2804,7 +2883,7 @@ export class GameRenderer {
           bestScore = d - 0.3;
           bestX = a.x;
           bestZ = a.z;
-          bestY = sampleWaveHeight(a.x, a.z, time) + 1.95;
+          bestY = groundAt(a.x, a.z, 0) + 1.95;
           bestLabel = lbl;
           bestMuted = false;
         }
@@ -2883,7 +2962,7 @@ export class GameRenderer {
             bestScore = score;
             bestX = nx;
             bestZ = nz;
-            bestY = node.submerged ? sampleWaveHeight(nx, nz, time) + 1.15 : 2.35;
+            bestY = node.submerged ? sampleWaveHeight(nx, nz, time) + 1.15 : groundAt(nx, nz, 0) + 1.9;
             bestLabel = lbl;
             bestMuted = false;
           }
@@ -2909,7 +2988,9 @@ export class GameRenderer {
           bestScore = score;
           bestX = wc.x;
           bestZ = wc.z;
-          bestY = sampleWaveHeight(wc.x, wc.z, time) + (bp.floor === 1 ? 3.55 : 2.15);
+          bestY =
+            (bp.floor === 1 ? sampleWaveHeight(wc.x, wc.z, time) + 2.36 : groundAt(wc.x, wc.z, 0)) +
+            (bp.floor === 1 ? 1.19 : 2.15);
           bestLabel = canAdd ? `填入材料 · ${progText}` : `缺少材料 · ${progText}`;
           bestMuted = !canAdd;
         }
@@ -3074,7 +3155,7 @@ export class GameRenderer {
           bestScore = score;
           bestX = wc.x;
           bestZ = wc.z;
-          bestY = sampleWaveHeight(wc.x, wc.z, time) + yOff;
+          bestY = groundAt(wc.x, wc.z, tile.floor) + yOff;
           bestLabel = label;
           bestMuted = muted;
         }
@@ -3335,6 +3416,8 @@ export class GameRenderer {
     for (const mat of this.sharedTexMats.values()) {
       mat.dispose();
     }
+    for (const tex of this.droppedItemTextures.values()) tex.dispose();
+    this.droppedItemTextures.clear();
     this.sharedTexMats.clear();
 
     this.tileFoamMat.dispose();
@@ -3343,6 +3426,8 @@ export class GameRenderer {
     this.ropeBeadMat.dispose();
     this.sharkFinMat.dispose();
     this.sharkHeadMat.dispose();
+    this.sharkPlayerWarnMat.dispose();
+    this.scene.remove(this.sharkPlayerWarnRing);
     this.ghostTileMat.dispose();
     this.ghostSpriteMat.dispose();
     (this.aimArcLine.material as THREE.Material).dispose();

@@ -326,11 +326,16 @@ export const SHARK_CONFIG = {
   /** Independent post-bite / post-retreat cooldown before next raft attack (Raft rhythm) */
   BITE_COOLDOWN_MIN: 22,
   BITE_COOLDOWN_MAX: 36,
-  /** Separate cooldown after biting a swimming player (prevents rapid combo deaths) */
-  PLAYER_BITE_COOLDOWN_MIN: 4.0,
-  PLAYER_BITE_COOLDOWN_MAX: 5.0,
+  /** Recovery cooldown after a landed swimmer bite (3-bite lethal ~6-9s with telegraph + retreat) */
+  PLAYER_BITE_COOLDOWN_MIN: 1.8,
+  PLAYER_BITE_COOLDOWN_MAX: 2.4,
+  /** Short retry cooldown after a missed swimmer bite (never full raft/player cooldown) */
+  PLAYER_BITE_MISS_COOLDOWN_MIN: 1.0,
+  PLAYER_BITE_MISS_COOLDOWN_MAX: 1.4,
   /** Close-range threshold where a swimming player triggers immediate high-priority chase */
   PLAYER_HIGH_PRIORITY_DIST: 14.0,
+  /** Max time shark spends approaching an unreachable/shore-safe swimmer before giving up */
+  PLAYER_APPROACH_TIMEOUT: 6.0,
   /** Slower cooldown tick rate when raft is anchored or docked near an island */
   ANCHORED_COOLDOWN_RATE: 0.6,
   /** Distance from island boundary considered docked near island */
@@ -345,21 +350,25 @@ export const SHARK_CONFIG = {
   /** Clear telegraph windup before single-settlement bite (seconds) */
   TELEGRAPH_DURATION: 1.65,
   /** Crisp lunge telegraph when chasing a swimmer in open water (counterable with spear) */
-  SWIMMER_TELEGRAPH_DURATION: 0.95,
+  SWIMMER_TELEGRAPH_DURATION: 0.85,
   /** Single-bite animation window; strictly 1 damage settlement per bite cycle */
   BITE_ANIM_DURATION: 0.42,
   BITE_DAMAGE: 34,
   /** Raft-faithful substantial underwater bite damage (3 hits kill an unarmored 100HP player) */
   PLAYER_BITE_DAMAGE: 35,
-  /** Effective underwater bite hit reach during single-settlement strike */
-  PLAYER_BITE_RANGE: 3.8,
+  /** Forgiving underwater bite reach (>= previous 3.8m) used with frontal cone tolerance */
+  PLAYER_BITE_RANGE: 4.2,
+  /** Half-angle of frontal bite tolerance cone (radians); ignored inside close-snap radius */
+  PLAYER_BITE_CONE_HALF_ANGLE: (68 * Math.PI) / 180,
+  /** Very-close proximity always counts as a bite hit regardless of facing angle */
+  PLAYER_BITE_CLOSE_SNAP_DIST: 1.9,
   /** Knockback distance pushed onto the bitten swimmer away from the shark */
   PLAYER_BITE_KNOCKBACK: 2.2,
   /** Brief post-bite hitstun/invulnerability window preventing same-frame multi-hits */
-  PLAYER_BITE_INVULN_DURATION: 1.15,
+  PLAYER_BITE_INVULN_DURATION: 0.85,
   HIT_FLASH_TIME: 0.18,
   /** Explicit retreat/knockback duration after biting or being interrupted */
-  RETREAT_DURATION: 1.25,
+  RETREAT_DURATION: 0.9,
   RETREAT_SPEED: 5.8,
   /** Default spear hits needed during telegraph/bite to interrupt & force full cooldown */
   INTERRUPT_HITS_BASE: 2,

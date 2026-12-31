@@ -114,7 +114,8 @@ test('Module 3: debug toggleFreeBuild bypasses material checks & deduction for c
 test('Module 5: shark config balances Raft tension and skips freshly-respawned invulnerable swimmers', () => {
   assert.ok(SHARK_CONFIG.BITE_DAMAGE >= 30, 'shark bite damage should create real urgency');
   assert.ok(SHARK_CONFIG.TELEGRAPH_DURATION >= 1.5, 'shark bite must give clear warning telegraph');
-  assert.ok(SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MIN >= 4.0, 'swimmer attack cooldown must prevent instant combo death');
+  assert.ok(SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MIN >= 1.5, 'swimmer attack recovery must prevent instant same-frame combo death');
+  assert.ok(SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MIN <= 2.5, 'swimmer attack cadence must stay in the 3-bite lethal 6-9s window');
 
   const sim = new RaftSimulation('SHK1', 123, 'normal');
   const p = sim.addPlayer('p1', '泳者', 0);
