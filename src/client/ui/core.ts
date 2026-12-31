@@ -116,6 +116,7 @@ export interface UIActions {
   onToggleNotebook: () => void;
   onOpenServerBrowser: () => void;
   onOpenPauseMenu: () => void;
+  onOpenAnnouncements: () => void;
   onOpenSettings: () => void;
   onRestart: () => void;
   onCopyInvite: (roomCode: string) => void;
@@ -224,6 +225,7 @@ export class GameUI {
   private pingBadge!: HTMLSpanElement;
   private lastFpsText = '';
   private lastPingText = '';
+  private netMetricsVisible = true;
   private vitalRows!: Record<
     'hunger' | 'thirst' | 'hp',
     { row: HTMLDivElement; fill: HTMLDivElement; bonusFill: HTMLDivElement; num: HTMLDivElement }
@@ -247,6 +249,8 @@ export class GameUI {
   private helpBtn!: HTMLButtonElement;
   private topBookBtn!: HTMLButtonElement;
   private topNoteBtn!: HTMLButtonElement;
+  private topAnnBtn!: HTMLButtonElement;
+  private topAnnDot!: HTMLSpanElement;
   private helpPopover!: HTMLDivElement;
   private helpBody!: HTMLDivElement;
   private invCloseBtn!: HTMLButtonElement;
@@ -564,6 +568,7 @@ export class GameUI {
     this.hudMenuMiniBtn.title = '打开房间菜单（保存 / 设置 / 退出房间）[Esc]';
     this.topBookBtn.title = `图鉴 · 建造 / 设施 / 配方 [${hbKey}]`;
     this.topNoteBtn.title = `航海笔记 / 主线日志 [${keybindings.getLabel('notebook')}]`;
+    this.updateAnnouncementButtonTitle();
 
     this.invCloseBtn.textContent = `关闭 [${cancelKey}]`;
     this.hbCloseBtn.textContent = `关闭 [${cancelKey}]`;
@@ -608,32 +613,32 @@ export class GameUI {
     roomStats.className = 'room-strip-stats';
 
     this.roomBadge = document.createElement('span');
-    this.roomBadge.className = 'room-stat';
+    this.roomBadge.className = 'room-stat room-title-badge';
     this.playerCountBadge = document.createElement('span');
     this.playerCountBadge.className = 'room-stat';
     this.timerBadge = document.createElement('span');
-    this.timerBadge.className = 'room-stat';
+    this.timerBadge.className = 'room-stat optional-stat';
 
     const tileStat = document.createElement('span');
-    tileStat.className = 'room-stat';
+    tileStat.className = 'room-stat optional-stat';
     tileStat.appendChild(cloneCanvas(this.sprites.iconCanvases.tile));
     this.tileBadge = document.createElement('span');
     this.tileBadge.textContent = '4';
     tileStat.appendChild(this.tileBadge);
 
     const sharkStat = document.createElement('span');
-    sharkStat.className = 'room-stat';
+    sharkStat.className = 'room-stat optional-stat';
     sharkStat.appendChild(cloneCanvas(this.sprites.iconCanvases.shark));
     this.sharkBadge = document.createElement('span');
     this.sharkBadge.textContent = '0';
     sharkStat.appendChild(this.sharkBadge);
 
     this.fpsBadge = document.createElement('span');
-    this.fpsBadge.className = 'net-stat-badge fps-good';
+    this.fpsBadge.className = 'net-stat-badge optional-stat fps-good';
     this.fpsBadge.textContent = '60 FPS';
 
     this.pingBadge = document.createElement('span');
-    this.pingBadge.className = 'net-stat-badge ping-good';
+    this.pingBadge.className = 'net-stat-badge optional-stat ping-good';
     this.pingBadge.textContent = '--ms';
 
     const topActions = document.createElement('div');
@@ -648,6 +653,19 @@ export class GameUI {
         this.flashCopyBtn(this.copyMiniBtn);
       }
     );
+
+    this.topAnnBtn = this.makeTopIconButton(
+      'bell',
+      '全服公告',
+      '全服公告与版本更新',
+      () => {
+        this.actions.onOpenAnnouncements();
+      },
+      'hud-announcements-btn'
+    );
+    this.topAnnDot = document.createElement('span');
+    this.topAnnDot.className = 'top-icon-dot hidden';
+    this.topAnnBtn.appendChild(this.topAnnDot);
 
     this.topBookBtn = this.makeTopIconButton('book', '图鉴', '图鉴 · 建造 / 设施 / 配方', () => {
       this.actions.onOpenFullBuildDrawer();
@@ -675,6 +693,7 @@ export class GameUI {
 
     topActions.append(
       this.copyMiniBtn,
+      this.topAnnBtn,
       this.topBookBtn,
       this.topNoteBtn,
       this.hudMenuMiniBtn,
@@ -695,15 +714,17 @@ export class GameUI {
 
     // Collapsible help popover (hidden by default, never permanently occupies screen!)
     this.helpPopover = document.createElement('div');
-    this.helpPopover.className = 'ink-box help-popover hidden';
+    this.helpPopover.className = 'ink-box help-popover custom-scrollbar hidden';
     const helpHead = document.createElement('div');
     helpHead.className = 'help-popover-head';
     const helpTitle = document.createElement('strong');
     helpTitle.textContent = '当前键位速查';
     const helpClose = document.createElement('button');
     helpClose.type = 'button';
-    helpClose.className = 'ink-btn copy-mini';
-    helpClose.textContent = '×';
+    helpClose.className = 'ink-btn copy-mini help-close-btn';
+    helpClose.textContent = '关闭 [Esc]';
+    helpClose.title = '关闭键位速查 [Esc]';
+    helpClose.setAttribute('aria-label', '关闭键位速查');
     helpClose.addEventListener('click', () => this.closeHelp());
     helpHead.append(helpTitle, helpClose);
     this.helpBody = document.createElement('div');
@@ -1354,6 +1375,7 @@ export class GameUI {
       [keybindings.getLabel('rotateBuild'), '旋转蓝图 / 建筑'],
       [keybindings.getLabel('demolish'), '拆除 / 取消蓝图'],
       ['Enter', '房间联机聊天'],
+      ['Shift+E', '收起船帆（靠近帆时）'],
       [`左键 / 右键`, '使用工具·放置 / 取消·快收'],
       [keybindings.getLabel('settings'), '自定义改键'],
     ];
@@ -1443,8 +1465,33 @@ export class GameUI {
   }
 
   setNetMetricsVisible(visible: boolean): void {
+    this.netMetricsVisible = visible;
     this.fpsBadge.classList.toggle('hidden', !visible);
     this.pingBadge.classList.toggle('hidden', !visible);
+  }
+
+  setAnnouncementsUnread(count: number): void {
+    const n = Math.max(0, Math.floor(count));
+    if (this.topAnnDot) {
+      this.topAnnDot.textContent = n > 9 ? '9+' : String(n);
+      this.topAnnDot.classList.toggle('hidden', n <= 0);
+    }
+    this.updateAnnouncementButtonTitle(n);
+  }
+
+  private updateAnnouncementButtonTitle(count?: number): void {
+    if (!this.topAnnBtn) return;
+    const unread = count ?? this.getAnnouncementUnreadFromDom();
+    this.topAnnBtn.title = unread > 0 ? `全服公告与版本更新（${unread} 条未读）` : '全服公告与版本更新';
+    this.topAnnBtn.setAttribute('aria-label', unread > 0 ? `全服公告，${unread} 条未读` : '全服公告');
+  }
+
+  private getAnnouncementUnreadFromDom(): number {
+    if (!this.topAnnDot || this.topAnnDot.classList.contains('hidden')) return 0;
+    const raw = this.topAnnDot.textContent || '';
+    if (raw === '9+') return 9;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : 0;
   }
 
   updateNetTelemetry(fps: number | null, pingMs: number | null): void {
@@ -1454,11 +1501,11 @@ export class GameUI {
         this.lastFpsText = fTxt;
         this.fpsBadge.textContent = fTxt;
         this.fpsBadge.className =
-          fps >= 48
-            ? 'net-stat-badge fps-good'
+          (fps >= 48
+            ? 'net-stat-badge optional-stat fps-good'
             : fps >= 28
-              ? 'net-stat-badge fps-warn'
-              : 'net-stat-badge fps-bad';
+              ? 'net-stat-badge optional-stat fps-warn'
+              : 'net-stat-badge optional-stat fps-bad') + (this.netMetricsVisible ? '' : ' hidden');
       }
     }
     const pTxt = pingMs === null ? '--ms' : `${pingMs}ms`;

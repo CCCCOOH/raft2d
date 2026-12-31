@@ -40,7 +40,7 @@ export class RoomChatUI {
     this.inputEl = document.createElement('input');
     this.inputEl.type = 'text';
     this.inputEl.maxLength = 120;
-    this.inputEl.placeholder = '输入房间消息或 /op 调试菜单，Enter 发送，Esc 取消...';
+    this.inputEl.placeholder = '输入房间消息...';
     this.inputEl.className = 'room-chat-input';
 
     const sendBtn = document.createElement('button');

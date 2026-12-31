@@ -69,6 +69,7 @@ export interface TitleScreenCallbacks {
   onOpenLobby: () => void;
   onContinueLatestWorld: (world: CloudWorldSummary | null) => void;
   onOpenCloudWorlds: () => void;
+  onOpenAnnouncements: () => void;
   onOpenSettings: () => void;
   onProfileChange: (name: string, charIndex: number) => void;
   onSwitchAccount: () => void;
@@ -83,6 +84,7 @@ export class TitleScreenUI {
   private continueBtn!: HTMLButtonElement;
   private continueSubEl!: HTMLSpanElement;
   private cloudCountBadge!: HTMLSpanElement;
+  private annBadge!: HTMLSpanElement;
   private identityHintEl!: HTMLDivElement;
   private accountNameEl!: HTMLSpanElement;
   private accountEmailEl!: HTMLSpanElement;
@@ -150,6 +152,13 @@ export class TitleScreenUI {
     this.accountEmailEl.textContent = `${maskEmail(profile.email)} · 已绑定`;
     this.switchAccountBtn.disabled = false;
     this.identityHintEl.textContent = `云存档已就绪 · 账号等级 ${profile.level} · 对局 ${profile.gamesPlayed}`;
+  }
+
+  setAnnouncementsUnread(count: number): void {
+    if (!this.annBadge) return;
+    const n = Math.max(0, Math.floor(count));
+    this.annBadge.textContent = n > 9 ? '9+' : String(n);
+    this.annBadge.classList.toggle('hidden', n <= 0);
   }
 
   setCloudWorlds(worlds: CloudWorldSummary[]): void {
@@ -309,7 +318,19 @@ export class TitleScreenUI {
     settingsBtn.append(createProceduralIcon('settings', { size: 15 }), document.createTextNode('游戏设置'));
     settingsBtn.addEventListener('click', () => this.cb.onOpenSettings());
 
-    rowTwo.append(worldsBtn, settingsBtn);
+    const annBtn = document.createElement('button');
+    annBtn.type = 'button';
+    annBtn.id = 'title-announcements-btn';
+    annBtn.className = 'ink-btn title-sub-btn';
+    const annLbl = document.createElement('span');
+    annLbl.append(createProceduralIcon('bell', { size: 15 }), document.createTextNode('公告'));
+    this.annBadge = document.createElement('span');
+    this.annBadge.className = 'title-count-pill ann-unread-pill hidden';
+    this.annBadge.textContent = '0';
+    annBtn.append(annLbl, this.annBadge);
+    annBtn.addEventListener('click', () => this.cb.onOpenAnnouncements());
+
+    rowTwo.append(worldsBtn, annBtn, settingsBtn);
     actions.append(this.continueBtn, lobbyBtn, rowTwo);
 
     this.identityHintEl = document.createElement('div');

@@ -27,6 +27,7 @@ import './styles.css';
 import { NetTelemetryRecorder } from './telemetry';
 import { installProceduralFavicon } from './favicon';
 import {
+  AnnouncementsUI,
   ConnectionOverlayUI,
   DebugModifierPanel,
   DebugOverlay,
@@ -35,14 +36,26 @@ import {
   PauseMenuUI,
   RoomChatUI,
   ServerBrowserUI,
+  ServerUpdateModal,
   TitleScreenUI,
   UnifiedSettingsUI,
   type AppViewState,
+  type ServerUpdateInfo,
 } from './ui';
+import type { ServerMeta } from '../shared/buildInfo';
 
 const accountClient = new AccountClient();
 let appBootstrapped = false;
 let profileSyncTimer: number | null = null;
+
+// Server build / announcements / blocking update-modal state
+let announcementsUI: AnnouncementsUI | null = null;
+let serverUpdateModal: ServerUpdateModal | null = null;
+let latestMeta: ServerMeta | null = null;
+let knownServerBuildId = '';
+let metaPollTimer: number | null = null;
+let serverUpdateShown = false;
+const META_POLL_INTERVAL_MS = 15_000;
 
 function loadSavedProfile(): { name?: string; charIndex?: number } {
   const cached = accountClient.readCachedProfile(window.localStorage);
@@ -171,6 +184,8 @@ const debugPanel = new DebugModifierPanel({
   onToggleCollisionOverlay: (enabled) => debugOverlay.setCollisionEnabled(enabled),
   isRttOverlayEnabled: () => debugOverlay.isRttEnabled(),
   onToggleRttOverlay: (enabled) => debugOverlay.setRttEnabled(enabled),
+  isPlayerLabelsForced: () => renderer.isForcePlayerLabels(),
+  onTogglePlayerLabelsForced: (enabled) => renderer.setForcePlayerLabels(enabled),
 });
 if (import.meta.env.DEV || urlDebugRequested) {
   debugPanel.setEnabled(true);
@@ -282,6 +297,7 @@ const network = new GameNetwork({
     if (pauseMenu.isOpen()) {
       pauseMenu.updateSaveStatus(status, cloudLastSavedAt, message);
     }
+    serverUpdateModal?.updateSaveState(status, cloudLastSavedAt);
     if (status === 'error' && message) {
       ui.showToast(message, 'error');
     }
@@ -316,7 +332,24 @@ const network = new GameNetwork({
     handleProfileSyncFromServer(profile);
   },
   onAuthRequired: (code: string, message: string) => {
-    handleAuthLost(code, message);
+    void handleAuthLost(code, message);
+  },
+  onServerBuild: (buildId: string) => {
+    if (!buildId) return;
+    if (!knownServerBuildId) {
+      knownServerBuildId = buildId;
+      return;
+    }
+    if (buildId !== knownServerBuildId) {
+      triggerServerUpdate({
+        reason: 'meta',
+        serverBuildId: buildId,
+        message: `服务端构建号已从 ${knownServerBuildId} 变更为 ${buildId}`,
+      });
+    }
+  },
+  onBuildMismatch: (info) => {
+    triggerServerUpdate(info);
   },
   onError: (msg, code, roomId) => {
     if (code === 'DEBUG_FORBIDDEN') {
@@ -653,6 +686,14 @@ const ui = new GameUI(
     onOpenPauseMenu: () => {
       openPauseMenuOverlay();
     },
+    onOpenAnnouncements: () => {
+      if (serverUpdateModal?.isOpen()) return;
+      stopPlayerMovement();
+      ui.closeAllModals();
+      extPanels.closeAll();
+      announcementsUI?.open();
+      uiDirty = true;
+    },
     onOpenSettings: () => {
       stopPlayerMovement();
       ui.closeAllModals();
@@ -788,6 +829,10 @@ const titleScreen = new TitleScreenUI(
       sound.unlock();
       openLobbyView(undefined, { openCreateMode: 'continue', returnToTitleOnCreateClose: true });
     },
+    onOpenAnnouncements: () => {
+      if (serverUpdateModal?.isOpen()) return;
+      announcementsUI?.open();
+    },
     onOpenSettings: () => {
       sound.unlock();
       unifiedSettings.open('controls');
@@ -865,6 +910,28 @@ const serverBrowser = new ServerBrowserUI(
   initialChar
 );
 
+announcementsUI = new AnnouncementsUI({
+  onReadChange: (unread) => {
+    ui.setAnnouncementsUnread(unread);
+    titleScreen.setAnnouncementsUnread(unread);
+  },
+});
+serverUpdateModal = new ServerUpdateModal({
+  onRefresh: () => {
+    window.location.reload();
+  },
+  onRelogin: () => {
+    try {
+      accountClient.clearSession(window.localStorage);
+    } catch {
+      // ignore storage errors
+    }
+    network.clearSessionToken();
+    window.location.reload();
+  },
+});
+startMetaPolling();
+
 function applyUserSettings(s: UserSettings): void {
   sound.setVolume(s.masterVolume / 100);
   sound.setMuted(s.muted);
@@ -927,7 +994,66 @@ async function syncProfileToServer(name: string, charIndex: number): Promise<voi
   }
 }
 
-function handleAuthLost(code: string, message: string): void {
+function triggerServerUpdate(info: ServerUpdateInfo): void {
+  if (!serverUpdateModal) return;
+  if (serverUpdateShown) {
+    if (info.reloginNeeded) serverUpdateModal.setReloginNeeded(true);
+    serverUpdateModal.updateSaveState(cloudSaveStatus, cloudLastSavedAt);
+    return;
+  }
+  serverUpdateShown = true;
+  stopPlayerMovement();
+  keys.clear();
+  leftHeld = false;
+  buildMode = 'none';
+  network.freezeForUpdate();
+  connOverlay.hide();
+  pauseMenu.close();
+  ui.closeAllModals();
+  extPanels.closeAll();
+  serverUpdateModal.show(info, cloudSaveStatus, cloudLastSavedAt);
+  uiDirty = true;
+}
+
+function applyServerMeta(meta: ServerMeta): void {
+  latestMeta = meta;
+  announcementsUI?.setAnnouncements(meta.announcements);
+  const buildId = meta.serverBuildId || '';
+  if (!buildId) return;
+  if (!knownServerBuildId) {
+    knownServerBuildId = buildId;
+    return;
+  }
+  if (buildId !== knownServerBuildId) {
+    triggerServerUpdate({
+      reason: 'meta',
+      serverBuildId: buildId,
+      message: `服务端构建号已从 ${knownServerBuildId} 变更为 ${buildId}`,
+    });
+  }
+}
+
+async function pollServerMeta(): Promise<void> {
+  if (serverUpdateShown) return;
+  const res = await network.fetchMeta();
+  if (res.ok) applyServerMeta(res.meta);
+}
+
+function startMetaPolling(): void {
+  void pollServerMeta();
+  if (metaPollTimer !== null) window.clearInterval(metaPollTimer);
+  metaPollTimer = window.setInterval(() => {
+    if (!document.hidden) void pollServerMeta();
+  }, META_POLL_INTERVAL_MS);
+  window.addEventListener('focus', () => {
+    if (!serverUpdateShown) void pollServerMeta();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !serverUpdateShown) void pollServerMeta();
+  });
+}
+
+async function handleAuthLost(code: string, message: string): Promise<void> {
   stopPlayerMovement();
   const knownEmail = accountClient.profile?.email ?? '';
   accountClient.clearSession(window.localStorage);
@@ -945,6 +1071,36 @@ function handleAuthLost(code: string, message: string): void {
   ui.setHudHidden(true);
   titleScreen.setAccount(null);
   appBootstrapped = false;
+
+  // Redeploy-induced 401: show the blocking server-update modal with an extra relogin action.
+  let buildChanged = Boolean(
+    knownServerBuildId &&
+      latestMeta?.serverBuildId &&
+      latestMeta.serverBuildId !== knownServerBuildId
+  );
+  if (!buildChanged && knownServerBuildId) {
+    const metaRes = await network.fetchMeta();
+    if (
+      metaRes.ok &&
+      metaRes.meta.serverBuildId &&
+      metaRes.meta.serverBuildId !== knownServerBuildId
+    ) {
+      latestMeta = metaRes.meta;
+      announcementsUI?.setAnnouncements(metaRes.meta.announcements);
+      buildChanged = true;
+    }
+  }
+  if (buildChanged && serverUpdateModal) {
+    triggerServerUpdate({
+      reason: 'meta',
+      serverBuildId: latestMeta?.serverBuildId,
+      message: '登录状态因服务端重部署失效',
+      reloginNeeded: true,
+    });
+    ui.showToast(message, 'error');
+    return;
+  }
+
   authGate.open(code === 'EMAIL_NOT_VERIFIED' ? 'verify' : 'login', knownEmail);
   ui.showToast(message, 'error');
 }
@@ -1136,6 +1292,8 @@ function isAnyModalOpen(): boolean {
     unifiedSettings.isOpen() ||
     connOverlay.isOpen() ||
     roomChat.isOpen() ||
+    Boolean(announcementsUI?.isOpen()) ||
+    Boolean(serverUpdateModal?.isOpen()) ||
     ui.isModalOpen(latestSnapshot, network.playerId) ||
     extPanels.isAnyOpen(latestSnapshot, network.playerId)
   );
@@ -1209,6 +1367,18 @@ function flushMoveSegmentBeforeIntentChange(): void {
 
 // Keyboard input routed exclusively through keybindings SSOT + layered Escape navigation
 window.addEventListener('keydown', (e) => {
+  if (serverUpdateModal?.isOpen()) {
+    e.preventDefault();
+    return;
+  }
+  if (announcementsUI?.isOpen()) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      announcementsUI.close();
+      uiDirty = true;
+    }
+    return;
+  }
   if (unifiedSettings.handleKeyCapture(e) || ui.handleKeyCapture(e)) {
     keys.clear();
     return;
@@ -1400,6 +1570,18 @@ window.addEventListener('keydown', (e) => {
         return;
       }
       if (me && !me.downed && !isAnyModalOpen()) {
+        if (e.shiftKey) {
+          const nearSail = latestSnapshot.tiles.some((t) => {
+            if (t.station !== 'sail' || !t.stationToggle) return false;
+            const wc = tileToWorld(t.gx, t.gz);
+            return Math.hypot(wc.x - me.x, wc.z - me.z) <= 2.8;
+          });
+          if (nearSail) {
+            network.sendAction('foldSail');
+            sendCurrentInput(true, 0);
+            return;
+          }
+        }
         const nearRT = latestSnapshot.tiles.some((t) => {
           if (t.station !== 'researchTable') return false;
           const wc = tileToWorld(t.gx, t.gz);
@@ -1585,7 +1767,9 @@ function frame(now: number): void {
       serverBrowser.isOpen() ||
       pauseMenu.isOpen() ||
       unifiedSettings.isOpen() ||
-      connOverlay.isOpen();
+      connOverlay.isOpen() ||
+      Boolean(announcementsUI?.isOpen()) ||
+      Boolean(serverUpdateModal?.isOpen());
     const modalOpen =
       overlayBlocking ||
       roomChat.isOpen() ||
@@ -1789,7 +1973,12 @@ function frame(now: number): void {
     grid: debugOverlay.isGridEnabled(),
     collision: debugOverlay.isCollisionEnabled(),
     rtt: debugOverlay.isRttEnabled(),
+    playerLabelsForced: renderer.isForcePlayerLabels(),
   },
+  serverBuildId: latestMeta?.serverBuildId ?? knownServerBuildId,
+  announcementsOpen: Boolean(announcementsUI?.isOpen()),
+  announcementsUnread: announcementsUI?.getUnreadCount() ?? 0,
+  updateModalOpen: Boolean(serverUpdateModal?.isOpen()),
 });
 (window as unknown as { __raftDiagnostics?: () => unknown }).__raftDiagnostics = () => {
   const me = latestSnapshot?.players.find((p) => p.id === network.playerId) ?? null;
@@ -1856,7 +2045,10 @@ function frame(now: number): void {
 };
 
 window.addEventListener('pagehide', () => {
+  if (metaPollTimer !== null) window.clearInterval(metaPollTimer);
   unsubUserSettings();
+  announcementsUI?.dispose();
+  serverUpdateModal?.dispose();
   titleScreen.dispose();
   pauseMenu.dispose();
   unifiedSettings.dispose();

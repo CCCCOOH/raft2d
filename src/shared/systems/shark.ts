@@ -416,6 +416,8 @@ export function steerSharkToward(params: {
   nav: Pick<NavigationState, 'raftX' | 'raftZ' | 'raftHeading'>;
   raftMargin?: number;
   islandMargin?: number;
+  /** Angular response damping factor (higher = faster turn). */
+  turnRate?: number;
 }): {
   x: number;
   z: number;
@@ -548,7 +550,7 @@ export function steerSharkToward(params: {
 
   // Final authoritative hard projection guarantees zero penetration!
   const postProj = projectSharkOutOfNoSwimZones(nextX, nextZ, tileList, islands, nav, raftMargin, islandMargin);
-  const smoothTurn = Math.min(1, dt * 8.0);
+  const smoothTurn = Math.min(1, dt * (params.turnRate ?? 8.0));
   const nextAngle = angle + angleDiff(chosenAng, angle) * smoothTurn;
 
   return {

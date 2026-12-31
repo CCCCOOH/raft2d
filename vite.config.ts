@@ -2,6 +2,9 @@ import { defineConfig } from 'vite';
 
 export default defineConfig({
   root: '.',
+  define: {
+    __RAFT_CLIENT_BUILD_ID__: JSON.stringify(String(Date.now())),
+  },
   publicDir: false,
   server: {
     port: 5173,

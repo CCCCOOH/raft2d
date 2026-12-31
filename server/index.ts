@@ -32,14 +32,27 @@ app
     process.exit(1);
   });
 
-function flushAllAndExit(): void {
-  app
-    .close()
-    .catch(() => {})
-    .finally(() => {
-      process.exit(0);
-    });
+let shuttingDown = false;
+
+async function flushAllAndExit(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Server] ${signal} received: attempting cloud save snapshot for active rooms...`);
+  try {
+    await Promise.race([
+      app.flushActiveRooms(),
+      new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+    ]);
+  } catch {
+    // best-effort snapshot before shutdown
+  }
+  try {
+    await app.close();
+  } catch {
+    // ignore shutdown errors
+  }
+  process.exit(0);
 }
 
-process.on('SIGINT', flushAllAndExit);
-process.on('SIGTERM', flushAllAndExit);
+process.on('SIGINT', () => void flushAllAndExit('SIGINT'));
+process.on('SIGTERM', () => void flushAllAndExit('SIGTERM'));

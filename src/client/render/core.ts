@@ -39,9 +39,11 @@ import {
 } from '../../shared/systems/blueprints';
 import {
   SHARK_RAFT_MARGIN,
+  evaluateSharkNoSwim,
   isSharkPointClear,
   projectSharkOutOfNoSwimZones,
 } from '../../shared/systems/shark';
+import { computeSailEfficiency } from '../../shared/systems/navigation';
 import { keybindings } from '../../shared/keybindings';
 import type {
   BuildMode,
@@ -303,6 +305,12 @@ export class GameRenderer {
   private playerRippleTimers = new Map<string, number>();
   private lastLocalSurface: SurfaceZone | null = null;
   private lastLocalInWater: boolean | null = null;
+
+  // Pointer hover tracking for hover-only player name labels (plus /op forced override)
+  private pointerScreenX = -9999;
+  private pointerScreenY = -9999;
+  private pointerInsideWindow = false;
+  private forcePlayerLabels = false;
 
   // Shared immutable geometries & cached materials (zero per-frame/per-entity GPU leaks)
   private sharedGeometries: THREE.BufferGeometry[] = [];
@@ -596,6 +604,9 @@ export class GameRenderer {
     this.resize();
     this.paintPaperGrainOverlay();
     window.addEventListener('resize', this.handleResize);
+    window.addEventListener('pointermove', this.handlePointerMove, { passive: true });
+    window.addEventListener('blur', this.handleWindowBlur);
+    document.documentElement.addEventListener('pointerleave', this.handlePointerLeave);
   }
 
   getSprites(): SpriteLibrary {
@@ -612,6 +623,29 @@ export class GameRenderer {
 
   adjustZoom(delta: number): void {
     this.cameraDist = Math.max(15.5, Math.min(28.5, this.cameraDist + delta * 0.014));
+  }
+
+  private handlePointerMove = (e: PointerEvent): void => {
+    this.pointerScreenX = e.clientX;
+    this.pointerScreenY = e.clientY;
+    this.pointerInsideWindow = true;
+  };
+
+  private handleWindowBlur = (): void => {
+    this.pointerInsideWindow = false;
+  };
+
+  private handlePointerLeave = (): void => {
+    this.pointerInsideWindow = false;
+  };
+
+  /** Toggle forced persistent player labels (server-side /op debug overlay only). */
+  setForcePlayerLabels(enabled: boolean): void {
+    this.forcePlayerLabels = enabled;
+  }
+
+  isForcePlayerLabels(): boolean {
+    return this.forcePlayerLabels;
   }
 
   private handleResize = (): void => {
@@ -2297,9 +2331,29 @@ export class GameRenderer {
         this.aimRing.visible = false;
       }
 
-      // Floating player name badge & downed revive bar (zero DOM rebuilds per frame!)
+      // Hover-only floating player name badge (forced only via /op debug overlay toggle)
       const lp = this.projectToScreen(vis.renderX, vis.renderY + (p.downed ? 1.25 : 2.18), vis.renderZ);
-      if (lp.visible) {
+      let hoveredByPointer = false;
+      const canHover = !modalOpen && this.pointerInsideWindow;
+      if (canHover) {
+        const feet = this.projectToScreen(vis.renderX, vis.renderY, vis.renderZ);
+        const head = this.projectToScreen(vis.renderX, vis.renderY + 1.95, vis.renderZ);
+        if (feet.visible || head.visible) {
+          const cx = (feet.sx + head.sx) * 0.5;
+          const spriteH = Math.abs(feet.sy - head.sy);
+          const halfW = Math.max(20, spriteH * 0.42) + 10;
+          const topY = Math.min(feet.sy, head.sy) - 12;
+          const bottomY = Math.max(feet.sy, head.sy) + 12;
+          hoveredByPointer =
+            this.pointerScreenX >= cx - halfW &&
+            this.pointerScreenX <= cx + halfW &&
+            this.pointerScreenY >= topY &&
+            this.pointerScreenY <= bottomY;
+        }
+      }
+      const showPlayerLabel =
+        !modalOpen && lp.visible && (this.forcePlayerLabels || (canHover && hoveredByPointer));
+      if (showPlayerLabel) {
         vis.labelEl.style.display = 'flex';
         vis.labelEl.style.transform = `translate(${lp.sx}px, ${lp.sy}px) translate(-50%, -100%)`;
         const dotColor = PALETTE.chars[p.charIndex % PALETTE.chars.length].main;
@@ -2373,8 +2427,32 @@ export class GameRenderer {
     } else {
       this.sharkGroup.visible = true;
       this.sharkGroup.position.set(this.sharkRenderX, sWy + (s.phase === 'dead' ? s.deadY : -0.05), this.sharkRenderZ);
-      const showHead = s.phase === 'telegraph' || s.phase === 'bite' || s.phase === 'retreat';
-      this.sharkFinMesh.visible = !showHead;
+      const showHead = s.phase === 'telegraph' || s.phase === 'bite';
+      // Render-layer deck occlusion: logic may pass near/under the raft hull, but the 2.5D deck
+      // projection must never show a clipped dorsal fin. Fade/hide the fin near deck; keep shadow + ripples.
+      const deckEval = evaluateSharkNoSwim(
+        this.sharkRenderX,
+        this.sharkRenderZ,
+        snapshot.tiles,
+        snapshot.islands,
+        smoothNav,
+        0,
+        0
+      );
+      const deckFadeStart = 3.0;
+      const deckFadeEnd = 1.9;
+      const deckFade = Math.max(
+        0,
+        Math.min(1, (deckEval.minRaftEdgeDist - deckFadeEnd) / (deckFadeStart - deckFadeEnd))
+      );
+      const occludedByDeck = !showHead && deckEval.minRaftEdgeDist < deckFadeEnd;
+      const finVisible = !showHead && !occludedByDeck && deckFade > 0.04;
+      this.sharkFinMesh.visible = finVisible;
+      if (finVisible) {
+        this.sharkFinMat.transparent = deckFade < 0.995;
+        this.sharkFinMat.opacity = deckFade;
+        this.sharkFinMat.depthWrite = deckFade >= 0.995;
+      }
       this.sharkHeadMesh.visible = showHead;
 
       if (showHead) {
@@ -2910,7 +2988,12 @@ export class GameRenderer {
             continue;
           }
         } else if (tile.station === 'sail') {
-          label = '调整船帆';
+          const sailEff = computeSailEfficiency(snapshot.nav.windAngle, tile.stationRotation);
+          const windLabel = sailEff >= 0.78 ? '顺风' : sailEff >= 0.42 ? '侧风' : '逆风';
+          const sailDeg = Math.round(((tile.stationRotation * 180) / Math.PI + 360) % 360);
+          label = tile.stationToggle
+            ? `调整船帆 ${sailDeg}° · ${windLabel}${Math.round(sailEff * 100)}% · Shift+E 收起`
+            : '展开船帆 · 顺风推力待命';
         } else if (tile.station === 'steeringWheel') {
           label = '转向 90°';
         } else if (tile.station === 'anchorThrow' || tile.station === 'anchorStationary' || tile.station === 'anchorAdv') {
@@ -3183,6 +3266,9 @@ export class GameRenderer {
 
   dispose(): void {
     window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('pointermove', this.handlePointerMove);
+    window.removeEventListener('blur', this.handleWindowBlur);
+    document.documentElement.removeEventListener('pointerleave', this.handlePointerLeave);
 
     for (const vis of this.tileVisuals.values()) {
       this.scene.remove(vis.group);

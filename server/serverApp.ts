@@ -37,6 +37,7 @@ import {
 } from '../src/shared/account.js';
 import type { AccountProfile, AuthErrorCode } from '../src/shared/account.js';
 import { phaseToRoomStatus } from '../src/shared/rooms.js';
+import { PROTOCOL_VERSION, buildMetaPayload } from '../src/shared/buildInfo.js';
 
 export interface ClientConn {
   id: string;
@@ -81,6 +82,10 @@ export interface RaftServerOptions {
   opEmails?: string[];
   /** Account numeric user ids granted global OP debug permission (env OP_USER_IDS also supported). */
   opUserIds?: string[];
+  /** Explicit server build id; defaults to env SERVER_BUILD_ID or a runtime fingerprint. */
+  serverBuildId?: string;
+  /** Minimum accepted numeric client build id; defaults to env MIN_CLIENT_BUILD_ID or 0. */
+  minClientBuildId?: string;
 }
 
 export interface RaftServerInstance {
@@ -92,6 +97,8 @@ export interface RaftServerInstance {
   accounts: AccountService;
   accountStore: AccountStore;
   start: () => Promise<{ port: number }>;
+  /** Try to snapshot every active room before a graceful shutdown. */
+  flushActiveRooms: () => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -237,6 +244,15 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
   const PORT = opts.port ?? Number(process.env.PORT || 3000);
   const HOST = opts.host ?? '0.0.0.0';
   const SERVER_STARTED_AT = new Date().toISOString();
+  const SERVER_BUILD_ID =
+    String(opts.serverBuildId ?? process.env.SERVER_BUILD_ID ?? '').trim() ||
+    crypto
+      .createHash('sha1')
+      .update(`${PROTOCOL_VERSION}|${SERVER_STARTED_AT}|${process.pid}`)
+      .digest('hex')
+      .slice(0, 12);
+  const MIN_CLIENT_BUILD_ID =
+    String(opts.minClientBuildId ?? process.env.MIN_CLIENT_BUILD_ID ?? '0').trim() || '0';
   const DIST_DIR = opts.distDir ?? path.resolve(process.cwd(), 'dist');
   const SAVE_DIR = opts.saveDir ?? path.resolve(process.cwd(), 'data', 'saves');
   const ENABLE_DISK_SAVES = opts.enableDiskSaves ?? true;
@@ -775,6 +791,12 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const method = (req.method || 'GET').toUpperCase();
+    res.setHeader('X-Server-Build', SERVER_BUILD_ID);
+
+    if (reqUrl.pathname === '/api/meta') {
+      sendJson(res, 200, buildMetaPayload(SERVER_BUILD_ID, MIN_CLIENT_BUILD_ID, SERVER_STARTED_AT));
+      return;
+    }
 
     if (reqUrl.pathname === '/health') {
       registry.pruneExpiredRooms(Date.now());
@@ -782,6 +804,9 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       const perfs = roomList.map((r) => buildPerfMetrics(r));
       sendJson(res, 200, {
         ok: true,
+        serverBuildId: SERVER_BUILD_ID,
+        protocolVersion: PROTOCOL_VERSION,
+        minClientBuildId: MIN_CLIENT_BUILD_ID,
         startedAt: SERVER_STARTED_AT,
         uptimeSec: Math.round(process.uptime()),
         broadcastEvery: STATE_BROADCAST_EVERY,
@@ -1400,6 +1425,25 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
 
       if (msg.type === 'join') {
         const now = Date.now();
+        const clientBuild = String(msg.clientBuildId ?? '').trim();
+        if (
+          clientBuild &&
+          /^\d+$/.test(clientBuild) &&
+          /^\d+$/.test(MIN_CLIENT_BUILD_ID) &&
+          Number(clientBuild) < Number(MIN_CLIENT_BUILD_ID)
+        ) {
+          send(ws, {
+            type: 'error',
+            code: 'BUILD_MISMATCH',
+            message: '客户端版本过旧，服务端已完成更新，请刷新页面后重试',
+          });
+          try {
+            ws.close(4426);
+          } catch {
+            // ignore
+          }
+          return;
+        }
         if (conn.userId === null || !conn.accountKey) {
           send(ws, { type: 'error', code: 'AUTH_REQUIRED', message: '请先登录并完成邮箱验证' });
           return;
@@ -1552,6 +1596,9 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
           isHost: room.hostId === conn.id,
           isOp: connIsOp,
           debugAllowed: connIsOp,
+          serverBuildId: SERVER_BUILD_ID,
+          minClientBuildId: MIN_CLIENT_BUILD_ID,
+          protocolVersion: PROTOCOL_VERSION,
           chatHistory: room.chatHistory,
           roomInfo: summary,
           profile: accounts.loadProfile(conn.userId) ?? liveProfile,
@@ -1865,6 +1912,32 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       });
     });
 
+  const flushActiveRooms = async (): Promise<void> => {
+    const activeRooms = Array.from(registry.rooms.values()).filter(
+      (room) => room.clients.size > 0 || room.sim.phase !== 'lobby'
+    );
+    if (activeRooms.length === 0) return;
+    await Promise.allSettled(
+      activeRooms.map(async (room) => {
+        try {
+          if (room.clients.size > 0) {
+            broadcastChat(room, {
+              senderId: 'system',
+              senderName: '系统',
+              charIndex: 0,
+              text: '服务器即将更新，正在保存当前对局云存档...',
+              system: true,
+            });
+          }
+          await saveRoomNow(room, [], true);
+          persistRoomProgress(room, Date.now());
+        } catch (err) {
+          console.error(`[CloudSave] Shutdown snapshot failed for room ${room.code}:`, err);
+        }
+      })
+    );
+  };
+
   const close = async (): Promise<void> => {
     clearInterval(simTimer);
     clearInterval(heartbeatTimer);
@@ -1886,5 +1959,5 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     }
   };
 
-  return { server, wss, registry, cloudStore, db, accounts, accountStore, start, close };
+  return { server, wss, registry, cloudStore, db, accounts, accountStore, start, flushActiveRooms, close };
 }

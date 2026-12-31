@@ -1,4 +1,6 @@
 import { tileKey } from '../shared/constants';
+import type { ServerMeta } from '../shared/buildInfo';
+import { CLIENT_BUILD_ID } from './buildId';
 import type { AccountProfile } from '../shared/account';
 import { SESSION_STORAGE_KEY } from './auth/accountClient';
 import type {
@@ -53,6 +55,8 @@ export interface NetworkCallbacks {
   onReconnectExhausted?: (roomCode: string) => void;
   onProfileSync?: (profile: AccountProfile) => void;
   onAuthRequired?: (code: string, message: string) => void;
+  onServerBuild?: (buildId: string) => void;
+  onBuildMismatch?: (info: { reason: 'meta' | 'http426' | 'ws'; serverBuildId?: string; message?: string }) => void;
 }
 
 export interface JoinOptions {
@@ -100,6 +104,8 @@ export class GameNetwork {
   private simJitterMs = 0;
   private simLossRate = 0;
   private pendingLeaveResolvers: Array<(res: { savedAt?: number }) => void> = [];
+  private updateFrozen = false;
+  private mismatchNotified = false;
 
   connected = false;
   playerId: string | null = null;
@@ -115,6 +121,7 @@ export class GameNetwork {
   roomInfo: RoomPublicSummary | null = null;
   isHost = false;
   isOp = false;
+  serverBuildId = '';
   debugAllowed = false;
   pingMs: number | null = null;
   lastPacketBytes = 0;
@@ -177,6 +184,101 @@ export class GameNetwork {
     this.clearRoomStateLocal();
   }
 
+  /** Freeze socket reconnect + outbound sends during a blocking server-update state. */
+  freezeForUpdate(): void {
+    this.updateFrozen = true;
+    this.reconnectAttempts = 0;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  isUpdateFrozen(): boolean {
+    return this.updateFrozen;
+  }
+
+  notifyBuildMismatch(
+    reason: 'meta' | 'http426' | 'ws',
+    message?: string,
+    serverBuildId?: string
+  ): void {
+    if (this.mismatchNotified) return;
+    this.mismatchNotified = true;
+    this.freezeForUpdate();
+    this.cb.onBuildMismatch?.({ reason, message, serverBuildId });
+  }
+
+  private isBuildMismatchResponse(resp: Response, data?: unknown): boolean {
+    if (resp.status === 426) return true;
+    const code = (data as { code?: unknown } | null)?.code;
+    return code === 'BUILD_MISMATCH';
+  }
+
+  private noteBuildHeader(resp: Response): void {
+    const headerBuild = resp.headers.get('X-Server-Build') || '';
+    if (!headerBuild) return;
+    if (!this.serverBuildId) {
+      this.serverBuildId = headerBuild;
+      return;
+    }
+    if (headerBuild !== this.serverBuildId) {
+      this.notifyBuildMismatch('meta', `服务端构建号已变更为 ${headerBuild}`, headerBuild);
+    }
+  }
+
+  private handleOfflineMismatch(resp: Response, data?: unknown): boolean {
+    if (!this.isBuildMismatchResponse(resp, data)) return false;
+    const errText = String((data as { error?: unknown } | null)?.error ?? '服务已更新，请刷新页面');
+    this.notifyBuildMismatch('http426', errText);
+    return true;
+  }
+
+  async fetchMeta(): Promise<
+    { ok: true; meta: ServerMeta } | { ok: false; error: string }
+  > {
+    try {
+      const resp = await fetch('/api/meta', {
+        cache: 'no-store',
+        headers: this.authHeaders(),
+      });
+      let data: unknown = null;
+      try {
+        data = await resp.json();
+      } catch {
+        data = null;
+      }
+      if (this.isBuildMismatchResponse(resp, data)) {
+        const errText = String((data as { error?: unknown } | null)?.error ?? '服务已更新，请刷新页面');
+        this.notifyBuildMismatch('http426', errText);
+        return { ok: false, error: errText };
+      }
+      if (!resp.ok || !data || typeof data !== 'object') {
+        return { ok: false, error: '无法获取服务端版本信息' };
+      }
+      const payload = data as Partial<ServerMeta>;
+      const headerBuild = resp.headers.get('X-Server-Build') || '';
+      const meta: ServerMeta = {
+        serverBuildId: String(payload.serverBuildId || headerBuild || ''),
+        protocolVersion: Number(payload.protocolVersion ?? 0),
+        minClientBuildId: String(payload.minClientBuildId ?? '0'),
+        announcements: Array.isArray(payload.announcements) ? payload.announcements : [],
+        startedAt: typeof payload.startedAt === 'string' ? payload.startedAt : undefined,
+      };
+      if (meta.serverBuildId) this.serverBuildId = meta.serverBuildId;
+      return { ok: true, meta };
+    } catch {
+      return { ok: false, error: '获取服务端版本信息失败' };
+    }
+  }
+
   private notifyAuthFailure(code = 'SESSION_INVALID', message = '登录状态已失效，请重新登录'): void {
     this.manualClose = true;
     this.lastJoinPayload = null;
@@ -213,12 +315,16 @@ export class GameNetwork {
         cache: 'no-store',
         headers: this.authHeaders(),
       });
+      this.noteBuildHeader(resp);
       const data = (await resp.json()) as {
         ok?: boolean;
         worlds?: CloudWorldSummary[];
         error?: string;
       };
       if (!resp.ok || !data.ok || !Array.isArray(data.worlds)) {
+        if (this.handleOfflineMismatch(resp, data)) {
+          return { ok: false, error: '服务已更新，请刷新页面' };
+        }
         if ((resp.status === 401 || resp.status === 403) && typeof (data as { code?: string }).code === 'string') {
           this.notifyAuthFailure((data as { code?: string }).code);
         }
@@ -240,12 +346,16 @@ export class GameNetwork {
         headers: this.authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ name }),
       });
+      this.noteBuildHeader(resp);
       const data = (await resp.json()) as {
         ok?: boolean;
         world?: CloudWorldSummary;
         error?: string;
       };
       if (!resp.ok || !data.ok) {
+        if (this.handleOfflineMismatch(resp, data)) {
+          return { ok: false, error: '服务已更新，请刷新页面' };
+        }
         if (resp.status === 401 || resp.status === 403) {
           this.notifyAuthFailure((data as { code?: string }).code, data.error);
         }
@@ -265,6 +375,7 @@ export class GameNetwork {
         method: 'DELETE',
         headers: this.authHeaders(),
       });
+      this.noteBuildHeader(resp);
       const data = (await resp.json()) as {
         ok?: boolean;
         worldId?: string;
@@ -272,6 +383,9 @@ export class GameNetwork {
         error?: string;
       };
       if (!resp.ok || !data.ok) {
+        if (this.handleOfflineMismatch(resp, data)) {
+          return { ok: false, error: '服务已更新，请刷新页面' };
+        }
         if (resp.status === 401 || resp.status === 403) {
           this.notifyAuthFailure(data.code, data.error);
         }
@@ -309,6 +423,7 @@ export class GameNetwork {
       difficulty,
       password: options?.password,
       createIfMissing: options?.createIfMissing ?? false,
+      clientBuildId: CLIENT_BUILD_ID,
     };
     this.manualClose = false;
 
@@ -427,6 +542,7 @@ export class GameNetwork {
     const t0 = performance.now();
     try {
       const resp = await fetch(url, { cache: 'no-store', headers: this.authHeaders() });
+      this.noteBuildHeader(resp);
       const latencyMs = Math.max(1, Math.round(performance.now() - t0));
       const data = (await resp.json()) as {
         ok?: boolean;
@@ -435,6 +551,9 @@ export class GameNetwork {
         code?: string;
       };
       if (!resp.ok || !data.ok || !Array.isArray(data.rooms)) {
+        if (this.handleOfflineMismatch(resp, data)) {
+          return { ok: false, error: '服务已更新，请刷新页面' };
+        }
         if (resp.status === 401 || resp.status === 403) {
           this.notifyAuthFailure(data.code || 'SESSION_INVALID', data.error || '请先登录并完成邮箱验证');
         }
@@ -482,6 +601,7 @@ export class GameNetwork {
         headers: this.authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ ...req }),
       });
+      this.noteBuildHeader(resp);
       const data = (await resp.json()) as {
         ok?: boolean;
         room?: RoomPublicSummary;
@@ -491,6 +611,13 @@ export class GameNetwork {
         activeRoomId?: string;
       };
       if (!resp.ok || !data.ok || !data.room) {
+        if (this.handleOfflineMismatch(resp, data)) {
+          return {
+            ok: false,
+            code: 'BUILD_MISMATCH',
+            error: '服务已更新，请刷新页面',
+          };
+        }
         if (resp.status === 401 || resp.status === 403) {
           this.notifyAuthFailure(data.code, data.error);
         }
@@ -691,6 +818,10 @@ export class GameNetwork {
           this.isHost = Boolean(msg.isHost);
           this.isOp = Boolean(msg.isOp ?? msg.debugAllowed);
           this.debugAllowed = Boolean(msg.debugAllowed ?? msg.isOp);
+          if (msg.serverBuildId) {
+            this.serverBuildId = msg.serverBuildId;
+            this.cb.onServerBuild?.(msg.serverBuildId);
+          }
           this.cb.onWelcome({
             playerId: msg.playerId,
             playerToken: msg.playerToken,
@@ -733,6 +864,10 @@ export class GameNetwork {
         } else if (msg.type === 'profileSync') {
           this.cb.onProfileSync?.(msg.profile);
         } else if (msg.type === 'error') {
+          if (msg.code === 'BUILD_MISMATCH') {
+            this.notifyBuildMismatch('ws', msg.message || '服务已更新，请刷新页面');
+            return;
+          }
           if (msg.code && JOIN_REJECT_CODES.has(msg.code)) {
             this.lastJoinPayload = null;
             this.reconnectAttempts = 0;
@@ -766,10 +901,10 @@ export class GameNetwork {
         resolve({});
       }
 
-      if (this.manualClose) return;
+      if (this.manualClose || this.updateFrozen) return;
 
       const scheduleReconnect = () => {
-        if (this.manualClose) return;
+        if (this.manualClose || this.updateFrozen) return;
         // Only auto-reconnect when actively in or joining a room, with bounded attempts (no infinite loop!)
         if (!this.lastJoinPayload) return;
         this.reconnectAttempts += 1;
@@ -789,6 +924,10 @@ export class GameNetwork {
         }
       };
 
+      if (ev.code === 4426) {
+        this.notifyBuildMismatch('ws', '服务端已更新，请刷新页面');
+        return;
+      }
       if (ev.code === 4401) {
         this.notifyAuthFailure('AUTH_REQUIRED', '请先登录并完成邮箱验证');
         return;
@@ -820,6 +959,7 @@ export class GameNetwork {
   }
 
   send(msg: ClientMessage): void {
+    if (this.updateFrozen) return;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       if (this.simLossRate > 0 && msg.type === 'input' && Math.random() < this.simLossRate) {
         return;
@@ -838,6 +978,7 @@ export class GameNetwork {
   }
 
   sendInput(input: ClientInput, force = false): number | null {
+    if (this.updateFrozen) return null;
     const qx = Math.round(input.aimX * 10);
     const qz = Math.round(input.aimZ * 10);
     const isMoving = Math.abs(input.mx) > 0.01 || Math.abs(input.mz) > 0.01;

@@ -20,6 +20,15 @@ export {
 } from './navigationOverlays';
 export { AuthGateUI, type AuthGateCallbacks } from './authGate';
 export {
+  AnnouncementsUI,
+  ServerUpdateModal,
+  loadReadAnnouncementIds,
+  saveReadAnnouncementIds,
+  type AnnouncementsUICallbacks,
+  type ServerUpdateInfo,
+  type ServerUpdateModalCallbacks,
+} from './serverUpdates';
+export {
   createProceduralIcon,
   getProceduralIconSpec,
   listProceduralIconNames,

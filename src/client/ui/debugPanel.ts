@@ -17,6 +17,8 @@ export interface DebugPanelCallbacks {
   onToggleCollisionOverlay?: (enabled: boolean) => void;
   isRttOverlayEnabled?: () => boolean;
   onToggleRttOverlay?: (enabled: boolean) => void;
+  isPlayerLabelsForced?: () => boolean;
+  onTogglePlayerLabelsForced?: (enabled: boolean) => void;
 }
 
 const SHARK_PHASE_LABELS: Record<GameSnapshot['shark']['phase'], string> = {
@@ -58,6 +60,7 @@ export class DebugModifierPanel {
   private gridBtn!: HTMLButtonElement;
   private collisionBtn!: HTMLButtonElement;
   private rttBtn!: HTMLButtonElement;
+  private playerLabelsBtn!: HTMLButtonElement;
   private permissionEl!: HTMLDivElement;
   private metricsEl!: HTMLDivElement;
 
@@ -82,7 +85,7 @@ export class DebugModifierPanel {
     });
 
     this.body = document.createElement('div');
-    this.body.className = 'ink-box debug-panel-body hidden';
+    this.body.className = 'ink-box debug-panel-body custom-scrollbar hidden';
     this.buildBody();
 
     this.wrap.append(this.toggleBtn, this.body);
@@ -306,7 +309,12 @@ export class DebugModifierPanel {
       this.cb.onToggleRttOverlay?.(next);
       this.syncOverlayButtons();
     });
-    localGrid.append(this.gridBtn, this.collisionBtn, this.rttBtn);
+    this.playerLabelsBtn = mkBtn('角色标签常驻: 关', () => {
+      const next = !(this.cb.isPlayerLabelsForced?.() ?? false);
+      this.cb.onTogglePlayerLabelsForced?.(next);
+      this.syncOverlayButtons();
+    });
+    localGrid.append(this.gridBtn, this.collisionBtn, this.rttBtn, this.playerLabelsBtn);
     secLocal.append(hLocal, localGrid);
 
     // Section 5: Live telemetry
@@ -332,6 +340,9 @@ export class DebugModifierPanel {
     this.collisionBtn.classList.toggle('is-on', colOn);
     this.rttBtn.textContent = `RTT 调试叠加: ${rttOn ? '开' : '关'}`;
     this.rttBtn.classList.toggle('is-on', rttOn);
+    const labelsOn = Boolean(this.cb.isPlayerLabelsForced?.());
+    this.playerLabelsBtn.textContent = `角色标签常驻: ${labelsOn ? '开' : '关'}`;
+    this.playerLabelsBtn.classList.toggle('is-on', labelsOn);
   }
 
   update(

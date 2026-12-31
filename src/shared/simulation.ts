@@ -78,6 +78,7 @@ import {
   computeMetalDetectorSignal,
   computeRadarBlips,
   computeRaftOrbitParams,
+  computeSailEfficiency,
   computeSharkAttackAnchor,
   createInitialClock,
   createInitialNavState,
@@ -100,6 +101,7 @@ import {
   getWorldNodeLoot,
   isBlueprintPlaceableMode,
   isPointInsideIslandCore,
+  isSharkPointClear,
   isTileSharkProof,
   matchCookingRecipe,
   normalizeBuildRotation,
@@ -320,6 +322,9 @@ export class RaftSimulation {
       windupProgress: 0,
       staggerHits: 0,
       deadY: 0,
+      stuckTimer: 0,
+      stuckX: undefined,
+      stuckZ: undefined,
     };
   }
 
@@ -1267,6 +1272,40 @@ export class RaftSimulation {
       if (tile && tile.station === 'sail') {
         tile.stationRotation = msg.angle;
         tile.stationToggle = true;
+      }
+      return;
+    }
+
+    if (msg.action === 'foldSail') {
+      let target: TileState | undefined;
+      if (msg.stationKey) {
+        const candidate = this.tiles.get(msg.stationKey);
+        if (candidate && candidate.station === 'sail') {
+          const wc = tileToWorld(candidate.gx, candidate.gz);
+          if (Math.hypot(wc.x - p.x, wc.z - p.z) <= 3.0) target = candidate;
+        }
+      } else {
+        let bestD = Infinity;
+        for (const t of this.tiles.values()) {
+          if (t.station !== 'sail' || !t.stationToggle) continue;
+          const wc = tileToWorld(t.gx, t.gz);
+          const d = Math.hypot(wc.x - p.x, wc.z - p.z);
+          if (d <= 3.0 && d < bestD) {
+            bestD = d;
+            target = t;
+          }
+        }
+      }
+      if (target) {
+        target.stationToggle = false;
+        this.emitEvent({
+          kind: 'splash',
+          x: p.x,
+          z: p.z,
+          text: '船帆已收起（顺风推力暂停）',
+          color: '#c9b889',
+          playerId: p.id,
+        });
       }
       return;
     }
@@ -4766,9 +4805,27 @@ export class RaftSimulation {
       return;
     }
     if (st === 'sail') {
-      bestTile.stationRotation = (bestTile.stationRotation + Math.PI / 4) % (Math.PI * 2);
-      bestTile.stationToggle = true;
-      this.emitEvent({ kind: 'splash', x: wc.x, z: wc.z, text: `调整船帆角度 (${Math.round((bestTile.stationRotation * 180) / Math.PI)}°)`, color: '#d4c49a', playerId: p.id });
+      const wasFolded = !bestTile.stationToggle;
+      if (wasFolded) {
+        bestTile.stationToggle = true;
+      } else {
+        bestTile.stationRotation = (bestTile.stationRotation + Math.PI / 4) % (Math.PI * 2);
+      }
+      const eff = computeSailEfficiency(this.nav.windAngle, bestTile.stationRotation);
+      const windLabel = eff >= 0.78 ? '顺风' : eff >= 0.42 ? '侧风' : '逆风';
+      const deg = Math.round(((bestTile.stationRotation * 180) / Math.PI + 360) % 360);
+      const pct = Math.round(eff * 100);
+      const headingDeg = Math.round(((this.nav.raftHeading * 180) / Math.PI + 360) % 360);
+      this.emitEvent({
+        kind: 'splash',
+        x: wc.x,
+        z: wc.z,
+        text: wasFolded
+          ? `展开船帆 · ${windLabel} ${pct}% · 帆向 ${deg}° · 航向 ${headingDeg}°`
+          : `调整船帆 · ${windLabel} ${pct}% · 帆向 ${deg}° · 航向 ${headingDeg}°`,
+        color: eff >= 0.78 ? '#9fe08a' : eff >= 0.42 ? '#e6cf8a' : '#e09a8a',
+        playerId: p.id,
+      });
       return;
     }
     if (st === 'steeringWheel') {
@@ -5256,25 +5313,143 @@ export class RaftSimulation {
     }
   }
 
+  /**
+   * Clamp patrol targets away from island shorelines and narrow raft-island channels.
+   * When the raft is anchored near land, the shark is kept on an outer open-water orbit.
+   */
+  private clampSharkPatrolTarget(
+    targetX: number,
+    targetZ: number,
+    orbit: { cx: number; cz: number; outerR: number },
+    nearIsland: boolean,
+    baseRadius: number
+  ): { x: number; z: number } {
+    const islandMargin = nearIsland ? 2.75 : 1.75;
+    const proj = projectSharkOutOfNoSwimZones(
+      targetX,
+      targetZ,
+      this.tiles.values(),
+      this.islands,
+      this.nav,
+      1.15,
+      islandMargin
+    );
+    let tx = proj.x;
+    let tz = proj.z;
+    if (proj.pushed) {
+      const push = nearIsland ? 2.8 : 1.4;
+      tx += proj.normalX * push;
+      tz += proj.normalZ * push;
+    }
+    if (!isSharkPointClear(tx, tz, this.tiles.values(), this.islands, this.nav, 1.15, islandMargin)) {
+      const ang = Math.atan2(tz - orbit.cz, tx - orbit.cx);
+      const r = Math.max(baseRadius, orbit.outerR + (nearIsland ? 4.8 : 3.8));
+      tx = orbit.cx + Math.cos(ang) * r;
+      tz = orbit.cz + Math.sin(ang) * r;
+      if (!isSharkPointClear(tx, tz, this.tiles.values(), this.islands, this.nav, 1.05, islandMargin)) {
+        tx = orbit.cx + Math.cos(ang + Math.PI) * r;
+        tz = orbit.cz + Math.sin(ang + Math.PI) * r;
+      }
+    }
+    return { x: tx, z: tz };
+  }
+
+  /** Progress watchdog: if the shark is pinched/jittering near a shore for too long, force RETREAT. */
+  private updateSharkStuckRecovery(
+    s: SharkState,
+    dt: number,
+    orbit: { cx: number; cz: number; outerR: number }
+  ): void {
+    const active =
+      s.phase === 'patrol' ||
+      s.phase === 'cooldown' ||
+      s.phase === 'approach' ||
+      s.phase === 'retreat';
+    if (!active) {
+      s.stuckTimer = 0;
+      s.stuckX = s.x;
+      s.stuckZ = s.z;
+      return;
+    }
+    if (s.stuckX === undefined || s.stuckZ === undefined) {
+      s.stuckX = s.x;
+      s.stuckZ = s.z;
+      s.stuckTimer = 0;
+      return;
+    }
+    const moved = Math.hypot(s.x - s.stuckX, s.z - s.stuckZ);
+    if (moved < Math.max(0.012, dt * 0.22)) {
+      s.stuckTimer = (s.stuckTimer ?? 0) + dt;
+    } else {
+      s.stuckTimer = 0;
+      s.stuckX = s.x;
+      s.stuckZ = s.z;
+    }
+    if ((s.stuckTimer ?? 0) < 1.35) return;
+
+    // Choose a safe outward direction strongly repelled from the nearest island shoreline.
+    let rx = s.x - orbit.cx;
+    let rz = s.z - orbit.cz;
+    const rl = Math.hypot(rx, rz) || 1;
+    rx /= rl;
+    rz /= rl;
+    let nearestD = Infinity;
+    let ax = 0;
+    let az = 0;
+    for (const isl of this.islands) {
+      const { lx, lz } = oceanWorldToLocal(isl.wx, isl.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+      const d = Math.hypot(s.x - lx, s.z - lz);
+      if (d < nearestD) {
+        nearestD = d;
+        const dd = d || 1;
+        ax = (s.x - lx) / dd;
+        az = (s.z - lz) / dd;
+      }
+    }
+    if (nearestD < 28) {
+      rx = rx * 0.28 + ax * 0.72;
+      rz = rz * 0.28 + az * 0.72;
+      const cl = Math.hypot(rx, rz) || 1;
+      rx /= cl;
+      rz /= cl;
+    }
+    s.stuckTimer = 0;
+    s.stuckX = s.x;
+    s.stuckZ = s.z;
+    if (s.phase === 'retreat') {
+      s.orbitDir = s.orbitDir === 1 ? -1 : 1;
+      s.retreatDirX = rx;
+      s.retreatDirZ = rz;
+    } else {
+      this.enterSharkRetreat(s, Boolean(s.targetPlayerId), rx, rz);
+    }
+  }
+
   private updateSharkLobby(dt: number): void {
     const s = this.shark;
     const orbit = computeRaftOrbitParams(this.tiles.values());
     const r = Math.max(7.8, orbit.outerR + 3.6);
     s.orbitAngle += dt * 0.45 * s.orbitDir;
-    const tx = orbit.cx + Math.cos(s.orbitAngle) * r;
-    const tz = orbit.cz + Math.sin(s.orbitAngle) * r;
+    const target = this.clampSharkPatrolTarget(
+      orbit.cx + Math.cos(s.orbitAngle) * r,
+      orbit.cz + Math.sin(s.orbitAngle) * r,
+      orbit,
+      this.islands.length > 0,
+      r
+    );
     const steered = steerSharkToward({
       x: s.x,
       z: s.z,
       angle: s.angle,
-      targetX: tx,
-      targetZ: tz,
+      targetX: target.x,
+      targetZ: target.z,
       speed: 4.0,
       dt,
       preferDir: s.orbitDir,
       tiles: this.tiles.values(),
       islands: this.islands,
       nav: this.nav,
+      turnRate: 6.0,
     });
     s.x = steered.x;
     s.z = steered.z;
@@ -5392,25 +5567,35 @@ export class RaftSimulation {
       s.phaseTimer = s.biteCooldown;
     }
 
+    // Anti-jitter / anti-beaching watchdog: escape pinched channels with an outward RETREAT.
+    this.updateSharkStuckRecovery(s, dt, orbit);
+
     if (!diff.hostileEnemies) {
       s.phase = 'patrol';
       s.aggroSuppressed = true;
       s.orbitAngle += dt * 0.4 * s.orbitDir;
-      const r = orbit.outerR + 3.6;
-      const tx = orbit.cx + Math.cos(s.orbitAngle) * r;
-      const tz = orbit.cz + Math.sin(s.orbitAngle) * r;
+      const nearIsl = this.nearestIslandClearance < SHARK_CONFIG.ISLAND_SAFE_DIST + 1.5;
+      const r = orbit.outerR + (nearIsl ? 4.5 : 3.6);
+      const target = this.clampSharkPatrolTarget(
+        orbit.cx + Math.cos(s.orbitAngle) * r,
+        orbit.cz + Math.sin(s.orbitAngle) * r,
+        orbit,
+        nearIsl,
+        r
+      );
       const steered = steerSharkToward({
         x: s.x,
         z: s.z,
         angle: s.angle,
-        targetX: tx,
-        targetZ: tz,
+        targetX: target.x,
+        targetZ: target.z,
         speed: 4.2,
         dt,
         preferDir: s.orbitDir,
         tiles: this.tiles.values(),
         islands: this.islands,
         nav: this.nav,
+        turnRate: nearIsl ? 5.0 : 8.0,
       });
       s.x = steered.x;
       s.z = steered.z;
@@ -5475,6 +5660,7 @@ export class RaftSimulation {
         tiles: this.tiles.values(),
         islands: this.islands,
         nav: this.nav,
+        turnRate: 6.0,
       });
       s.x = steered.x;
       s.z = steered.z;
@@ -5508,22 +5694,29 @@ export class RaftSimulation {
         s.phase = 'patrol';
       }
 
-      const r = raftOuterR + 3.5;
+      const nearIsl = this.nearestIslandClearance < SHARK_CONFIG.ISLAND_SAFE_DIST + 1.5;
+      const r = raftOuterR + (nearIsl ? 4.5 : 3.5);
       s.orbitAngle += dt * 0.44 * s.orbitDir;
-      const targetOx = orbit.cx + Math.cos(s.orbitAngle) * r;
-      const targetOz = orbit.cz + Math.sin(s.orbitAngle) * r;
+      const target = this.clampSharkPatrolTarget(
+        orbit.cx + Math.cos(s.orbitAngle) * r,
+        orbit.cz + Math.sin(s.orbitAngle) * r,
+        orbit,
+        nearIsl,
+        r
+      );
       const steered = steerSharkToward({
         x: s.x,
         z: s.z,
         angle: s.angle,
-        targetX: targetOx,
-        targetZ: targetOz,
+        targetX: target.x,
+        targetZ: target.z,
         speed: Math.max(3.8, r * 0.46),
         dt,
         preferDir: s.orbitDir,
         tiles: this.tiles.values(),
         islands: this.islands,
         nav: this.nav,
+        turnRate: nearIsl ? 5.0 : 8.0,
       });
       s.x = steered.x;
       s.z = steered.z;

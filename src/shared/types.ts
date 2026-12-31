@@ -660,6 +660,10 @@ export interface SharkState {
   windupProgress: number;
   staggerHits: number;
   deadY: number;
+  /** Anti-beaching progress watchdog (optional; reset on meaningful displacement). */
+  stuckTimer?: number;
+  stuckX?: number;
+  stuckZ?: number;
 }
 
 export interface SharkBaitEntity {
@@ -1288,6 +1292,7 @@ export type ClientActionType =
   | 'toggleDive'
   | 'toggleFloor'
   | 'setSailAngle'
+  | 'foldSail'
   | 'setEngineState'
   | 'setReceiverCode'
   | 'setSignText'
@@ -1359,7 +1364,8 @@ export type RoomErrorCode =
   | 'AUTH_REQUIRED'
   | 'SESSION_INVALID'
   | 'EMAIL_NOT_VERIFIED'
-  | 'DEBUG_FORBIDDEN';
+  | 'DEBUG_FORBIDDEN'
+  | 'BUILD_MISMATCH';
 
 export interface RoomPublicSummary {
   roomId: string;
@@ -1404,6 +1410,7 @@ export type ClientMessage =
       difficulty?: DifficultyId;
       password?: string;
       createIfMissing?: boolean;
+      clientBuildId?: string;
     }
   | { type: 'leaveRoom' }
   | { type: 'saveAndLeave' }
@@ -1437,6 +1444,9 @@ export type ServerMessage =
       chatHistory?: ChatMessage[];
       roomInfo?: RoomPublicSummary;
       profile?: AccountProfile;
+      serverBuildId?: string;
+      minClientBuildId?: string;
+      protocolVersion?: number;
     }
   | { type: 'profileSync'; profile: AccountProfile }
   | { type: 'roomInfo'; room: RoomPublicSummary }

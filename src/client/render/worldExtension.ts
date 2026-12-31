@@ -746,6 +746,7 @@ export class WorldRenderExtension {
                 : false,
           isFlower: t.crop?.isFlower,
           isTree: t.crop?.isTree,
+          rotation: t.stationRotation,
           filled:
             t.stationCount > 0 ||
             t.stationFuel > 20 ||
@@ -755,7 +756,8 @@ export class WorldRenderExtension {
         };
         const tex = getStationTexture(t.station, stState);
         const baseOp = t.floor === 1 && activeFloor === 0 ? 0.45 : 1.0;
-        const matKey = `st_${t.station}_${stState.phase}_${stState.frame}_${stState.toggle ? 1 : 0}_${stState.growth !== undefined ? (stState.growth < 0.35 ? 0 : stState.growth < 0.85 ? 1 : 2) : 'n'}_${stState.wet ? 1 : 0}_${stState.filled ? 1 : 0}`;
+        const rotBin = String(((Math.round(((t.stationRotation * 180) / Math.PI) / 45) % 8) + 8) % 8);
+        const matKey = `st_${t.station}_${stState.phase}_${stState.frame}_${stState.toggle ? 1 : 0}_${stState.growth !== undefined ? (stState.growth < 0.35 ? 0 : stState.growth < 0.85 ? 1 : 2) : 'n'}_${stState.wet ? 1 : 0}_${stState.filled ? 1 : 0}_${t.station === 'sail' ? rotBin : 'n'}`;
         const mat = this.getSpriteMat(matKey, tex, baseOp);
 
         let sm = this.stationMeshes.get(k);
@@ -768,11 +770,20 @@ export class WorldRenderExtension {
         }
         const yPos = wy + (t.floor === 1 ? 3.2 : 1.05);
         sm.position.set(wc.x, yPos, wc.z);
+        sm.scale.setScalar(1);
         if (this.camera) {
           sm.quaternion.copy(this.camera.quaternion);
           if (t.station === 'streamer') sm.rotateZ(snap.nav.windAngle * 0.2);
         } else {
           sm.rotation.set(-0.55, 0, t.station === 'streamer' ? snap.nav.windAngle * 0.25 : 0);
+        }
+        if (t.station === 'sail') {
+          // Clear instant 2.5D state feedback: unfurled sail swells wider and flutters, furled sits compact.
+          const sailPulse = t.stationToggle
+            ? 1.06 + Math.sin(smoothTime * 3.2 + wc.x * 1.7) * 0.035
+            : 0.93;
+          sm.scale.setScalar(sailPulse);
+          sm.position.y += t.stationToggle ? Math.sin(smoothTime * 4.1 + wc.z) * 0.03 : 0;
         }
 
         // Sign text labels & extended station working progress bars!

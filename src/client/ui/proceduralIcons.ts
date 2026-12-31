@@ -5,6 +5,7 @@
 
 export type ProceduralIconName =
   | 'anchor'
+  | 'bell'
   | 'arrowLeft'
   | 'arrowRight'
   | 'book'
@@ -69,6 +70,14 @@ const ICONS: Record<ProceduralIconName, ProceduralIconSpec> = {
       { tag: 'line', attrs: stroke({ x1: 8, y1: 10.5, x2: 16, y2: 10.5 }) },
       { tag: 'path', attrs: stroke({ d: 'M4 14c0 4 3.6 6 8 6s8-2 8-6' }) },
       { tag: 'path', attrs: stroke({ d: 'M4 14l-1.8-2.2M4 14l2.6-1.2M20 14l1.8-2.2M20 14l-2.6-1.2' }) },
+    ],
+  },
+  bell: {
+    viewBox: '0 0 24 24',
+    shapes: [
+      { tag: 'path', attrs: stroke({ d: 'M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.6 2.1H4.9z' }) },
+      { tag: 'path', attrs: stroke({ d: 'M10 19.2a2.2 2.2 0 0 0 4 0' }) },
+      { tag: 'line', attrs: stroke({ x1: 12, y1: 3.6, x2: 12, y2: 5.6 }) },
     ],
   },
   arrowLeft: {

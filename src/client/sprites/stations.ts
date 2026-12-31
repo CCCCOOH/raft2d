@@ -12,6 +12,7 @@ export interface StationVisualState {
   isFlower?: boolean;
   isTree?: boolean;
   filled?: boolean; // net / tank / battery indicator
+  rotation?: number; // radians (sail direction etc.)
 }
 
 export type StationDrawer = (b: PixelBuffer, s: StationVisualState) => void;
@@ -261,25 +262,87 @@ export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
     b.line(20, 11, 30, 12 + wave, '#e68c7d', 1);
   },
   sail: (b, s) => {
+    const rot = s.rotation ?? -Math.PI / 2;
+    const dir = ((Math.round(((rot * 180) / Math.PI) / 90) % 4) + 4) % 4; // 0=E 1=S 2=W 3=N
+    // Mast & deck base
     b.rect(16, 3, 4, 34, PALETTE.woodMid);
-    b.line(7, 8, 29, 8, PALETTE.woodDark, 2);
-    if (s.toggle) {
-      // Wind-billowed curved paper sail!
-      const bulge = s.frame === 1 ? 2 : 0;
-      b.polygon([
-        [8, 9],
-        [28, 9],
-        [31 + bulge, 18],
-        [27, 27],
-        [9, 27],
-        [12 + bulge, 18],
-      ], PALETTE.paperWhite);
-      b.line(11, 14, 29, 14, PALETTE.paperDim, 1);
-      b.line(11, 21, 29, 21, PALETTE.paperDim, 1);
-      b.line(18, 9, 18, 27, PALETTE.ropeMid, 1);
+    b.line(16, 4, 16, 36, PALETTE.woodHi, 1);
+    b.rect(13, 35, 10, 3, PALETTE.woodDark);
+
+    if (!s.toggle) {
+      // Furled sail: rolled canvas bundle lashed to the mast with rope wraps
+      box(b, 9, 12, 18, 10, PALETTE.paperWhite, PALETTE.paperDim, PALETTE.paperDim);
+      b.line(9, 15, 26, 15, PALETTE.ropeMid, 1);
+      b.line(9, 18, 26, 18, PALETTE.ropeMid, 1);
+      b.rect(16, 12, 2, 10, PALETTE.ropeHi);
+      // Small rust-gold pennant showing stored sail direction
+      if (dir === 0) b.polygon([[20, 5], [30, 7], [20, 10]], '#c9a54c');
+      else if (dir === 1) b.polygon([[16, 12], [20, 12], [18, 16]], '#c9a54c');
+      else if (dir === 2) b.polygon([[16, 5], [6, 7], [16, 10]], '#c9a54c');
+      else b.polygon([[14, 6], [22, 6], [18, 1]], '#c9a54c');
+      return;
+    }
+
+    const bulge = s.frame === 1 ? 2 : 0;
+    if (dir === 0 || dir === 2) {
+      // East / West billowed 2.5D sail
+      const sign = dir === 0 ? 1 : -1;
+      const x0 = 18;
+      const tipX = x0 + sign * (12 + bulge);
+      b.polygon(
+        [
+          [x0, 8],
+          [tipX, 12],
+          [tipX - sign * 2, 27],
+          [x0, 29],
+        ],
+        PALETTE.paperWhite
+      );
+      b.line(x0, 14, tipX - sign * 2, 15, PALETTE.paperDim, 1);
+      b.line(x0, 21, tipX - sign * 2, 21, PALETTE.paperDim, 1);
+      b.line(x0, 9, x0, 28, PALETTE.ropeMid, 1);
+      b.line(tipX, 12, tipX - sign * 2, 27, PALETTE.paperDim, 1);
+      const ax = dir === 0 ? 32 : 3;
+      b.line(ax, 8, ax - sign * 4, 8, '#e0c06a', 1);
+      b.line(ax, 8, ax - sign * 2, 6, '#e0c06a', 1);
+      b.line(ax, 8, ax - sign * 2, 10, '#e0c06a', 1);
     } else {
-      // Furled sail
-      box(b, 8, 9, 20, 5, PALETTE.paperWhite, PALETTE.paperDim, PALETTE.ropeMid);
+      // North / South billowed 2.5D sail
+      const up = dir === 3;
+      const yTop = up ? 10 : 15;
+      const yBot = up ? 25 : 30;
+      const tipY = up ? yTop - 4 - bulge : yBot + 4 + bulge;
+      b.polygon(
+        [
+          [8, yBot],
+          [28, yBot],
+          [27, yTop],
+          [18, up ? tipY : yTop],
+          [9, yTop],
+        ],
+        PALETTE.paperWhite
+      );
+      if (!up) {
+        b.polygon(
+          [
+            [8, yBot],
+            [28, yBot],
+            [27, yTop],
+            [28, yTop],
+            [26, tipY],
+            [10, tipY],
+            [8, yTop],
+            [9, yTop],
+          ],
+          PALETTE.paperWhite
+        );
+      }
+      b.line(10, (yTop + yBot) / 2, 26, (yTop + yBot) / 2, PALETTE.paperDim, 1);
+      b.line(18, up ? tipY : yTop, 18, up ? yTop : tipY, PALETTE.ropeMid, 1);
+      const ay = up ? 4 : 33;
+      b.line(31, ay, 30, ay + (up ? 4 : -4), '#e0c06a', 1);
+      b.line(31, ay, 28, ay + (up ? 2 : -2), '#e0c06a', 1);
+      b.line(31, ay, 33, ay + (up ? 2 : -2), '#e0c06a', 1);
     }
   },
   anchorThrow: (b, s) => {
@@ -634,7 +697,11 @@ export function getStationTexture(kind: StationKind, state: StationVisualState):
         : state.growth < 0.85
           ? '1'
           : '2';
-  const cacheKey = `${kind}|${state.phase}|${state.frame}|${state.toggle ? 1 : 0}|${gBin}|${state.wet ? 1 : 0}|${state.isFlower ? 1 : 0}|${state.filled ? 1 : 0}`;
+  const rotBin =
+    state.rotation === undefined
+      ? 'n'
+      : String(((Math.round(((state.rotation * 180) / Math.PI) / 45) % 8) + 8) % 8);
+  const cacheKey = `${kind}|${state.phase}|${state.frame}|${state.toggle ? 1 : 0}|${gBin}|${state.wet ? 1 : 0}|${state.isFlower ? 1 : 0}|${state.filled ? 1 : 0}|${rotBin}`;
   const cached = stationTexCache.get(cacheKey);
   if (cached) return cached;
   const tex = renderStationBuffer(kind, state).toTexture();
