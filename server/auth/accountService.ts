@@ -345,7 +345,7 @@ export class AccountService {
         ok: false,
         status: 503,
         code: 'MAIL_UNAVAILABLE',
-        error: `邮件服务未配置，无法发送验证码（${this.mailerReason || '缺少 SMTP 环境变量'}）`,
+        error: `邮件服务未配置，无法发送验证码：${this.mailerReason || '缺少 SMTP 环境变量'}`,
       };
     }
 

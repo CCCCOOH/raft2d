@@ -752,6 +752,8 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
         lowSpecMode: LOW_SPEC_MODE,
         debugToolsEnabled: ENABLE_DEBUG_TOOLS,
         cloudSavesEnabled: ENABLE_DISK_SAVES,
+        mailConfigured: Boolean(accounts.mailer),
+        accountAuthRequired: true,
         tickMsAvg:
           perfs.length > 0
             ? Math.round((perfs.reduce((sum, p) => sum + p.tickMsAvg, 0) / perfs.length) * 100) /

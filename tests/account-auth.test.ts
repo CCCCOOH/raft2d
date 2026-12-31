@@ -6,6 +6,7 @@ import test from 'node:test';
 import WebSocket from 'ws';
 import { createRaftServer } from '../server/serverApp.js';
 import { MemoryMailer } from '../server/mailer.js';
+import { loadEnvFile } from '../server/envFile.js';
 import { openDatabase } from '../server/db/database.js';
 import { AccountService } from '../server/auth/accountService.js';
 import { AccountStore } from '../server/accountStore.js';
@@ -594,4 +595,38 @@ test('AccountStore optimistic locking rejects stale profile writes and settlemen
   assert.equal(Number(matchCount.n), 1);
   assert.equal(Number(partCount.n), 1);
   db.close();
+});
+
+test('loadEnvFile loads KEY=VALUE pairs from .env without overriding existing process.env', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'raft2d-env-'));
+  const envPath = path.join(dir, '.env');
+  fs.writeFileSync(
+    envPath,
+    [
+      '# comment line',
+      'RAFT2D_TEST_MAIL_HOST=smtp.163.com',
+      'RAFT2D_TEST_MAIL_SECRET="quoted-secret-value"',
+      'RAFT2D_TEST_EXISTING=from-file',
+    ].join('\n'),
+    'utf8'
+  );
+  const prevHost = process.env.RAFT2D_TEST_MAIL_HOST;
+  const prevPass = process.env.RAFT2D_TEST_MAIL_SECRET;
+  const prevExisting = process.env.RAFT2D_TEST_EXISTING;
+  process.env.RAFT2D_TEST_EXISTING = 'from-process';
+  try {
+    const loaded = loadEnvFile(envPath);
+    assert.ok(loaded >= 2);
+    assert.equal(process.env.RAFT2D_TEST_MAIL_HOST, 'smtp.163.com');
+    assert.equal(process.env.RAFT2D_TEST_MAIL_SECRET, 'quoted-secret-value');
+    assert.equal(process.env.RAFT2D_TEST_EXISTING, 'from-process', 'existing env vars win');
+  } finally {
+    delete process.env.RAFT2D_TEST_MAIL_HOST;
+    delete process.env.RAFT2D_TEST_MAIL_SECRET;
+    if (prevHost !== undefined) process.env.RAFT2D_TEST_MAIL_HOST = prevHost;
+    if (prevPass !== undefined) process.env.RAFT2D_TEST_MAIL_SECRET = prevPass;
+    if (prevExisting !== undefined) process.env.RAFT2D_TEST_EXISTING = prevExisting;
+    else delete process.env.RAFT2D_TEST_EXISTING;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

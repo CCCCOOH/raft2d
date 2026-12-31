@@ -53,6 +53,43 @@ LOW_SPEC_MODE="${LOW_SPEC_MODE:-false}"
 BROADCAST_EVERY="${BROADCAST_EVERY:-2}"
 WS_DEFLATE="${WS_DEFLATE:-true}"
 
+# 账号邮箱验证（仅从 .deploy.env / 环境变量读取，严禁硬编码到仓库）
+SMTP_HOST="${SMTP_HOST:-}"
+SMTP_PORT="${SMTP_PORT:-465}"
+SMTP_USER="${SMTP_USER:-}"
+SMTP_PASS="${SMTP_PASS:-}"
+SMTP_FROM="${SMTP_FROM:-}"
+SMTP_FROM_NAME="${SMTP_FROM_NAME:-}"
+AUTH_CODE_PEPPER="${AUTH_CODE_PEPPER:-}"
+DATABASE_PATH="${DATABASE_PATH:-}"
+
+# 构建远程 .env 内容（仅在本地提供了相关变量时覆盖远程 .env，且权限 600）
+REMOTE_ENV_PAYLOAD=""
+HAS_SMTP_CFG=false
+for _smtp_val in "$SMTP_HOST" "$SMTP_USER" "$SMTP_PASS" "$SMTP_FROM"; do
+  if [[ -n "$_smtp_val" ]]; then HAS_SMTP_CFG=true; fi
+done
+if [[ "$HAS_SMTP_CFG" == true ]]; then
+  [[ -z "$SMTP_HOST" ]] && SMTP_HOST="smtp.163.com"
+  [[ -z "$SMTP_PORT" ]] && SMTP_PORT="465"
+  [[ -z "$SMTP_FROM" && -n "$SMTP_USER" ]] && SMTP_FROM="$SMTP_USER"
+  REMOTE_ENV_PAYLOAD+="SMTP_HOST=$SMTP_HOST"$'\n'
+  REMOTE_ENV_PAYLOAD+="SMTP_PORT=$SMTP_PORT"$'\n'
+  if [[ -n "$SMTP_USER" ]]; then REMOTE_ENV_PAYLOAD+="SMTP_USER=$SMTP_USER"$'\n'; fi
+  if [[ -n "$SMTP_PASS" ]]; then REMOTE_ENV_PAYLOAD+="SMTP_PASS=$SMTP_PASS"$'\n'; fi
+  if [[ -n "$SMTP_FROM" ]]; then REMOTE_ENV_PAYLOAD+="SMTP_FROM=$SMTP_FROM"$'\n'; fi
+  if [[ -n "$SMTP_FROM_NAME" ]]; then REMOTE_ENV_PAYLOAD+="SMTP_FROM_NAME=$SMTP_FROM_NAME"$'\n'; fi
+fi
+if [[ -n "$AUTH_CODE_PEPPER" ]]; then REMOTE_ENV_PAYLOAD+="AUTH_CODE_PEPPER=$AUTH_CODE_PEPPER"$'\n'; fi
+if [[ -n "$DATABASE_PATH" ]]; then REMOTE_ENV_PAYLOAD+="DATABASE_PATH=$DATABASE_PATH"$'\n'; fi
+
+REMOTE_ENV_BLOCK=""
+if [[ -n "$REMOTE_ENV_PAYLOAD" ]]; then
+  REMOTE_ENV_BLOCK="cat > .env <<'RAFT2D_ENV_EOF'
+${REMOTE_ENV_PAYLOAD}RAFT2D_ENV_EOF
+chmod 600 .env"
+fi
+
 ALICLOUD_INSTANCE_ID="${ALICLOUD_INSTANCE_ID:-}"
 ALICLOUD_REGION="${ALICLOUD_REGION:-cn-hangzhou}"
 WORKBENCH_BIN="${WORKBENCH_BIN:-}"
@@ -163,6 +200,8 @@ build_remote_restart_cmd() {
 set -e
 cd '$REMOTE_DIR'
 mkdir -p data/saves logs
+
+$REMOTE_ENV_BLOCK
 
 if [ -x /opt/node22/bin/node ]; then
   export PATH="/opt/node22/bin:\$PATH"

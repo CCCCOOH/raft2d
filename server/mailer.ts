@@ -276,7 +276,7 @@ export function resolveMailerFromEnv(env: NodeJS.ProcessEnv = process.env): Mail
   if (!user) missing.push('SMTP_USER');
   if (!pass) missing.push('SMTP_PASS');
   if (missing.length > 0) {
-    return { mailer: null, reason: `邮件服务未配置（缺少 ${missing.join(' / ')}）` };
+    return { mailer: null, reason: `缺少环境变量 ${missing.join(' / ')}` };
   }
   const port = Number(env.SMTP_PORT || 465);
   const secureEnv = (env.SMTP_SECURE || '').trim().toLowerCase();

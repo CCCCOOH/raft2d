@@ -108,9 +108,10 @@ if [[ -n "$CHANGED" ]]; then
     git status --short
   else
     git add -u
-    for path_item in "src" "server" "tests" "docs" "index.html" "package.json" "package-lock.json" \
+    for path_item in "src" "server" "tests" "docs" "scripts" "index.html" "package.json" "package-lock.json" \
                      "tsconfig.json" "tsconfig.server.json" "tsconfig.test.json" "vite.config.ts" \
-                     "README.md" ".gitignore" ".deploy.env.example" "push-github.sh" "deploy-aliyun.sh"; do
+                     "AGENTS.md" "DECISIONS.md" "README.md" ".gitignore" ".deploy.env.example" \
+                     "push-github.sh" "deploy-aliyun.sh"; do
       if [[ -e "$path_item" ]]; then
         git add -- "$path_item"
       fi

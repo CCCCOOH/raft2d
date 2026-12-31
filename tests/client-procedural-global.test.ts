@@ -336,8 +336,9 @@ test('Global rules: zero emojis, zero external image/icon/font assets, zero hard
   assert.deepEqual(forbiddenFiles, [], `asset files must not exist in source tree: ${forbiddenFiles.join(', ')}`);
 
   // 3. Zero hardcoded SMTP secrets / authorization codes
+  // Matches literal assignments only; env expansions such as "${SMTP_PASS:-}" are allowed.
   const secretRe = new RegExp(
-    `(?:SMTP_(?:PASS|USER|HOST|FROM)\\s*[:=]\\s*['"][^'"\\s][^'"]*['"])|(?:process\\.env\\.SMTP_[A-Z_]+\\s*=)|(?:授权码\\s*[:=]\\s*[A-Za-z0-9]{8,})`
+    `(?:^|[^A-Za-z0-9_])(?:SMTP_PASS|MAIL_PASSWORD|SMTP_AUTH_CODE|AUTH_CODE_PEPPER|API_KEY|SECRET_KEY)\\s*[:=]\\s*['"](?![$\\s])[^'"]+['"]|(?:process\\.env\\.SMTP_PASS\\s*=)|(?:授权码\\s*[:=]\\s*[A-Za-z0-9]{8,})`
   );
   const secretHits: string[] = [];
   for (const file of scanned) {

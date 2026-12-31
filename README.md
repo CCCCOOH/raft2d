@@ -137,6 +137,7 @@ MIT
 
 - 进入联机大厅、创建/加入房间、读写云存档与 WebSocket 连接前必须先注册账号并完成 6 位邮箱验证码校验。
 - 服务端邮箱验证码通过 163 SMTP（`smtp.163.com:465` 隐式 TLS）发送，全部凭据仅从环境变量读取：`SMTP_HOST`、`SMTP_PORT`、`SMTP_USER`、`SMTP_PASS`、`SMTP_FROM`（可选 `SMTP_FROM_NAME`）。请参考 `.deploy.env.example` 配置，严禁把授权码写入源码。
-- 本地开发可使用 `SMTP_MOCK_OUTBOX=/path/to/outbox.jsonl` 将验证邮件写入 JSONL 文件（`NODE_ENV=production` 时禁用）。
+- 本地开发：在项目根目录创建 `.env`（已 git 忽略）并填入上述 `SMTP_*` 变量，然后重启服务（`server/index.ts` 启动时会自动加载 `.env`；`/health` 返回 `mailConfigured` 可用于确认）。也可以临时使用 `SMTP_MOCK_OUTBOX=data/smtp-outbox.jsonl` 将验证邮件写入 JSONL 文件后读取验证码（`NODE_ENV=production` 时禁用）。
+- 生产部署：把同样的 `SMTP_*` 变量写入本地 `.deploy.env`，运行 `./deploy-aliyun.sh` 时会自动在服务器 `REMOTE_DIR/.env` 生成 `chmod 600` 的环境文件并重启服务。
 - 账号、验证码、会话、玩家档案、房间、房间成员与对局记录持久化在 SQLite（默认 `data/saves/raft2d.sqlite`，可用 `DATABASE_PATH` 覆盖）；表结构与迁移见 `server/db/schema.sql`。
 - 客户端全部图标与账号界面视觉由 `src/client/ui/proceduralIcons.ts` 与 `src/client/proceduralAssets.ts` 程序化生成，零外部图片与零表情符号。
