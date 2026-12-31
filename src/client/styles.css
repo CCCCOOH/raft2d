@@ -255,13 +255,18 @@ body {
 /* Top HUD */
 .hud-top {
   position: absolute;
-  top: 12px;
-  left: 12px;
-  right: 12px;
+  top: calc(10px + env(safe-area-inset-top, 0px));
+  left: calc(12px + env(safe-area-inset-left, 0px));
+  right: calc(14px + env(safe-area-inset-right, 0px));
   display: flex;
-  justify-content: space-between;
+  justify-content: flex-end;
   align-items: flex-start;
-  gap: 10px;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.shrink-0 {
+  flex-shrink: 0 !important;
 }
 
 .resource-strip {
@@ -301,10 +306,97 @@ body {
 .room-strip {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
-  padding: 6px 10px;
+  padding: 5px 8px;
   font-size: 12px;
   font-weight: 700;
+  max-width: min(100%, calc(100vw - 28px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+  min-width: 0;
+  flex-wrap: nowrap;
+  border-width: 2px;
+  box-shadow: 2px 2px 0 var(--ink);
+  pointer-events: auto;
+}
+
+.room-strip-stats {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  flex-wrap: nowrap;
+}
+
+.top-action-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  padding-left: 7px;
+  border-left: 1.5px dashed rgba(210, 197, 166, 0.25);
+}
+
+.top-icon-btn {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  flex: 0 0 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-width: 2px;
+  box-shadow: 2px 2px 0 var(--ink);
+  line-height: 1;
+}
+
+.top-icon-btn:hover {
+  box-shadow: 3px 3px 0 var(--ink);
+}
+
+.top-icon-btn.is-copied {
+  background: #9fc58a;
+}
+
+.top-icon-btn .proc-icon {
+  display: block;
+  pointer-events: none;
+}
+
+/* Single-line secondary telemetry strip (day/weather/wind/speed/floor + cloud save) */
+.hud-telemetry-strip {
+  position: fixed;
+  top: calc(52px + env(safe-area-inset-top, 0px));
+  right: calc(14px + env(safe-area-inset-right, 0px));
+  z-index: 14;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 9px;
+  max-width: calc(100vw - 28px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  background: rgba(24, 21, 18, 0.78);
+  border: 1.5px solid rgba(21, 18, 16, 0.92);
+  border-radius: 6px;
+  color: var(--text-light);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  box-shadow: 1.5px 1.5px 0 rgba(0, 0, 0, 0.32);
+  pointer-events: none;
+}
+
+.hud-telemetry-info {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-telemetry-strip .hud-cloud-save {
+  flex-shrink: 0;
 }
 
 .room-stat {
@@ -330,13 +422,14 @@ body {
 /* Bottom HUD */
 .hud-vitals {
   position: absolute;
-  bottom: 14px;
-  left: 14px;
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  left: calc(14px + env(safe-area-inset-left, 0px));
   padding: 8px 10px;
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 174px;
+  z-index: 17;
 }
 
 .vital-row {
@@ -408,13 +501,14 @@ body {
 /* Hotbar */
 .hud-bottom-center {
   position: absolute;
-  bottom: 14px;
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
   left: 50%;
   transform: translateX(-50%);
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 7px;
+  max-width: calc(100vw - 28px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
 }
 
 .context-pill {
@@ -740,7 +834,7 @@ body {
 .hotbar-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 20px;
 }
 
 .handbook-btn {
@@ -1174,7 +1268,7 @@ body {
 
 .hotbar-side-btns {
   display: flex;
-  gap: 5px;
+  gap: 8px;
 }
 
 .side-mini-btn {
@@ -1559,8 +1653,9 @@ body {
 
 /* Minimal top-right icon buttons (settings & collapsible ?) */
 .icon-mini-btn {
-  width: 26px;
-  height: 26px;
+  width: 30px;
+  height: 30px;
+  flex: 0 0 30px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -1572,8 +1667,8 @@ body {
 /* Collapsible help popover (hidden by default) */
 .help-popover {
   position: absolute;
-  top: 56px;
-  right: 12px;
+  top: calc(54px + env(safe-area-inset-top, 0px));
+  right: calc(14px + env(safe-area-inset-right, 0px));
   width: 248px;
   padding: 9px 11px;
   display: flex;
@@ -1804,20 +1899,14 @@ body {
   gap: 6px;
 }
 
-/* Medium / narrow desktop viewports (1024x768, 1280x800) — zero vitals/hotbar/chat/radar overlap! */
+/* Medium / narrow desktop viewports (1024x768, 1280x800): bottom-left dock stack stays separate. */
 @media (max-width: 1360px) {
   .hud-vitals {
-    bottom: 98px;
-    left: 12px;
     min-width: 164px;
     padding: 6px 8px;
   }
-  .room-chat-wrap {
-    bottom: 204px;
-  }
-  .mini-radar-wrap {
-    bottom: 98px;
-    right: 12px;
+  .hotbar-row {
+    gap: 14px;
   }
   .hotbar-10 .slot-item {
     width: 52px;
@@ -1834,20 +1923,63 @@ body {
   .kb-grid {
     grid-template-columns: 1fr;
   }
+  .hud-top {
+    top: calc(8px + env(safe-area-inset-top, 0px));
+    left: calc(8px + env(safe-area-inset-left, 0px));
+    right: calc(8px + env(safe-area-inset-right, 0px));
+  }
+  .room-strip {
+    gap: 5px;
+    padding: 4px 6px;
+    max-width: calc(100vw - 16px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  }
+  .room-strip-stats {
+    gap: 5px;
+  }
+  .room-title-badge {
+    max-width: 96px;
+  }
+  .top-action-group {
+    gap: 3px;
+    padding-left: 4px;
+  }
+  .top-icon-btn,
+  .icon-mini-btn {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    flex: 0 0 28px;
+  }
+  .hud-telemetry-strip {
+    top: calc(46px + env(safe-area-inset-top, 0px));
+    right: calc(8px + env(safe-area-inset-right, 0px));
+    font-size: 10px;
+    padding: 2px 6px;
+  }
   .hud-vitals {
-    bottom: 118px;
-    left: 8px;
+    left: calc(8px + env(safe-area-inset-left, 0px));
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
     min-width: 142px;
   }
   .room-chat-wrap {
-    bottom: 224px;
-    left: 8px;
-    width: min(280px, 60vw);
+    left: calc(8px + env(safe-area-inset-left, 0px));
+    bottom: calc(128px + env(safe-area-inset-bottom, 0px));
+    width: min(290px, calc(100vw - 16px));
+  }
+  .room-chat-hint-dock {
+    left: calc(8px + env(safe-area-inset-left, 0px));
+    bottom: calc(102px + env(safe-area-inset-bottom, 0px));
   }
   .mini-radar-wrap {
-    bottom: 118px;
-    right: 8px;
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    right: calc(8px + env(safe-area-inset-right, 0px));
     padding: 5px;
+  }
+  .hotbar-row {
+    gap: 10px;
+  }
+  .hotbar-side-btns {
+    gap: 5px;
   }
   .hotbar-10 {
     grid-template-columns: repeat(5, 48px);
@@ -1855,6 +1987,11 @@ body {
   .slot-item {
     width: 48px;
     height: 48px;
+  }
+  .side-mini-btn {
+    min-width: 42px;
+    height: 48px;
+    padding: 0 5px;
   }
   .field-row {
     grid-template-columns: 1fr;
@@ -1894,10 +2031,10 @@ body {
 /* Multiplayer In-Room Chat (Enter to open/send) */
 .room-chat-wrap {
   position: fixed;
-  left: 12px;
-  bottom: 132px;
-  z-index: 18;
-  width: min(330px, 42vw);
+  left: calc(14px + env(safe-area-inset-left, 0px));
+  bottom: calc(142px + env(safe-area-inset-bottom, 0px));
+  z-index: 19;
+  width: min(360px, calc(100vw - 28px));
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1989,11 +2126,32 @@ body {
   font-size: 12px;
 }
 
+.room-chat-hint-dock {
+  position: fixed;
+  left: calc(14px + env(safe-area-inset-left, 0px));
+  bottom: calc(112px + env(safe-area-inset-bottom, 0px));
+  z-index: 18;
+  display: flex;
+  pointer-events: none;
+  transition: opacity 0.3s ease;
+}
+
+.room-chat-hint-dock.hidden {
+  display: none !important;
+}
+
 .room-chat-hint {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  background: rgba(20, 18, 15, 0.72);
+  border: 1.5px solid var(--ink);
+  border-radius: 6px;
+  box-shadow: 1.5px 1.5px 0 var(--ink);
   font-size: 10px;
-  color: rgba(232, 224, 204, 0.65);
+  color: rgba(232, 224, 204, 0.78);
   text-shadow: 0 1px 0 #151210;
-  padding-left: 4px;
+  white-space: nowrap;
 }
 
 .room-chat-hint.hidden {
@@ -2003,14 +2161,15 @@ body {
 /* Built-in Collapsible Debug Modifier Panel (Top-Left, hidden in prod by default) */
 .debug-panel-wrap {
   position: fixed;
-  top: 12px;
-  left: 12px;
+  top: calc(12px + env(safe-area-inset-top, 0px));
+  left: calc(12px + env(safe-area-inset-left, 0px));
   z-index: 35;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
   pointer-events: none;
+  max-height: calc(100vh - 24px);
 }
 
 .debug-panel-wrap.hidden {
@@ -2029,7 +2188,9 @@ body {
 }
 
 .debug-panel-body {
-  width: 288px;
+  width: min(310px, calc(100vw - 24px));
+  max-height: calc(100vh - 64px);
+  overflow-y: auto;
   padding: 10px;
   display: flex;
   flex-direction: column;
@@ -2037,6 +2198,56 @@ body {
   pointer-events: auto;
   font-size: 12px;
   background: rgba(25, 22, 19, 0.94);
+}
+
+.dbg-perm {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: #e6d39c;
+  background: rgba(12, 11, 10, 0.6);
+  border: 1.5px solid var(--ink);
+  border-radius: 4px;
+  padding: 5px 6px;
+}
+
+.dbg-perm.is-ok {
+  color: #a8e39a;
+}
+
+.dbg-perm.is-denied {
+  color: #f0b09a;
+}
+
+/* Local UI debug overlay canvases (grid / collision / RTT diagnostics) */
+.debug-overlay-canvas {
+  position: fixed;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.debug-overlay-canvas.hidden,
+.debug-rtt-overlay.hidden {
+  display: none !important;
+}
+
+.debug-rtt-overlay {
+  position: fixed;
+  top: calc(84px + env(safe-area-inset-top, 0px));
+  right: calc(14px + env(safe-area-inset-right, 0px));
+  z-index: 34;
+  max-width: min(380px, calc(100vw - 28px));
+  padding: 6px 9px;
+  background: rgba(12, 14, 13, 0.9);
+  border: 2px solid var(--ink);
+  border-radius: 6px;
+  color: #d7e2d5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  pointer-events: none;
+  box-shadow: 2px 2px 0 rgba(0, 0, 0, 0.42);
 }
 
 .debug-panel-body.hidden {
@@ -3869,4 +4080,35 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+}
+
+/* Final responsive overrides (must come after base chat rules in cascade) */
+@media (max-width: 1360px) {
+  .room-chat-wrap {
+    left: calc(14px + env(safe-area-inset-left, 0px));
+    bottom: calc(136px + env(safe-area-inset-bottom, 0px));
+    width: min(320px, calc(100vw - 28px));
+  }
+  .room-chat-hint-dock {
+    left: calc(14px + env(safe-area-inset-left, 0px));
+    bottom: calc(108px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@media (max-width: 760px) {
+  .room-chat-wrap {
+    left: calc(8px + env(safe-area-inset-left, 0px));
+    bottom: calc(132px + env(safe-area-inset-bottom, 0px));
+    width: min(290px, calc(100vw - 16px));
+  }
+  .room-chat-hint-dock {
+    left: calc(8px + env(safe-area-inset-left, 0px));
+    bottom: calc(106px + env(safe-area-inset-bottom, 0px));
+  }
+  .hud-top {
+    right: calc(8px + env(safe-area-inset-right, 0px));
+  }
+  .hud-telemetry-strip {
+    right: calc(8px + env(safe-area-inset-right, 0px));
+  }
 }

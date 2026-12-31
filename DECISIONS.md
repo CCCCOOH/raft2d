@@ -142,3 +142,12 @@
 - **事务与乐观锁**：档案更新使用 `player_profiles.version` 乐观锁（`UPDATE ... WHERE user_id=? AND version=?`），版本冲突返回 `PROFILE_VERSION_CONFLICT`；对局结算（`match_records` + `match_participants` + 多个玩家档案的 XP/等级/胜场/最佳天数/总游玩时长）在单个 `BEGIN IMMEDIATE` 事务内完成，乐观锁冲突自动重试整事务，成功后向该账号所有在线会话推送 `profileSync` 事件。
 - **客户端缓存与账号切换**：会话与档案缓存由 `AccountClient` 管理，缓存键带 `raft2d_cache_` 前缀并按 `user_id` 隔离；切换账号时清空全部缓存与旧版令牌键、断开并离开当前房间，再从服务端 `GET /api/profile` 快照重新水合档案与对局历史。
 - **程序化资产与零表情符号**：新增 `src/client/ui/proceduralIcons.ts`（`createProceduralIcon` 以内联 SVG DOM 节点绘制全部界面图标）与 `src/client/proceduralAssets.ts`（离屏 Canvas 2D 木板纹理、海面背景、账号徽章与像素头像），不再使用任何表情符号或外部图片/图标字体。全局规则测试 `tests/client-procedural-global.test.ts` 静态扫描源码、文档与测试，强制零表情符号、零外部图片/图标/字体引用、零硬编码 SMTP 凭据。
+
+
+## 2026-12-31 顶部 / 底部 HUD 重构、程序化 Favicon 与 /op 调试权限边界
+
+- **程序化 Favicon**：`index.html` 保留内联 `data:image/svg+xml` 像素木筏锚点兜底；`src/client/favicon.ts` 在客户端入口启动时动态生成同一份 SVG data URI 并更新 `link[rel="icon"]`，不引入任何外部图片资源。
+- **顶部 HUD 重构**：高频操作统一收敛为纯代码 SVG 图标按钮（齿轮=设置、链条=复制链接、列表=菜单、问号=帮助、书本=图鉴、便签=笔记），固定 30x30 且 `flex-shrink: 0`；顶部条与右侧采用 `env(safe-area-inset-right)` 安全区边距；天气/天数/风速/层数与云同步状态合并为单行次级条 `#raft-telemetry-strip`，避免双层黑框与窄屏溢出。
+- **底部 HUD 解耦**：聊天提示独立挂载于 `#raft-room-chat-hint`（`.room-chat-hint-dock`），聊天记录与输入框位于其上方独立容器，均不与左下角饥饿/口渴/血量面板重叠；快捷栏与右侧动作按钮间距扩大到 20px（窄屏 10px）；远端岛屿/无线电塔方位提示改为顶部居中紧凑指示条 `compact-beacon`，不再沿屏幕边缘浮动抢焦点。
+- **/op 调试菜单与权限边界**：聊天输入框拦截并清理大小写/前后空格的 `/op`（以及 `/op on`、`/op off`）指令，切换左上角开发者调试菜单；菜单提供锁饥饿/口渴/血量、刷常用资源与工具、生成/清理鲨鱼、切换时间/天气/风向、强制云存档快照、以及纯本地网格/碰撞盒/RTT 叠加层开关。
+- **服务端 OP 校验**：`ClientConn` 侧按账号解析全局 OP（`OP_EMAILS` / `OP_USER_IDS` 或注入配置）与当前房间房主 `isOp`，通过 `welcome.isOp` 下发；所有修改库存/刷怪/世界状态/云存档的 `debug` 指令与 `/warp` 聊天指令必须通过 `resolveRoomIsOp` 服务端校验，未授权账号返回 `DEBUG_FORBIDDEN` 明确拒绝提示。纯本地 UI 叠加层不访问服务端，可在未授权状态独立使用。

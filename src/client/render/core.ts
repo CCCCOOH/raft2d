@@ -571,24 +571,26 @@ export class GameRenderer {
     this.interactBadgeEl.append(this.interactKeyEl, this.interactTextEl);
     this.labelsRoot.appendChild(this.interactBadgeEl);
 
-    // Off-screen nearby island sightline marker (visual horizon <= 85m, never leaks 320m radar!)
+    // Compact top-center beacon for the nearest off-screen island (radio tower etc.) —
+    // never floats across gameplay or steals focus from the cursor/hotbar.
     this.navMarkerEl = document.createElement('div');
-    this.navMarkerEl.className = 'horizon-nav-pill island-marker';
+    this.navMarkerEl.className = 'horizon-nav-pill island-marker compact-beacon';
     this.navMarkerEl.style.cssText =
-      'position:fixed;left:0;top:0;display:none;align-items:center;gap:5px;padding:4px 9px;' +
-      'background:rgba(28,36,30,0.92);border:2px solid #151210;border-radius:14px;' +
-      'color:#d9f0c4;font-size:12px;font-weight:bold;pointer-events:none;' +
-      'box-shadow:0 3px 0 rgba(0,0,0,0.42);white-space:nowrap;z-index:12;';
+      'position:fixed;left:50%;top:calc(82px + env(safe-area-inset-top, 0px));transform:translateX(-50%);' +
+      'display:none;align-items:center;gap:4px;padding:2px 8px;max-width:220px;overflow:hidden;text-overflow:ellipsis;' +
+      'background:rgba(28,36,30,0.86);border:1.5px solid #151210;border-radius:10px;' +
+      'color:#d9f0c4;font-size:11px;font-weight:700;pointer-events:none;' +
+      'box-shadow:0 2px 0 rgba(0,0,0,0.36);white-space:nowrap;z-index:12;';
     this.labelsRoot.appendChild(this.navMarkerEl);
 
-    // Return-to-raft directional indicator when player swims/explores far from raft
+    // Return-to-raft compact directional indicator when player swims/explores far from raft
     this.raftReturnEl = document.createElement('div');
-    this.raftReturnEl.className = 'horizon-nav-pill raft-marker';
+    this.raftReturnEl.className = 'horizon-nav-pill raft-marker compact-beacon';
     this.raftReturnEl.style.cssText =
-      'position:fixed;left:0;top:0;display:none;align-items:center;gap:5px;padding:4px 9px;' +
-      'background:rgba(48,36,24,0.92);border:2px solid #151210;border-radius:14px;' +
-      'color:#f0cf7d;font-size:12px;font-weight:bold;pointer-events:none;' +
-      'box-shadow:0 3px 0 rgba(0,0,0,0.42);white-space:nowrap;z-index:12;';
+      'position:fixed;left:0;top:0;display:none;align-items:center;gap:4px;padding:2px 8px;' +
+      'background:rgba(48,36,24,0.88);border:1.5px solid #151210;border-radius:10px;' +
+      'color:#f0cf7d;font-size:11px;font-weight:700;pointer-events:none;' +
+      'box-shadow:0 2px 0 rgba(0,0,0,0.36);white-space:nowrap;z-index:12;';
     this.labelsRoot.appendChild(this.raftReturnEl);
 
     this.resize();
@@ -1321,6 +1323,11 @@ export class GameRenderer {
       sy: (-this.tempVec.y * 0.5 + 0.5) * h,
       visible: this.tempVec.z < 1 && this.tempVec.z > -1,
     };
+  }
+
+  /** Public projection hook used by the client-side debug overlay renderer. */
+  worldToScreen(x: number, y: number, z: number): { sx: number; sy: number; visible: boolean } {
+    return this.projectToScreen(x, y, z);
   }
 
   computeHover(
@@ -3044,15 +3051,17 @@ export class GameRenderer {
         this.lastNavMarkerVisible = true;
         el.style.display = 'flex';
       }
-    } else {
-      if (this.lastRaftReturnText !== fullText) {
-        this.lastRaftReturnText = fullText;
-        el.textContent = fullText;
-      }
-      if (!this.lastRaftReturnVisible) {
-        this.lastRaftReturnVisible = true;
-        el.style.display = 'flex';
-      }
+      // Compact fixed top-center beacon: never place it at the screen edge over gameplay.
+      el.style.transform = 'translateX(-50%)';
+      return;
+    }
+    if (this.lastRaftReturnText !== fullText) {
+      this.lastRaftReturnText = fullText;
+      el.textContent = fullText;
+    }
+    if (!this.lastRaftReturnVisible) {
+      this.lastRaftReturnVisible = true;
+      el.style.display = 'flex';
     }
     el.style.transform = `translate(${Math.round(sx)}px, ${Math.round(sy)}px) translate(-50%, -50%)`;
   }

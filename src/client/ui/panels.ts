@@ -141,27 +141,16 @@ export class ExtendedUIPanels {
     this.net = net;
     this.cb = typeof cbOrPick === 'function' ? { onPickBuildMode: cbOrPick } : cbOrPick;
 
-    // 1. Compact Top-Right Telemetry Strip (persistent buttons + minimalist Cloud Auto-Save indicator)
+    // 1. Compact single-line secondary telemetry strip: day/weather/wind/speed/floor + cloud save.
+    // High-frequency actions (handbook/notebook/menu/settings/help/copy) live as SVG icon buttons
+    // in the top HUD; this secondary strip stays single-line and safe-area aligned.
     this.stripEl = document.createElement('div');
     this.stripEl.id = 'raft-telemetry-strip';
-    this.stripEl.style.cssText =
-      'position:fixed;top:66px;right:12px;z-index:3;display:none;align-items:center;gap:6px;padding:5px 9px;' +
-      'background:rgba(28,24,20,0.88);border:2px solid #151210;border-radius:6px;color:#e6deca;' +
-      'font-size:12px;box-shadow:0 3px 0 rgba(0,0,0,0.4);pointer-events:auto;';
+    this.stripEl.className = 'hud-telemetry-strip';
     this.stripInfoEl = document.createElement('span');
+    this.stripInfoEl.className = 'hud-telemetry-info';
     this.stripEl.appendChild(this.stripInfoEl);
-    const mkStripBtn = (txt: string, fn: () => void, bg = '#3d352e') => {
-      const b = document.createElement('button');
-      b.textContent = txt;
-      b.style.cssText =
-        `padding:2px 7px;border:1.5px solid #151210;border-radius:4px;background:${bg};color:#e6deca;cursor:pointer;font-size:11px;`;
-      b.onclick = fn;
-      return b;
-    };
-    this.stripEl.appendChild(mkStripBtn('扩建图鉴', () => this.toggleBuildDrawer(), '#4d5c46'));
-    this.stripEl.appendChild(mkStripBtn('笔记(T)', () => this.toggleNotebook(), '#5c4e38'));
 
-    // Minimalist non-intrusive Cloud Auto-Save indicator (replaces immersion-breaking Export/Import buttons)
     this.cloudSavePillEl = document.createElement('span');
     this.cloudSavePillEl.id = 'raft-cloud-save-status';
     this.cloudSavePillEl.className = 'hud-cloud-save is-idle';

@@ -2,6 +2,7 @@ export { GameUI, type UIActions } from './core';
 export { ExtendedUIPanels, type ExtendedPanelsCallbacks } from './panels';
 export { RoomChatUI, type RoomChatCallbacks } from './chat';
 export { DebugModifierPanel, type DebugPanelCallbacks } from './debugPanel';
+export { DebugOverlay } from './debugOverlay';
 export { drawRadarScope, RadarHudWidget } from './radarScope';
 export { ServerBrowserUI, type ServerBrowserCallbacks } from './serverBrowser';
 export {

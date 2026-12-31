@@ -22,6 +22,7 @@ import {
   tileToWorld,
   worldToTile,
 } from './constants.js';
+import { WEATHER_CONFIG } from './data/index.js';
 import {
   ARROW_DAMAGE,
   BIOMES,
@@ -90,6 +91,7 @@ import {
   generateProceduralIsland,
   getBlueprintLayer,
   getBlueprintProgress,
+  getDayPhase,
   getDryIslandAtLocal,
   getEmptiedContainer,
   getFilledContainer,
@@ -164,6 +166,7 @@ import type {
   TileShape,
   TileState,
   TradingState,
+  WeatherKind,
   WorldClockState,
   WorldNode,
 } from './types.js';
@@ -3443,6 +3446,8 @@ export class RaftSimulation {
         p.hunger = SURVIVAL_CONFIG.PLAYER_MAX_HUNGER;
         p.thirst = SURVIVAL_CONFIG.PLAYER_MAX_THIRST;
         p.oxygen = p.maxOxygen;
+        p.hp = p.maxHp;
+        p.downed = false;
       } else {
         const hDrain = SURVIVAL_CONFIG.HUNGER_DRAIN_PER_SEC * diff.hungerDrainMult * dt;
         if (p.bonusHunger > 0) p.bonusHunger = Math.max(0, p.bonusHunger - hDrain);
@@ -5797,10 +5802,15 @@ export class RaftSimulation {
           pl.hunger = SURVIVAL_CONFIG.PLAYER_MAX_HUNGER;
           pl.thirst = SURVIVAL_CONFIG.PLAYER_MAX_THIRST;
           pl.oxygen = pl.maxOxygen;
+          pl.hp = pl.maxHp;
+          pl.downed = false;
         }
       }
       this.invalidateDeltaCache();
-      return { ok: true, message: `锁饥渴/氧气已${this.debugFlags.lockVitals ? '开启' : '关闭'}` };
+      return {
+        ok: true,
+        message: `锁饥饿/口渴/血量已${this.debugFlags.lockVitals ? '开启' : '关闭'}`,
+      };
     }
 
     if (cmd.kind === 'toggleAnchor') {
@@ -5875,8 +5885,12 @@ export class RaftSimulation {
         ['leaf', 15],
         ['rope', 10],
         ['scrap', 10],
+        ['stone', 10],
         ['metalIngot', 6],
         ['spearMetal', 1],
+        ['hookPlastic', 1],
+        ['torch', 1],
+        ['cupFresh', 1],
         ['cookedMeat', 4],
       ];
       for (const [itemId, qty] of kit) {
@@ -5913,6 +5927,92 @@ export class RaftSimulation {
         }
       }
       return { ok: true, message: `已生成 ${spawned} 个上游漂浮物用于碰撞/绕流测试` };
+    }
+
+    if (cmd.kind === 'spawnShark') {
+      if (this.extraSharks.length >= 3) {
+        return { ok: false, message: '额外鲨鱼数量已达上限 (3)' };
+      }
+      const s = this.createInitialShark(Math.max(1, this.players.size), Math.PI * 0.5 * (this.extraSharks.length + 1));
+      this.extraSharks.push(s);
+      this.invalidateDeltaCache();
+      return { ok: true, message: `已生成鲨鱼（当前共 ${1 + this.extraSharks.length} 条）` };
+    }
+
+    if (cmd.kind === 'clearSharks') {
+      this.extraSharks = [];
+      const all = [this.shark];
+      for (const s of all) {
+        s.phase = 'dead';
+        s.phaseTimer = 99999;
+        s.deadY = -1.6;
+        s.biteCooldown = 99999;
+        s.targetTileKey = null;
+        s.targetPlayerId = null;
+        s.windupProgress = 0;
+        s.biteResolved = true;
+      }
+      this.sharkBaits = [];
+      this.invalidateDeltaCache();
+      return { ok: true, message: '已清理全部鲨鱼' };
+    }
+
+    if (cmd.kind === 'setTimeOfDay') {
+      const presets = [0.25, 0.5, 0.75, 0.92];
+      let next = Number(cmd.timeOfDay);
+      if (!Number.isFinite(next)) {
+        next = presets.find((p) => p > this.clock.timeOfDay + 0.04) ?? presets[0];
+      }
+      next = ((next % 1) + 1) % 1;
+      this.clock.timeOfDay = next;
+      this.clock.phase = getDayPhase(next);
+      this.invalidateDeltaCache();
+      const phaseLabel =
+        this.clock.phase === 'dawn'
+          ? '黎明'
+          : this.clock.phase === 'day'
+            ? '白天'
+            : this.clock.phase === 'dusk'
+              ? '黄昏'
+              : '夜晚';
+      return { ok: true, message: `已切换时间至${phaseLabel} (${next.toFixed(2)})` };
+    }
+
+    if (cmd.kind === 'setWeather') {
+      const order: WeatherKind[] = ['clear', 'windy', 'rain', 'fog'];
+      let next = cmd.weather;
+      if (!next || !order.includes(next)) {
+        const idx = order.indexOf(this.clock.weather);
+        next = order[(idx + 1) % order.length];
+      }
+      this.clock.weather = next;
+      this.clock.weatherTimer = 120;
+      const cfg = WEATHER_CONFIG[next];
+      this.clock.rainIntensity = cfg.rainRate;
+      this.clock.fogIntensity = cfg.fogTarget;
+      this.invalidateDeltaCache();
+      return { ok: true, message: `已切换天气为${cfg.name}` };
+    }
+
+    if (cmd.kind === 'setWind') {
+      const presets = [-Math.PI / 2, 0, Math.PI / 2, Math.PI];
+      let next = Number(cmd.windAngle);
+      if (!Number.isFinite(next)) {
+        // Advance to next cardinal wind direction (90 deg steps)
+        const step = Math.PI / 2;
+        next = Math.round((this.nav.windAngle + step) / step) * step;
+      }
+      this.nav.windAngle = next;
+      if (Number.isFinite(Number(cmd.windSpeed))) {
+        this.nav.windSpeed = clamp(Number(cmd.windSpeed), 0.4, 4.0);
+      }
+      this.invalidateDeltaCache();
+      const deg = Math.round((((next * 180) / Math.PI) % 360 + 360) % 360);
+      return { ok: true, message: `已切换风向为 ${deg}° (风速 ${this.nav.windSpeed.toFixed(1)})` };
+    }
+
+    if (cmd.kind === 'forceCloudSave') {
+      return { ok: false, message: '云存档快照需由服务端房间会话处理' };
     }
 
     if (cmd.kind === 'warpNearIsland') {

@@ -62,6 +62,8 @@ SMTP_FROM="${SMTP_FROM:-}"
 SMTP_FROM_NAME="${SMTP_FROM_NAME:-}"
 AUTH_CODE_PEPPER="${AUTH_CODE_PEPPER:-}"
 DATABASE_PATH="${DATABASE_PATH:-}"
+OP_EMAILS="${OP_EMAILS:-}"
+OP_USER_IDS="${OP_USER_IDS:-}"
 
 # 构建远程 .env 内容（仅在本地提供了相关变量时覆盖远程 .env，且权限 600）
 REMOTE_ENV_PAYLOAD=""
@@ -82,6 +84,8 @@ if [[ "$HAS_SMTP_CFG" == true ]]; then
 fi
 if [[ -n "$AUTH_CODE_PEPPER" ]]; then REMOTE_ENV_PAYLOAD+="AUTH_CODE_PEPPER=$AUTH_CODE_PEPPER"$'\n'; fi
 if [[ -n "$DATABASE_PATH" ]]; then REMOTE_ENV_PAYLOAD+="DATABASE_PATH=$DATABASE_PATH"$'\n'; fi
+if [[ -n "$OP_EMAILS" ]]; then REMOTE_ENV_PAYLOAD+="OP_EMAILS=$OP_EMAILS"$'\n'; fi
+if [[ -n "$OP_USER_IDS" ]]; then REMOTE_ENV_PAYLOAD+="OP_USER_IDS=$OP_USER_IDS"$'\n'; fi
 
 REMOTE_ENV_BLOCK=""
 if [[ -n "$REMOTE_ENV_PAYLOAD" ]]; then

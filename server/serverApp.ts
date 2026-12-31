@@ -31,6 +31,7 @@ import { AccountStore } from './accountStore.js';
 import { resolveMailerFromEnv, type Mailer } from './mailer.js';
 import {
   accountStorageKey,
+  normalizeEmail,
   sanitizeCharIndex,
   sanitizeDisplayName,
 } from '../src/shared/account.js';
@@ -76,6 +77,10 @@ export interface RaftServerOptions {
   loginMaxFailures?: number;
   loginLockMs?: number;
   sessionTtlMs?: number;
+  /** Account emails granted global OP debug permission (comma-separated env OP_EMAILS also supported). */
+  opEmails?: string[];
+  /** Account numeric user ids granted global OP debug permission (env OP_USER_IDS also supported). */
+  opUserIds?: string[];
 }
 
 export interface RaftServerInstance {
@@ -285,6 +290,41 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
   });
   const accountStore = new AccountStore(db);
   const userConnections = new Map<number, Set<ClientConn>>();
+
+  // Server-side OP debug permission: configured accounts (global) + current room host (room-scoped).
+  // Client-side UI overlays are local-only; any state-mutating debug command must pass this check.
+  const rawOpEmails = opts.opEmails ?? String(process.env.OP_EMAILS || '').split(/[,;\s]+/);
+  const opEmails = new Set(
+    rawOpEmails.map((e) => normalizeEmail(String(e || '').trim())).filter(Boolean)
+  );
+  const rawOpUserIds = opts.opUserIds ?? String(process.env.OP_USER_IDS || '').split(/[,;\s]+/);
+  const opUserIds = new Set(rawOpUserIds.map((id) => String(id || '').trim()).filter(Boolean));
+
+  function isConfiguredOp(conn: ClientConn): boolean {
+    if (conn.userId === null) return false;
+    if (opUserIds.has(String(conn.userId))) return true;
+    if (opEmails.size > 0) {
+      const profile = accounts.loadProfile(conn.userId);
+      if (profile && opEmails.has(normalizeEmail(profile.email))) return true;
+    }
+    return false;
+  }
+
+  function resolveRoomIsOp(conn: ClientConn, room: Room | null | undefined): boolean {
+    if (isConfiguredOp(conn)) return true;
+    if (room && conn.userId !== null && room.hostUserId && room.hostUserId === String(conn.userId)) {
+      return true;
+    }
+    return false;
+  }
+
+  function denyDebugCommand(ws: WebSocket, action = '调试指令'): void {
+    send(ws, {
+      type: 'error',
+      code: 'DEBUG_FORBIDDEN',
+      message: `权限不足：${action}仅限服务端已授权 OP 账号或当前房间房主使用`,
+    });
+  }
 
   function registerUserConnection(conn: ClientConn): void {
     if (conn.userId === null) return;
@@ -1499,6 +1539,7 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
 
         const summary = registry.toPublicSummary(room);
         const joinedPlayer = room.sim.players.get(conn.id);
+        const connIsOp = resolveRoomIsOp(conn, room);
         send(ws, {
           type: 'welcome',
           playerId: conn.id,
@@ -1509,7 +1550,8 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
           lastSavedAt: room.lastSavedAt,
           maxPlayers: room.maxPlayers,
           isHost: room.hostId === conn.id,
-          debugAllowed: ENABLE_DEBUG_TOOLS,
+          isOp: connIsOp,
+          debugAllowed: connIsOp,
           chatHistory: room.chatHistory,
           roomInfo: summary,
           profile: accounts.loadProfile(conn.userId) ?? liveProfile,
@@ -1625,15 +1667,32 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
         const p = room.sim.players.get(conn.id);
         if (!p) return;
 
-        if (cleaned.startsWith('/warp')) {
-          if (!ENABLE_DEBUG_TOOLS) {
-            send(ws, {
-              type: 'error',
-              message: '当前服务器未开启调试工具 (ENABLE_DEBUG_TOOLS=true)',
-            });
+        const normalizedCmd = cleaned.trim().toLowerCase().replace(/\s+/g, ' ');
+        if (normalizedCmd === '/op') {
+          const authorized = resolveRoomIsOp(conn, room);
+          send(ws, {
+            type: 'chat',
+            message: {
+              id: room.nextChatId++,
+              senderId: 'system',
+              senderName: '调试',
+              charIndex: 0,
+              text: authorized
+                ? '服务器 OP 权限：已授权（可使用 /op 调试菜单）'
+                : '权限不足：当前账号未获服务端 OP 授权（仅本地 UI 叠加层可用）',
+              ts: Date.now(),
+              system: true,
+            },
+          } satisfies ServerMessage);
+          return;
+        }
+
+        if (normalizedCmd === '/warp' || normalizedCmd.startsWith('/warp ')) {
+          if (!resolveRoomIsOp(conn, room)) {
+            denyDebugCommand(ws, '/warp 传送');
             return;
           }
-          const dist = Number(cleaned.split(/\s+/)[1]) || 35;
+          const dist = Number(normalizedCmd.split(' ')[1]) || 35;
           const res = room.sim.handleDebugCommand(conn.id, {
             kind: 'warpNearIsland',
             distance: dist,
@@ -1656,14 +1715,32 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
           text: cleaned,
         });
       } else if (msg.type === 'debug') {
-        if (!ENABLE_DEBUG_TOOLS) {
-          send(ws, {
-            type: 'error',
-            message: '服务端未启用调试修改器（需开发环境或 ENABLE_DEBUG_TOOLS=true）',
+        if (!resolveRoomIsOp(conn, room)) {
+          denyDebugCommand(ws, '调试修改器指令');
+          return;
+        }
+        const debugCmd = msg.command;
+        if (debugCmd.kind === 'forceCloudSave') {
+          void saveRoomNow(room, [], true).then((res) => {
+            const timeStr = res.savedAt
+              ? new Date(res.savedAt).toLocaleTimeString('zh-CN', { hour12: false })
+              : '';
+            broadcastChat(room, {
+              senderId: 'system',
+              senderName: '调试',
+              charIndex: 0,
+              text: res.ok
+                ? `已强制触发云存档快照${timeStr ? `（${timeStr}）` : ''}`
+                : '云存档快照写入失败，请查看服务端日志',
+              system: true,
+            });
           });
           return;
         }
-        const res = room.sim.handleDebugCommand(conn.id, msg.command);
+        const res = room.sim.handleDebugCommand(conn.id, debugCmd);
+        if (!res.ok) {
+          send(ws, { type: 'error', message: res.message });
+        }
         broadcastChat(room, {
           senderId: 'system',
           senderName: '调试',
@@ -1671,7 +1748,7 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
           text: res.message,
           system: true,
         });
-        if (msg.command.kind === 'warpNearIsland') {
+        if (debugCmd.kind === 'warpNearIsland') {
           broadcastFullState(room);
         }
       }

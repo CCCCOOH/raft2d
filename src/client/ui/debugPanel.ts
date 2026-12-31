@@ -8,6 +8,15 @@ export interface DebugPanelCallbacks {
   isLowSpec: () => boolean;
   onToggleTelemetry?: (enabled: boolean) => void;
   isTelemetryEnabled?: () => boolean;
+  /** Server/room-side OP permission (separate from local UI debug overlays). */
+  isServerOp?: () => boolean;
+  isHost?: () => boolean;
+  isGridOverlayEnabled?: () => boolean;
+  onToggleGridOverlay?: (enabled: boolean) => void;
+  isCollisionOverlayEnabled?: () => boolean;
+  onToggleCollisionOverlay?: (enabled: boolean) => void;
+  isRttOverlayEnabled?: () => boolean;
+  onToggleRttOverlay?: (enabled: boolean) => void;
 }
 
 const SHARK_PHASE_LABELS: Record<GameSnapshot['shark']['phase'], string> = {
@@ -40,6 +49,16 @@ export class DebugModifierPanel {
   private lowSpecBtn!: HTMLButtonElement;
   private telemetryBtn!: HTMLButtonElement;
   private anchorBtn!: HTMLButtonElement;
+  private timeBtn!: HTMLButtonElement;
+  private weatherBtn!: HTMLButtonElement;
+  private windBtn!: HTMLButtonElement;
+  private forceSaveBtn!: HTMLButtonElement;
+  private spawnSharkBtn!: HTMLButtonElement;
+  private clearSharksBtn!: HTMLButtonElement;
+  private gridBtn!: HTMLButtonElement;
+  private collisionBtn!: HTMLButtonElement;
+  private rttBtn!: HTMLButtonElement;
+  private permissionEl!: HTMLDivElement;
   private metricsEl!: HTMLDivElement;
 
   private enabled = false;
@@ -56,11 +75,10 @@ export class DebugModifierPanel {
     this.toggleBtn = document.createElement('button');
     this.toggleBtn.type = 'button';
     this.toggleBtn.className = 'ink-btn debug-toggle-btn';
-    this.toggleBtn.textContent = 'Debug v';
+    this.toggleBtn.textContent = '调试菜单 v';
+    this.toggleBtn.setAttribute('aria-label', '开发者调试菜单');
     this.toggleBtn.addEventListener('click', () => {
-      this.expanded = !this.expanded;
-      this.body.classList.toggle('hidden', !this.expanded);
-      this.toggleBtn.textContent = this.expanded ? 'Debug ^' : 'Debug v';
+      this.setExpanded(!this.expanded);
     });
 
     this.body = document.createElement('div');
@@ -74,13 +92,48 @@ export class DebugModifierPanel {
   setEnabled(enabled: boolean): void {
     this.enabled = enabled;
     this.wrap.classList.toggle('hidden', !enabled);
+    if (!enabled) {
+      this.setExpanded(false);
+    }
+  }
+
+  setExpanded(expanded: boolean): void {
+    this.expanded = expanded;
+    this.body.classList.toggle('hidden', !expanded);
+    this.toggleBtn.textContent = expanded ? '调试菜单 ^' : '调试菜单 v';
+  }
+
+  /** Toggle the developer menu (/op). Returns true when the menu is now expanded. */
+  toggleMenu(): boolean {
+    if (!this.enabled) {
+      this.setEnabled(true);
+      this.setExpanded(true);
+      return true;
+    }
+    this.setExpanded(!this.expanded);
+    return this.expanded;
   }
 
   isEnabled(): boolean {
     return this.enabled;
   }
 
+  isExpanded(): boolean {
+    return this.expanded;
+  }
+
   private buildBody(): void {
+    // Section 0: Permission boundary (local UI overlays vs server/room OP validation)
+    const secPerm = document.createElement('div');
+    secPerm.className = 'dbg-section';
+    const hPerm = document.createElement('div');
+    hPerm.className = 'dbg-title';
+    hPerm.textContent = '权限边界';
+    this.permissionEl = document.createElement('div');
+    this.permissionEl.className = 'dbg-perm';
+    this.permissionEl.textContent = '本地 UI 调试：独立开关 · 服务端 OP：未知';
+    secPerm.append(hPerm, this.permissionEl);
+
     // Section 1: One-click warp near island
     const sec1 = document.createElement('div');
     sec1.className = 'dbg-section';
@@ -181,10 +234,12 @@ export class DebugModifierPanel {
     this.anchorBtn = mkBtn('一键抛锚', () => this.cb.onSendDebug({ kind: 'toggleAnchor' }));
     const resetSharkBtn = mkBtn('重置冷却', () => this.cb.onSendDebug({ kind: 'resetSharkCooldown' }));
     const triggerSharkBtn = mkBtn('测试咬船', () => this.cb.onSendDebug({ kind: 'triggerSharkAttack' }));
-    const matsBtn = mkBtn('刷基础材料', () => this.cb.onSendDebug({ kind: 'giveStarterMats' }));
+    this.spawnSharkBtn = mkBtn('生成鲨鱼', () => this.cb.onSendDebug({ kind: 'spawnShark' }));
+    this.clearSharksBtn = mkBtn('清理鲨鱼', () => this.cb.onSendDebug({ kind: 'clearSharks' }));
+    const matsBtn = mkBtn('刷常用资源与工具', () => this.cb.onSendDebug({ kind: 'giveStarterMats' }));
     const debrisBtn = mkBtn('刷漂浮物波', () => this.cb.onSendDebug({ kind: 'spawnDebrisWave' }));
     this.godBtn = mkBtn('无敌: 关', () => this.cb.onSendDebug({ kind: 'toggleGodMode' }));
-    this.lockBtn = mkBtn('锁饥渴: 关', () => this.cb.onSendDebug({ kind: 'toggleLockVitals' }));
+    this.lockBtn = mkBtn('锁饥饿/口渴/血量: 关', () => this.cb.onSendDebug({ kind: 'toggleLockVitals' }));
     this.lowSpecBtn = mkBtn('低配降载: 关', () => {
       const next = !this.cb.isLowSpec();
       this.cb.onToggleLowSpec(next);
@@ -202,6 +257,8 @@ export class DebugModifierPanel {
       this.anchorBtn,
       resetSharkBtn,
       triggerSharkBtn,
+      this.spawnSharkBtn,
+      this.clearSharksBtn,
       matsBtn,
       debrisBtn,
       this.godBtn,
@@ -211,7 +268,48 @@ export class DebugModifierPanel {
     );
     sec2.append(h2, grid);
 
-    // Section 3: Live telemetry
+    // Section 3: World environment + cloud save snapshot
+    const secEnv = document.createElement('div');
+    secEnv.className = 'dbg-section';
+    const hEnv = document.createElement('div');
+    hEnv.className = 'dbg-title';
+    hEnv.textContent = '世界环境 / 云存档';
+    const envGrid = document.createElement('div');
+    envGrid.className = 'dbg-btn-grid';
+    this.timeBtn = mkBtn('切换时间', () => this.cb.onSendDebug({ kind: 'setTimeOfDay' }));
+    this.weatherBtn = mkBtn('切换天气', () => this.cb.onSendDebug({ kind: 'setWeather' }));
+    this.windBtn = mkBtn('切换风向', () => this.cb.onSendDebug({ kind: 'setWind' }));
+    this.forceSaveBtn = mkBtn('强制云存档快照', () => this.cb.onSendDebug({ kind: 'forceCloudSave' }));
+    envGrid.append(this.timeBtn, this.weatherBtn, this.windBtn, this.forceSaveBtn);
+    secEnv.append(hEnv, envGrid);
+
+    // Section 4: Local UI debug overlays (no server mutation)
+    const secLocal = document.createElement('div');
+    secLocal.className = 'dbg-section';
+    const hLocal = document.createElement('div');
+    hLocal.className = 'dbg-title';
+    hLocal.textContent = '本地 UI 调试叠加层（无需服务端权限）';
+    const localGrid = document.createElement('div');
+    localGrid.className = 'dbg-btn-grid';
+    this.gridBtn = mkBtn('网格叠加: 关', () => {
+      const next = !(this.cb.isGridOverlayEnabled?.() ?? false);
+      this.cb.onToggleGridOverlay?.(next);
+      this.syncOverlayButtons();
+    });
+    this.collisionBtn = mkBtn('碰撞盒叠加: 关', () => {
+      const next = !(this.cb.isCollisionOverlayEnabled?.() ?? false);
+      this.cb.onToggleCollisionOverlay?.(next);
+      this.syncOverlayButtons();
+    });
+    this.rttBtn = mkBtn('RTT 调试叠加: 关', () => {
+      const next = !(this.cb.isRttOverlayEnabled?.() ?? false);
+      this.cb.onToggleRttOverlay?.(next);
+      this.syncOverlayButtons();
+    });
+    localGrid.append(this.gridBtn, this.collisionBtn, this.rttBtn);
+    secLocal.append(hLocal, localGrid);
+
+    // Section 5: Live telemetry
     const sec3 = document.createElement('div');
     sec3.className = 'dbg-section';
     const h3 = document.createElement('div');
@@ -221,7 +319,19 @@ export class DebugModifierPanel {
     this.metricsEl.className = 'dbg-metrics';
     sec3.append(h3, this.metricsEl);
 
-    this.body.append(sec1, sec2, sec3);
+    this.body.append(secPerm, sec1, sec2, secEnv, secLocal, sec3);
+  }
+
+  private syncOverlayButtons(): void {
+    const gridOn = Boolean(this.cb.isGridOverlayEnabled?.());
+    const colOn = Boolean(this.cb.isCollisionOverlayEnabled?.());
+    const rttOn = Boolean(this.cb.isRttOverlayEnabled?.());
+    this.gridBtn.textContent = `网格叠加: ${gridOn ? '开' : '关'}`;
+    this.gridBtn.classList.toggle('is-on', gridOn);
+    this.collisionBtn.textContent = `碰撞盒叠加: ${colOn ? '开' : '关'}`;
+    this.collisionBtn.classList.toggle('is-on', colOn);
+    this.rttBtn.textContent = `RTT 调试叠加: ${rttOn ? '开' : '关'}`;
+    this.rttBtn.classList.toggle('is-on', rttOn);
   }
 
   update(
@@ -239,13 +349,20 @@ export class DebugModifierPanel {
     if (now - this.lastMetricsAt < 220) return;
     this.lastMetricsAt = now;
 
+    const serverOp = Boolean(this.cb.isServerOp?.());
+    const isHost = Boolean(this.cb.isHost?.());
+    this.permissionEl.textContent = `本地 UI 调试：独立生效 · 服务端 OP：${serverOp ? '已授权' : isHost ? '房主授权' : '未授权（改动请求将被拒绝）'}`;
+    this.permissionEl.classList.toggle('is-ok', serverOp || isHost);
+    this.permissionEl.classList.toggle('is-denied', !serverOp && !isHost);
+
     const god = Boolean(snap.debug?.godMode);
     const lock = Boolean(snap.debug?.lockVitals);
     const low = this.cb.isLowSpec();
     const telOn = Boolean(this.cb.isTelemetryEnabled?.());
+    this.syncOverlayButtons();
     this.godBtn.textContent = `无敌: ${god ? '开' : '关'}`;
     this.godBtn.classList.toggle('is-on', god);
-    this.lockBtn.textContent = `锁饥渴: ${lock ? '开' : '关'}`;
+    this.lockBtn.textContent = `锁饥饿/口渴/血量: ${lock ? '开' : '关'}`;
     this.lockBtn.classList.toggle('is-on', lock);
     this.lowSpecBtn.textContent = `低配降载: ${low ? '开' : '关'}`;
     this.lowSpecBtn.classList.toggle('is-on', low);
@@ -253,6 +370,11 @@ export class DebugModifierPanel {
     this.telemetryBtn.classList.toggle('is-on', telOn);
     this.anchorBtn.textContent = snap.nav.anchored ? '解除抛锚' : '一键抛锚';
     this.anchorBtn.classList.toggle('is-on', snap.nav.anchored);
+    const weatherName = snap.clock.weather;
+    const windDeg = Math.round((((snap.nav.windAngle * 180) / Math.PI) % 360 + 360) % 360);
+    this.timeBtn.textContent = `切换时间 (${snap.clock.phase})`;
+    this.weatherBtn.textContent = `切换天气 (${weatherName})`;
+    this.windBtn.textContent = `切换风向 (${windDeg}°)`;
 
     const sp = snap.perf;
     const shark = snap.shark;

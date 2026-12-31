@@ -17,6 +17,7 @@ export class RoomChatUI {
   private listEl: HTMLDivElement;
   private inputRow: HTMLDivElement;
   private inputEl: HTMLInputElement;
+  private hintDock: HTMLDivElement;
   private hintEl: HTMLDivElement;
   private cb: RoomChatCallbacks;
   private open = false;
@@ -39,7 +40,7 @@ export class RoomChatUI {
     this.inputEl = document.createElement('input');
     this.inputEl.type = 'text';
     this.inputEl.maxLength = 120;
-    this.inputEl.placeholder = '输入房间消息，按 Enter 发送，Esc 取消...';
+    this.inputEl.placeholder = '输入房间消息或 /op 调试菜单，Enter 发送，Esc 取消...';
     this.inputEl.className = 'room-chat-input';
 
     const sendBtn = document.createElement('button');
@@ -53,12 +54,18 @@ export class RoomChatUI {
 
     this.inputRow.append(this.inputEl, sendBtn);
 
+    this.wrap.append(this.listEl, this.inputRow);
+    document.body.appendChild(this.wrap);
+
+    // Hint lives in its own independent dock so it never overlaps the vitals panel.
+    this.hintDock = document.createElement('div');
+    this.hintDock.id = 'raft-room-chat-hint';
+    this.hintDock.className = 'room-chat-hint-dock';
     this.hintEl = document.createElement('div');
     this.hintEl.className = 'room-chat-hint';
     this.hintEl.textContent = '按 Enter 键发送房间聊天消息';
-
-    this.wrap.append(this.listEl, this.inputRow, this.hintEl);
-    document.body.appendChild(this.wrap);
+    this.hintDock.appendChild(this.hintEl);
+    document.body.appendChild(this.hintDock);
 
     this.inputEl.addEventListener('keydown', (e) => {
       // Respect Chinese/Japanese IME composition so pressing Enter to confirm candidates doesn't prematurely send!
@@ -83,6 +90,7 @@ export class RoomChatUI {
 
   setVisible(visible: boolean): void {
     this.wrap.classList.toggle('hidden', !visible);
+    this.hintDock.classList.toggle('hidden', !visible);
     if (!visible && this.open) {
       this.closeInput();
     }
@@ -98,7 +106,7 @@ export class RoomChatUI {
     this.wrap.classList.add('is-active');
     this.wrap.classList.remove('is-faded');
     this.inputRow.classList.remove('hidden');
-    this.hintEl.classList.add('hidden');
+    this.hintDock.classList.add('hidden');
     if (this.fadeTimer !== null) {
       window.clearTimeout(this.fadeTimer);
       this.fadeTimer = null;
@@ -114,7 +122,7 @@ export class RoomChatUI {
     this.inputEl.value = '';
     this.inputEl.blur();
     this.inputRow.classList.add('hidden');
-    this.hintEl.classList.remove('hidden');
+    this.hintDock.classList.remove('hidden');
     this.wrap.classList.remove('is-active');
     this.scheduleFade();
     this.cb.onFocusChange?.(false);
@@ -187,5 +195,6 @@ export class RoomChatUI {
   dispose(): void {
     if (this.fadeTimer !== null) window.clearTimeout(this.fadeTimer);
     this.wrap.remove();
+    this.hintDock.remove();
   }
 }

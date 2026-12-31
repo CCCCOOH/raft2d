@@ -64,6 +64,7 @@ import {
 import { PALETTE } from '../palette';
 import { sound } from '../sound';
 import { getItemIconCanvas, renderStationBuffer, type IconKind, type SpriteLibrary } from '../sprites';
+import { createProceduralIcon, type ProceduralIconName } from './proceduralIcons';
 
 function cloneCanvas(src: HTMLCanvasElement | undefined, className = 'pixel-icon'): HTMLCanvasElement {
   const c = document.createElement('canvas');
@@ -112,6 +113,7 @@ export interface UIActions {
   onCloseChest: () => void;
   onGiveUpRevive: () => void;
   onOpenFullBuildDrawer: () => void;
+  onToggleNotebook: () => void;
   onOpenServerBrowser: () => void;
   onOpenPauseMenu: () => void;
   onOpenSettings: () => void;
@@ -243,6 +245,8 @@ export class GameUI {
   private quickDemolishBtn!: HTMLButtonElement;
   private settingsBtn!: HTMLButtonElement;
   private helpBtn!: HTMLButtonElement;
+  private topBookBtn!: HTMLButtonElement;
+  private topNoteBtn!: HTMLButtonElement;
   private helpPopover!: HTMLDivElement;
   private helpBody!: HTMLDivElement;
   private invCloseBtn!: HTMLButtonElement;
@@ -554,12 +558,37 @@ export class GameUI {
     this.setSideBtnContent(this.quickDemolishBtn, demKey, '拆除');
     this.quickDemolishBtn.title = `拆除模式 [${demKey}]`;
 
-    this.settingsBtn.title = `键位设置 [${setKey}]`;
+    this.settingsBtn.title = `游戏设置 / 键位 [${setKey}]`;
     this.helpBtn.title = `按键帮助 [${helpKey}]`;
+    this.copyMiniBtn.title = '复制房间邀请链接';
+    this.hudMenuMiniBtn.title = '打开房间菜单（保存 / 设置 / 退出房间）[Esc]';
+    this.topBookBtn.title = `图鉴 · 建造 / 设施 / 配方 [${hbKey}]`;
+    this.topNoteBtn.title = `航海笔记 / 主线日志 [${keybindings.getLabel('notebook')}]`;
 
     this.invCloseBtn.textContent = `关闭 [${cancelKey}]`;
     this.hbCloseBtn.textContent = `关闭 [${cancelKey}]`;
     this.settingsCloseBtn.textContent = `关闭 [${cancelKey}]`;
+  }
+
+  private makeTopIconButton(
+    icon: ProceduralIconName,
+    label: string,
+    title: string,
+    onClick: () => void,
+    id?: string
+  ): HTMLButtonElement {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ink-btn top-icon-btn icon-mini-btn shrink-0';
+    if (id) btn.id = id;
+    btn.setAttribute('aria-label', label);
+    btn.title = title;
+    btn.appendChild(createProceduralIcon(icon, { size: 16, title: label }));
+    btn.addEventListener('click', () => {
+      btn.blur();
+      onClick();
+    });
+    return btn;
   }
 
   private buildDom(): void {
@@ -574,6 +603,10 @@ export class GameUI {
 
     const roomStrip = document.createElement('div');
     roomStrip.className = 'ink-box room-strip';
+
+    const roomStats = document.createElement('div');
+    roomStats.className = 'room-strip-stats';
+
     this.roomBadge = document.createElement('span');
     this.roomBadge.className = 'room-stat';
     this.playerCountBadge = document.createElement('span');
@@ -595,45 +628,6 @@ export class GameUI {
     this.sharkBadge.textContent = '0';
     sharkStat.appendChild(this.sharkBadge);
 
-    this.copyMiniBtn = document.createElement('button');
-    this.copyMiniBtn.className = 'ink-btn copy-mini';
-    this.copyMiniBtn.textContent = '复制链接';
-    this.copyMiniBtn.addEventListener('click', () => {
-      this.actions.onCopyInvite(this.currentRoomInfo?.roomId || this.getProfile().roomCode);
-      this.flashCopyBtn(this.copyMiniBtn);
-    });
-
-    this.hudMenuMiniBtn = document.createElement('button');
-    this.hudMenuMiniBtn.type = 'button';
-    this.hudMenuMiniBtn.id = 'hud-menu-btn';
-    this.hudMenuMiniBtn.className = 'ink-btn copy-mini hud-menu-mini';
-    this.hudMenuMiniBtn.textContent = '菜单';
-    this.hudMenuMiniBtn.title = '打开房间菜单（保存 / 设置 / 退出房间）[Esc]';
-    this.hudMenuMiniBtn.addEventListener('click', () => {
-      this.hudMenuMiniBtn.blur();
-      this.actions.onOpenPauseMenu();
-    });
-
-    this.settingsBtn = document.createElement('button');
-    this.settingsBtn.type = 'button';
-    this.settingsBtn.className = 'ink-btn icon-mini-btn';
-    this.settingsBtn.setAttribute('aria-label', '游戏设置');
-    this.settingsBtn.textContent = '设置';
-    this.settingsBtn.addEventListener('click', () => {
-      this.settingsBtn.blur();
-      this.actions.onOpenSettings();
-    });
-
-    this.helpBtn = document.createElement('button');
-    this.helpBtn.type = 'button';
-    this.helpBtn.className = 'ink-btn icon-mini-btn';
-    this.helpBtn.setAttribute('aria-label', '按键帮助');
-    this.helpBtn.textContent = '?';
-    this.helpBtn.addEventListener('click', () => {
-      this.helpBtn.blur();
-      this.toggleHelp();
-    });
-
     this.fpsBadge = document.createElement('span');
     this.fpsBadge.className = 'net-stat-badge fps-good';
     this.fpsBadge.textContent = '60 FPS';
@@ -642,19 +636,61 @@ export class GameUI {
     this.pingBadge.className = 'net-stat-badge ping-good';
     this.pingBadge.textContent = '--ms';
 
-    roomStrip.append(
+    const topActions = document.createElement('div');
+    topActions.className = 'top-action-group';
+
+    this.copyMiniBtn = this.makeTopIconButton(
+      'link',
+      '复制房间链接',
+      '复制房间邀请链接',
+      () => {
+        this.actions.onCopyInvite(this.currentRoomInfo?.roomId || this.getProfile().roomCode);
+        this.flashCopyBtn(this.copyMiniBtn);
+      }
+    );
+
+    this.topBookBtn = this.makeTopIconButton('book', '图鉴', '图鉴 · 建造 / 设施 / 配方', () => {
+      this.actions.onOpenFullBuildDrawer();
+    });
+
+    this.topNoteBtn = this.makeTopIconButton('note', '笔记', '航海笔记 / 主线日志', () => {
+      this.actions.onToggleNotebook();
+    });
+
+    this.hudMenuMiniBtn = this.makeTopIconButton(
+      'menu',
+      '房间菜单',
+      '打开房间菜单（保存 / 设置 / 退出房间）[Esc]',
+      () => this.actions.onOpenPauseMenu(),
+      'hud-menu-btn'
+    );
+
+    this.settingsBtn = this.makeTopIconButton('settings', '游戏设置', '游戏设置 / 键位', () => {
+      this.actions.onOpenSettings();
+    });
+
+    this.helpBtn = this.makeTopIconButton('help', '按键帮助', '按键帮助', () => {
+      this.toggleHelp();
+    });
+
+    topActions.append(
+      this.copyMiniBtn,
+      this.topBookBtn,
+      this.topNoteBtn,
+      this.hudMenuMiniBtn,
+      this.settingsBtn,
+      this.helpBtn
+    );
+    roomStats.append(
       this.roomBadge,
       this.playerCountBadge,
       this.timerBadge,
       tileStat,
       sharkStat,
       this.fpsBadge,
-      this.pingBadge,
-      this.copyMiniBtn,
-      this.hudMenuMiniBtn,
-      this.settingsBtn,
-      this.helpBtn
+      this.pingBadge
     );
+    roomStrip.append(roomStats, topActions);
     hudTop.appendChild(roomStrip);
 
     // Collapsible help popover (hidden by default, never permanently occupies screen!)
@@ -1336,11 +1372,13 @@ export class GameUI {
   }
 
   private flashCopyBtn(btn: HTMLButtonElement): void {
-    const prev = btn.textContent;
-    btn.textContent = '已复制!';
+    const prevTitle = btn.title;
+    btn.classList.add('is-copied');
+    btn.title = '已复制房间邀请链接';
     if (this.toastTimeout !== null) window.clearTimeout(this.toastTimeout);
     this.toastTimeout = window.setTimeout(() => {
-      btn.textContent = prev || '复制链接';
+      btn.classList.remove('is-copied');
+      btn.title = prevTitle || '复制房间邀请链接';
     }, 1400);
   }
 

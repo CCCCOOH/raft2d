@@ -25,9 +25,11 @@ import { userSettings, type UserSettings } from './settings';
 import { sound } from './sound';
 import './styles.css';
 import { NetTelemetryRecorder } from './telemetry';
+import { installProceduralFavicon } from './favicon';
 import {
   ConnectionOverlayUI,
   DebugModifierPanel,
+  DebugOverlay,
   ExtendedUIPanels,
   GameUI,
   PauseMenuUI,
@@ -94,6 +96,10 @@ const urlTelemetryRequested =
   urlDebugRequested ||
   import.meta.env.DEV;
 
+// Install procedurally generated pixel-art SVG favicon on boot (code-only, no image assets).
+installProceduralFavicon();
+// Shortcut path /op can also be typed in the chat input to toggle the developer menu.
+
 const sceneCanvas = document.getElementById('scene-canvas') as HTMLCanvasElement;
 const grainCanvas = document.getElementById('grain-overlay') as HTMLCanvasElement;
 const worldLabels = document.getElementById('world-labels') as HTMLDivElement;
@@ -102,6 +108,7 @@ const uiRoot = document.getElementById('ui-root') as HTMLDivElement;
 const initialUrlRoom = readUrlRoomCode();
 const telemetry = new NetTelemetryRecorder(urlTelemetryRequested || userSettings.get().telemetryEnabled);
 const renderer = new GameRenderer(sceneCanvas, grainCanvas, worldLabels);
+const debugOverlay = new DebugOverlay();
 const predictor = new LocalPlayerPredictor(telemetry);
 
 // Lightweight local procedural raft simulation used solely for the animated 2.5D Title/Lobby sea backdrop
@@ -156,6 +163,14 @@ const debugPanel = new DebugModifierPanel({
   isLowSpec: () => renderer.isLowSpecMode(),
   onToggleTelemetry: (enabled) => userSettings.update({ telemetryEnabled: enabled }),
   isTelemetryEnabled: () => telemetry.isEnabled(),
+  isServerOp: () => network.isOp,
+  isHost: () => network.isHost,
+  isGridOverlayEnabled: () => debugOverlay.isGridEnabled(),
+  onToggleGridOverlay: (enabled) => debugOverlay.setGridEnabled(enabled),
+  isCollisionOverlayEnabled: () => debugOverlay.isCollisionEnabled(),
+  onToggleCollisionOverlay: (enabled) => debugOverlay.setCollisionEnabled(enabled),
+  isRttOverlayEnabled: () => debugOverlay.isRttEnabled(),
+  onToggleRttOverlay: (enabled) => debugOverlay.setRttEnabled(enabled),
 });
 if (import.meta.env.DEV || urlDebugRequested) {
   debugPanel.setEnabled(true);
@@ -163,15 +178,36 @@ if (import.meta.env.DEV || urlDebugRequested) {
 
 const roomChat = new RoomChatUI({
   onSend: (text) => {
-    if (text === '/debug' || text === '/debug on' || text === '/debug off') {
-      if (!network.debugAllowed && !import.meta.env.DEV) {
-        ui.showToast('服务端未开启调试工具（需 ENABLE_DEBUG_TOOLS=true）', 'error');
-        return;
+    // Normalize command tokens: trim outer whitespace, collapse inner spaces, case-insensitive.
+    const normalized = text.trim().replace(/\s+/g, ' ').toLowerCase();
+    if (normalized === '/op' || normalized === '/op on' || normalized === '/op off') {
+      let opened: boolean;
+      if (normalized === '/op off') {
+        debugPanel.setEnabled(false);
+        opened = false;
+      } else if (normalized === '/op on') {
+        debugPanel.setEnabled(true);
+        debugPanel.setExpanded(true);
+        opened = true;
+      } else {
+        opened = debugPanel.toggleMenu();
       }
-      const next =
-        text === '/debug off' ? false : text === '/debug on' ? true : !debugPanel.isEnabled();
-      debugPanel.setEnabled(next);
-      ui.showToast(`Debug 面板已${next ? '显示（左上角）' : '隐藏'}`, 'info');
+      const opState = network.isOp
+        ? '服务端 OP 已授权'
+        : '服务端 OP 未授权（本地 UI 叠加层可用，服务端改动将被拒绝）';
+      ui.showToast(`调试菜单已${opened ? '打开（左上角）' : '收起'} · 本地 UI 调试 · ${opState}`, 'info', 2600);
+      return;
+    }
+    if (normalized === '/debug' || normalized === '/debug on' || normalized === '/debug off') {
+      const opened =
+        normalized === '/debug off'
+          ? false
+          : normalized === '/debug on'
+            ? true
+            : !debugPanel.isEnabled();
+      debugPanel.setEnabled(opened);
+      if (opened && normalized === '/debug') debugPanel.setExpanded(true);
+      ui.showToast(`调试菜单已${opened ? '显示（左上角）' : '隐藏'}`, 'info');
       return;
     }
     network.sendChat(text);
@@ -187,7 +223,7 @@ const roomChat = new RoomChatUI({
 });
 
 const network = new GameNetwork({
-  onWelcome: ({ playerId, roomCode, worldName, lastSavedAt, debugAllowed, chatHistory, roomInfo }) => {
+  onWelcome: ({ playerId, roomCode, worldName, lastSavedAt, isOp, debugAllowed, chatHistory, roomInfo }) => {
     network.playerId = playerId;
     predictor.reset();
     lastTrackedSurface = null;
@@ -199,9 +235,9 @@ const network = new GameNetwork({
     setUrlRoomCode(roomCode);
     ui.setRoomInfo(roomInfo ?? null);
     extPanels.setCloudSaveStatus(cloudSaveStatus, cloudLastSavedAt, worldName ?? roomInfo?.worldName);
-    if (debugAllowed && (import.meta.env.DEV || urlDebugRequested)) {
-      debugPanel.setEnabled(true);
-    } else if (!debugAllowed && !import.meta.env.DEV) {
+    if (isOp || debugAllowed) {
+      if (import.meta.env.DEV || urlDebugRequested) debugPanel.setEnabled(true);
+    } else if (!import.meta.env.DEV && !urlDebugRequested) {
       debugPanel.setEnabled(false);
     }
     roomChat.setHistory(chatHistory);
@@ -283,6 +319,10 @@ const network = new GameNetwork({
     handleAuthLost(code, message);
   },
   onError: (msg, code, roomId) => {
+    if (code === 'DEBUG_FORBIDDEN') {
+      ui.showToast(msg, 'error', 3000);
+      return;
+    }
     const failedJoin = pendingJoin;
     if (code === 'INVALID_PASSWORD' || code === 'PASSWORD_REQUIRED') {
       if (serverBrowser.isPasswordModalOpen()) {
@@ -599,6 +639,14 @@ const ui = new GameUI(
       extPanels.toggleBuildDrawer();
       uiDirty = true;
     },
+    onToggleNotebook: () => {
+      if (ui.isModalOpen(latestSnapshot, network.playerId)) {
+        ui.closeAllModals();
+        network.sendCloseChest();
+      }
+      extPanels.toggleNotebook();
+      uiDirty = true;
+    },
     onOpenServerBrowser: () => {
       openLobbyView();
     },
@@ -640,7 +688,8 @@ ui.setProfile(initialName, initialChar);
 
 const unifiedSettings = new UnifiedSettingsUI({
   onToast: (msg, kind) => ui.showToast(msg, kind),
-  isDebugAvailable: () => Boolean(network.debugAllowed || import.meta.env.DEV || urlDebugRequested),
+  isDebugAvailable: () =>
+    Boolean(network.isOp || network.isHost || network.debugAllowed || import.meta.env.DEV || urlDebugRequested),
   isDebugPanelEnabled: () => debugPanel.isEnabled(),
   onToggleDebugPanel: (enabled) => debugPanel.setEnabled(enabled),
 });
@@ -1620,6 +1669,15 @@ function frame(now: number): void {
       buildRotation
     );
 
+    if (debugOverlay.isAnyEnabled()) {
+      debugOverlay.update(
+        latestSnapshot,
+        renderer,
+        network.pingMs,
+        debugOverlay.isRttEnabled() ? telemetry.getReport() : null
+      );
+    }
+
     if (telemetry.isEnabled() && predictedLocal && latestSnapshot.phase === 'playing') {
       const activeHints = renderer.getActiveTransientHints(now);
       const toastHint = ui.getActiveToastHint(now);
@@ -1679,6 +1737,9 @@ function frame(now: number): void {
       sceneCanvas.dataset.raftPerf = JSON.stringify(renderer.getPerfStats());
     }
   } else {
+    if (debugOverlay.isAnyEnabled()) {
+      debugOverlay.update(null, renderer, network.pingMs, null);
+    }
     // Render live procedural 2.5D ocean & drifting raft backdrop on Title / Lobby / Error views!
     titleDemoAccum += dt;
     while (titleDemoAccum >= DT_FIXED) {
@@ -1720,6 +1781,15 @@ function frame(now: number): void {
   titleOpen: titleScreen.isOpen(),
   lobbyOpen: serverBrowser.isOpen(),
   connOverlayOpen: connOverlay.isOpen(),
+  isOp: network.isOp,
+  isHost: network.isHost,
+  debugMenuEnabled: debugPanel.isEnabled(),
+  debugMenuExpanded: debugPanel.isExpanded(),
+  debugOverlays: {
+    grid: debugOverlay.isGridEnabled(),
+    collision: debugOverlay.isCollisionEnabled(),
+    rtt: debugOverlay.isRttEnabled(),
+  },
 });
 (window as unknown as { __raftDiagnostics?: () => unknown }).__raftDiagnostics = () => {
   const me = latestSnapshot?.players.find((p) => p.id === network.playerId) ?? null;
@@ -1793,6 +1863,7 @@ window.addEventListener('pagehide', () => {
   connOverlay.dispose();
   serverBrowser.dispose();
   debugPanel.dispose();
+  debugOverlay.dispose();
   roomChat.dispose();
   extPanels.dispose();
   ui.dispose();

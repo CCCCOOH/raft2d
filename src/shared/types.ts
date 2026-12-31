@@ -961,14 +961,24 @@ export interface DebugCommand {
     | 'toggleAnchor'
     | 'resetSharkCooldown'
     | 'triggerSharkAttack'
+    | 'spawnShark'
+    | 'clearSharks'
     | 'giveStarterMats'
     | 'toggleGodMode'
     | 'toggleLockVitals'
-    | 'spawnDebrisWave';
+    | 'spawnDebrisWave'
+    | 'setTimeOfDay'
+    | 'setWeather'
+    | 'setWind'
+    | 'forceCloudSave';
   distance?: number;
   islandType?: 'nearest' | 'tropicalLarge' | 'abandonedRaft' | 'story';
   autoAnchor?: boolean;
   resetShark?: boolean;
+  timeOfDay?: number;
+  weather?: WeatherKind;
+  windAngle?: number;
+  windSpeed?: number;
 }
 
 export interface PlayerDeltaState {
@@ -1348,7 +1358,8 @@ export type RoomErrorCode =
   | 'REPLACED_BY_NEW_SESSION'
   | 'AUTH_REQUIRED'
   | 'SESSION_INVALID'
-  | 'EMAIL_NOT_VERIFIED';
+  | 'EMAIL_NOT_VERIFIED'
+  | 'DEBUG_FORBIDDEN';
 
 export interface RoomPublicSummary {
   roomId: string;
@@ -1421,6 +1432,7 @@ export type ServerMessage =
       lastSavedAt?: number;
       maxPlayers: number;
       isHost?: boolean;
+      isOp?: boolean;
       debugAllowed?: boolean;
       chatHistory?: ChatMessage[];
       roomInfo?: RoomPublicSummary;

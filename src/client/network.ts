@@ -36,6 +36,7 @@ export interface NetworkCallbacks {
     lastSavedAt?: number;
     maxPlayers: number;
     isHost: boolean;
+    isOp: boolean;
     debugAllowed: boolean;
     chatHistory: ChatMessage[];
     roomInfo?: RoomPublicSummary;
@@ -113,6 +114,7 @@ export class GameNetwork {
   maxPlayers = 4;
   roomInfo: RoomPublicSummary | null = null;
   isHost = false;
+  isOp = false;
   debugAllowed = false;
   pingMs: number | null = null;
   lastPacketBytes = 0;
@@ -354,6 +356,8 @@ export class GameNetwork {
     this.lastSavedAt = null;
     this.roomInfo = null;
     this.isHost = false;
+    this.isOp = false;
+    this.debugAllowed = false;
     this.maxPlayers = 4;
   }
 
@@ -685,7 +689,8 @@ export class GameNetwork {
           this.maxPlayers = msg.maxPlayers || 4;
           this.roomInfo = msg.roomInfo ?? null;
           this.isHost = Boolean(msg.isHost);
-          this.debugAllowed = Boolean(msg.debugAllowed);
+          this.isOp = Boolean(msg.isOp ?? msg.debugAllowed);
+          this.debugAllowed = Boolean(msg.debugAllowed ?? msg.isOp);
           this.cb.onWelcome({
             playerId: msg.playerId,
             playerToken: msg.playerToken,
@@ -695,6 +700,7 @@ export class GameNetwork {
             lastSavedAt: this.lastSavedAt ?? undefined,
             maxPlayers: this.maxPlayers,
             isHost: this.isHost,
+            isOp: this.isOp,
             debugAllowed: this.debugAllowed,
             chatHistory: msg.chatHistory ?? [],
             roomInfo: msg.roomInfo,

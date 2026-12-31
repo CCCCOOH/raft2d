@@ -7,21 +7,25 @@ export type ProceduralIconName =
   | 'anchor'
   | 'arrowLeft'
   | 'arrowRight'
+  | 'book'
   | 'check'
   | 'cloud'
   | 'close'
   | 'compass'
   | 'dusk'
   | 'hammer'
+  | 'help'
   | 'home'
   | 'info'
   | 'island'
   | 'key'
+  | 'link'
   | 'lock'
   | 'logout'
   | 'mail'
   | 'menu'
   | 'moon'
+  | 'note'
   | 'play'
   | 'plus'
   | 'radar'
@@ -81,6 +85,13 @@ const ICONS: Record<ProceduralIconName, ProceduralIconSpec> = {
       { tag: 'polyline', attrs: stroke({ points: '13,6 19,12 13,18' }) },
     ],
   },
+  book: {
+    viewBox: '0 0 24 24',
+    shapes: [
+      { tag: 'path', attrs: stroke({ d: 'M5 5.2c2.6-.8 5-.5 7 .9 2-1.4 4.4-1.7 7-.9v12.6c-2.6-.8-5-.5-7 .9-2-1.4-4.4-1.7-7-.9z' }) },
+      { tag: 'line', attrs: stroke({ x1: 12, y1: 6.1, x2: 12, y2: 18.7 }) },
+    ],
+  },
   check: {
     viewBox: '0 0 24 24',
     shapes: [{ tag: 'polyline', attrs: stroke({ points: '4.5,12.5 9.5,17.5 19.5,6.5' }) }],
@@ -122,6 +133,14 @@ const ICONS: Record<ProceduralIconName, ProceduralIconSpec> = {
       { tag: 'line', attrs: stroke({ x1: 11.5, y1: 9.5, x2: 5, y2: 16 }) },
     ],
   },
+  help: {
+    viewBox: '0 0 24 24',
+    shapes: [
+      { tag: 'circle', attrs: stroke({ cx: 12, cy: 12, r: 8.6 }) },
+      { tag: 'path', attrs: stroke({ d: 'M9.4 9.4a2.7 2.7 0 1 1 4.2 2.2c-.9.6-1.6 1.1-1.6 2.2' }) },
+      { tag: 'circle', attrs: { cx: 12, cy: 16.8, r: 1, fill: 'currentColor' } },
+    ],
+  },
   home: {
     viewBox: '0 0 24 24',
     shapes: [
@@ -154,6 +173,13 @@ const ICONS: Record<ProceduralIconName, ProceduralIconSpec> = {
       { tag: 'line', attrs: stroke({ x1: 11.2, y1: 12, x2: 20, y2: 12 }) },
       { tag: 'line', attrs: stroke({ x1: 17, y1: 12, x2: 17, y2: 15 }) },
       { tag: 'line', attrs: stroke({ x1: 19.5, y1: 12, x2: 19.5, y2: 14.5 }) },
+    ],
+  },
+  link: {
+    viewBox: '0 0 24 24',
+    shapes: [
+      { tag: 'path', attrs: stroke({ d: 'M10.2 13.8a4 4 0 0 0 5.7 0l2.4-2.4a4 4 0 0 0-5.7-5.7l-1.3 1.3' }) },
+      { tag: 'path', attrs: stroke({ d: 'M13.8 10.2a4 4 0 0 0-5.7 0l-2.4 2.4a4 4 0 0 0 5.7 5.7l1.3-1.3' }) },
     ],
   },
   lock: {
@@ -190,6 +216,15 @@ const ICONS: Record<ProceduralIconName, ProceduralIconSpec> = {
   moon: {
     viewBox: '0 0 24 24',
     shapes: [{ tag: 'path', attrs: stroke({ d: 'M16.5 14.8A6.8 6.8 0 0 1 9.2 7.5a6.8 6.8 0 1 0 7.3 7.3z' }) }],
+  },
+  note: {
+    viewBox: '0 0 24 24',
+    shapes: [
+      { tag: 'path', attrs: stroke({ d: 'M6 4.5h9.5L19 8v11.5H6z' }) },
+      { tag: 'polyline', attrs: stroke({ points: '15.2,4.5 15.2,8.3 19,8.3' }) },
+      { tag: 'line', attrs: stroke({ x1: 8.5, y1: 12, x2: 16, y2: 12 }) },
+      { tag: 'line', attrs: stroke({ x1: 8.5, y1: 15.4, x2: 14.2, y2: 15.4 }) },
+    ],
   },
   play: {
     viewBox: '0 0 24 24',
