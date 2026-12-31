@@ -2,11 +2,21 @@ import { MAX_RAFT_RADIUS, tileKey } from '../constants.js';
 import { STATION_META } from '../data/index.js';
 import type { BuildMode, FloorLevel, StationKind, TileState } from '../types.js';
 import {
-  getEdgeWallEntries,
   isEdgeWallOccupied,
   isWallKind,
   wallEdgeFromRotation,
 } from './walls.js';
+import type { WallEdge } from '../types.js';
+
+const SUPPORTING_WALL_KINDS: ReadonlyArray<string> = ['wallWood', 'wallWindow', 'wallDoor'];
+
+export function isSupportingWallKind(kind: unknown): boolean {
+  return typeof kind === 'string' && SUPPORTING_WALL_KINDS.includes(kind);
+}
+
+export function isElevatedSupportStation(station: TileState['station']): boolean {
+  return station === 'pillar' || station === 'stairs';
+}
 
 export function isAdjacentToRaft(
   tiles: Map<string, TileState>,
@@ -47,25 +57,38 @@ export function isWalkableFloorTile(
   return true;
 }
 
+/**
+ * Direct vertical support on a 1F tile (pillar / stairs / wooden wall / window / door).
+ * Adjacency to another 2F slab is NOT structural support: every 2F tile must stand on
+ * its own grounded support directly beneath it, so no cantilevered "floating" 2F spans.
+ */
+export function tileProvidesElevatedSupport(
+  tile: TileState | undefined,
+  opts?: { ignoreStation?: boolean; ignoreEdge?: WallEdge }
+): boolean {
+  if (!tile) return false;
+  if (!opts?.ignoreStation && isElevatedSupportStation(tile.station)) return true;
+  if (Array.isArray(tile.edgeWalls)) {
+    for (let e = 0; e < 4 && e < tile.edgeWalls.length; e++) {
+      if (opts?.ignoreEdge === e) continue;
+      const w = tile.edgeWalls[e];
+      if (w && isSupportingWallKind(w.kind)) return true;
+    }
+  }
+  // Legacy single-wall-per-tile fallback (pre edgeWalls saves / tests)
+  if (!opts?.ignoreStation && isSupportingWallKind(tile.station)) {
+    const edge = wallEdgeFromRotation(tile.stationRotation ?? 0);
+    if (opts?.ignoreEdge !== edge) return true;
+  }
+  return false;
+}
+
 export function hasElevatedSupport(
   tiles: Map<string, TileState>,
   gx: number,
   gz: number
 ): boolean {
-  const below = tiles.get(tileKey(gx, gz, 0));
-  if (!below) return false;
-  if (below.station === 'pillar' || below.station === 'stairs') return true;
-  const walls = getEdgeWallEntries(below);
-  for (let i = 0; i < walls.length; i++) {
-    if (
-      walls[i].wall.kind === 'wallWood' ||
-      walls[i].wall.kind === 'wallWindow' ||
-      walls[i].wall.kind === 'wallDoor'
-    ) {
-      return true;
-    }
-  }
-  return isAdjacentToRaft(tiles, gx, gz, 1);
+  return tileProvidesElevatedSupport(tiles.get(tileKey(gx, gz, 0)));
 }
 
 export function validateBuildPlacement(
@@ -89,7 +112,9 @@ export function validateBuildPlacement(
   if (mode === 'elevatedTile') {
     if (tiles.has(tileKey(gx, gz, 1))) return { ok: false, reason: '此处已有 2F 楼板' };
     if (!hasFoundationBelow(tiles, gx, gz)) return { ok: false, reason: '2F 楼板下方必须有 1F 地基，不可悬空搭建' };
-    if (!hasElevatedSupport(tiles, gx, gz)) return { ok: false, reason: '2F 楼板需立柱/墙体/楼梯或相邻 2F 支撑' };
+    if (!hasElevatedSupport(tiles, gx, gz)) {
+      return { ok: false, reason: '2F 楼板正下方需有立柱/墙体/楼梯支撑，不可悬空搭建' };
+    }
     return { ok: true, targetFloor: 1 };
   }
 
@@ -117,6 +142,9 @@ export function validateBuildPlacement(
   const targetFloor: FloorLevel = meta.floorReq === 1 ? 1 : floor;
   if (targetFloor === 1 && !hasFoundationBelow(tiles, gx, gz)) {
     return { ok: false, reason: '2F 楼板下方缺少 1F 地基支撑' };
+  }
+  if (targetFloor === 1 && !hasElevatedSupport(tiles, gx, gz)) {
+    return { ok: false, reason: '2F 楼板正下方缺少立柱/墙体/楼梯支撑' };
   }
   const host = tiles.get(tileKey(gx, gz, targetFloor));
   if (!host) {

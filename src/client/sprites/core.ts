@@ -3,10 +3,15 @@ import { PALETTE } from '../palette.js';
 import { PixelBuffer } from '../pixelArt.js';
 import type { ResourceKind } from '../../shared/types.js';
 import { getExtendedCharacterSpriteSet } from './characters.js';
+import { renderSharkFinBuffer, renderSharkHeadBuffer } from './shark.js';
 
 export interface CharacterSpriteSet {
   idle: [THREE.CanvasTexture, THREE.CanvasTexture];
   walk: [THREE.CanvasTexture, THREE.CanvasTexture];
+  woundedIdle: [THREE.CanvasTexture, THREE.CanvasTexture];
+  woundedWalk: [THREE.CanvasTexture, THREE.CanvasTexture];
+  criticalIdle: [THREE.CanvasTexture, THREE.CanvasTexture];
+  criticalWalk: [THREE.CanvasTexture, THREE.CanvasTexture];
   downed: THREE.CanvasTexture;
   flash: THREE.CanvasTexture;
   portraitCanvas: HTMLCanvasElement;
@@ -43,11 +48,11 @@ export interface SpriteLibrary {
     purifierAdvReady: THREE.CanvasTexture;
   };
   shark: {
-    fin: THREE.CanvasTexture;
-    finFlash: THREE.CanvasTexture;
-    headOpen: THREE.CanvasTexture;
-    headSnap: THREE.CanvasTexture;
-    headFlash: THREE.CanvasTexture;
+    fin: [THREE.CanvasTexture, THREE.CanvasTexture, THREE.CanvasTexture];
+    finFlash: [THREE.CanvasTexture, THREE.CanvasTexture, THREE.CanvasTexture];
+    headOpen: [THREE.CanvasTexture, THREE.CanvasTexture, THREE.CanvasTexture];
+    headSnap: [THREE.CanvasTexture, THREE.CanvasTexture, THREE.CanvasTexture];
+    headFlash: [THREE.CanvasTexture, THREE.CanvasTexture, THREE.CanvasTexture];
   };
   tools: {
     hook: THREE.CanvasTexture;
@@ -207,7 +212,8 @@ function drawRaftTile(seed: number, dmgLevel: 0 | 1 | 2): THREE.CanvasTexture {
 
 function drawSurvivorFrame(
   charIndex: number,
-  pose: 'idle0' | 'idle1' | 'walk0' | 'walk1' | 'downed'
+  pose: 'idle0' | 'idle1' | 'walk0' | 'walk1' | 'downed',
+  woundStage: 0 | 1 | 2 = 0
 ): PixelBuffer {
   const W = 40;
   const H = 48;
@@ -393,6 +399,20 @@ function drawSurvivorFrame(
 
   // Subtle grim/determined tiny mouth
   buf.line(cx - 1.5, 23 + bob, cx + 2.5, 22.8 + bob, PALETTE.inkSoft, 1);
+
+  if (woundStage >= 1) {
+    // Field bandage + fresh scratch across the cheek
+    buf.rect(cx - 5, 30 + bob, 5, 2, PALETTE.paperDim);
+    buf.line(cx - 5, 31 + bob, cx - 1, 31 + bob, PALETTE.woodDark, 1);
+    buf.line(cx + 4, 21 + bob, cx + 7, 24 + bob, PALETTE.meatDark, 1);
+  }
+  if (woundStage >= 2) {
+    // Bloodied coat, heavier scratch and forehead dressing
+    buf.line(cx - 5, 24 + bob, cx - 1, 27 + bob, PALETTE.meatDark, 2);
+    buf.line(cx - 4, 33 + bob, cx - 2, 37 + bob, PALETTE.meatLight, 1);
+    buf.rect(cx - 7, 22 + bob, 5, 2, PALETTE.paperDim);
+    buf.rect(cx + 1, 33 + bob, 4, 2, PALETTE.meatMid);
+  }
 
   buf.weather(7, charIndex * 31 + (pose === 'idle1' ? 2 : 0));
   buf.crosshatch(18);
@@ -675,124 +695,6 @@ function drawPurifier(state: 'idle' | 'work0' | 'work1' | 'ready'): PixelBuffer 
 
   b.weather(7, 145);
   b.crosshatch(14);
-  b.outline(PALETTE.ink, 2);
-  return b;
-}
-
-function drawSharkFin(): PixelBuffer {
-  const b = new PixelBuffer(64, 56);
-  // Dramatic notched Don't Starve dorsal fin rising out of white foam collar!
-  b.polygon(
-    [
-      [10, 44],
-      [18, 34],
-      [28, 20],
-      [38, 7],
-      [41, 12],
-      [39, 19],
-      [44, 22],
-      [41, 29],
-      [46, 36],
-      [51, 44],
-    ],
-    PALETTE.sharkDark
-  );
-  b.polygon(
-    [
-      [13, 43],
-      [22, 30],
-      [37, 9],
-      [38, 17],
-      [36, 30],
-      [33, 43],
-    ],
-    PALETTE.sharkMid
-  );
-  // Highlight edge & scars
-  b.line(16, 40, 36, 10, PALETTE.sharkLight, 2);
-  b.line(25, 28, 33, 25, PALETTE.sharkScar, 1);
-  b.line(28, 33, 36, 30, PALETTE.sharkScar, 1);
-  b.line(21, 35, 27, 34, PALETTE.sharkScar, 1);
-
-  // Foam collar base splashing around fin
-  b.ellipse(30, 45, 22, 4, PALETTE.foamMid);
-  b.ellipse(29, 44, 18, 2.5, PALETTE.foamLight);
-  b.ellipse(14, 46, 5, 2, PALETTE.foamLight);
-  b.ellipse(47, 45, 5, 2, PALETTE.foamLight);
-
-  b.weather(8, 211);
-  b.crosshatch(18);
-  b.outline(PALETTE.ink, 2);
-  return b;
-}
-
-function drawSharkHead(snap: boolean): PixelBuffer {
-  const b = new PixelBuffer(72, 72);
-  const cx = 36;
-  const mouthOpen = snap ? 4 : 13;
-
-  // Wide sweeping pectoral fins emerging sideways out of the splash
-  b.polygon([[3, 55], [16, 44], [18, 56], [8, 60]], PALETTE.sharkDark);
-  b.polygon([[69, 55], [56, 44], [54, 56], [64, 60]], PALETTE.sharkDark);
-
-  // Sharp predatory conical shark head rising from the waves
-  b.polygon(
-    [
-      [14, 62],
-      [15, 36],
-      [21, 18],
-      [36, 4],
-      [51, 18],
-      [57, 36],
-      [58, 62],
-    ],
-    PALETTE.sharkMid
-  );
-  // Dark right flank shadow & bright left slate ridge
-  b.polygon([[36, 4], [51, 18], [57, 36], [58, 62], [43, 62], [42, 22]], PALETTE.sharkDark);
-  b.polygon([[18, 44], [22, 21], [35, 8], [31, 58], [17, 58]], PALETTE.sharkLight);
-
-  // Pale underside belly chin band
-  b.polygon([[19, 58], [23, 47], [49, 47], [53, 58]], PALETTE.sharkBelly);
-
-  // Gill slits on cheek
-  for (let i = 0; i < 3; i++) {
-    b.line(15 + i * 3, 44, 17 + i * 3, 53, PALETTE.ink, 1);
-  }
-  // Scars
-  b.line(23, 18, 31, 21, PALETTE.sharkScar, 1);
-  b.line(42, 15, 50, 19, PALETTE.sharkScar, 1);
-
-  // Dark crimson gaping jaw with crisp ink rim (stays outlined even during flash!)
-  b.ellipse(cx, 37, 19, mouthOpen + 2, PALETTE.ink);
-  b.ellipse(cx, 37, 17, mouthOpen, PALETTE.sharkMawDark);
-  b.ellipse(cx, 38, 14, Math.max(2, mouthOpen - 2), PALETTE.sharkMaw);
-
-  // Jagged shark tooth rows
-  const teethCount = 6;
-  for (let i = 0; i < teethCount; i++) {
-    const tx = cx - 14 + i * 5.2;
-    b.polygon([[tx, 37 - mouthOpen], [tx + 2.6, 37 - mouthOpen + 7], [tx + 5.2, 37 - mouthOpen]], PALETTE.sharkTooth);
-    b.polygon([[tx + 0.8, 37 + mouthOpen], [tx + 3.1, 37 + mouthOpen - 6], [tx + 5.2, 37 + mouthOpen]], PALETTE.sharkTooth);
-  }
-
-  // Fierce slit-browed eyes
-  b.ellipse(23, 21, 3.4, 3.0, PALETTE.paperWhite);
-  b.rect(22.5, 20, 2.2, 2.2, PALETTE.ink);
-  b.line(18, 17, 29, 21, PALETTE.ink, 2);
-
-  b.ellipse(49, 21, 3.4, 3.0, PALETTE.paperWhite);
-  b.rect(47.5, 20, 2.2, 2.2, PALETTE.ink);
-  b.line(54, 17, 43, 21, PALETTE.ink, 2);
-
-  // Dramatic splashing foam collar at waterline
-  b.ellipse(cx, 62, 31, 5, PALETTE.foamMid);
-  b.ellipse(cx - 3, 60, 24, 3, PALETTE.foamLight);
-  b.ellipse(9, 57, 5, 3.5, PALETTE.foamLight);
-  b.ellipse(63, 56, 5, 3.5, PALETTE.foamLight);
-
-  b.weather(8, 240);
-  b.crosshatch(16);
   b.outline(PALETTE.ink, 2);
   return b;
 }
@@ -1304,11 +1206,23 @@ export function buildSpriteLibrary(): SpriteLibrary {
     const i1 = drawSurvivorFrame(i, 'idle1');
     const w0 = drawSurvivorFrame(i, 'walk0');
     const w1 = drawSurvivorFrame(i, 'walk1');
+    const wi0 = drawSurvivorFrame(i, 'idle0', 1);
+    const wi1 = drawSurvivorFrame(i, 'idle1', 1);
+    const ww0 = drawSurvivorFrame(i, 'walk0', 1);
+    const ww1 = drawSurvivorFrame(i, 'walk1', 1);
+    const ci0 = drawSurvivorFrame(i, 'idle0', 2);
+    const ci1 = drawSurvivorFrame(i, 'idle1', 2);
+    const cw0 = drawSurvivorFrame(i, 'walk0', 2);
+    const cw1 = drawSurvivorFrame(i, 'walk1', 2);
     const dn = drawSurvivorFrame(i, 'downed');
     const fl = i0.makeFlashCopy();
     return {
       idle: [i0.toTexture(), i1.toTexture()],
       walk: [w0.toTexture(), w1.toTexture()],
+      woundedIdle: [wi0.toTexture(), wi1.toTexture()],
+      woundedWalk: [ww0.toTexture(), ww1.toTexture()],
+      criticalIdle: [ci0.toTexture(), ci1.toTexture()],
+      criticalWalk: [cw0.toTexture(), cw1.toTexture()],
       downed: dn.toTexture(),
       flash: fl.toTexture(),
       portraitCanvas: i0.toCanvas(2),
@@ -1318,9 +1232,10 @@ export function buildSpriteLibrary(): SpriteLibrary {
     characters.push(getExtendedCharacterSpriteSet(i));
   }
 
-  const finBuf = drawSharkFin();
-  const headOpenBuf = drawSharkHead(false);
-  const headSnapBuf = drawSharkHead(true);
+  const sharkStages = [0, 1, 2] as const;
+  const finBufs = sharkStages.map((stage) => renderSharkFinBuffer(stage));
+  const headOpenBufs = sharkStages.map((stage) => renderSharkHeadBuffer(false, stage));
+  const headSnapBufs = sharkStages.map((stage) => renderSharkHeadBuffer(true, stage));
 
   const icons: IconKind[] = [
     'wood',
@@ -1402,11 +1317,11 @@ export function buildSpriteLibrary(): SpriteLibrary {
       purifierAdvReady: drawPurifierAdv('ready').toTexture(),
     },
     shark: {
-      fin: finBuf.toTexture(),
-      finFlash: finBuf.makeFlashCopy().toTexture(),
-      headOpen: headOpenBuf.toTexture(),
-      headSnap: headSnapBuf.toTexture(),
-      headFlash: headOpenBuf.makeFlashCopy('#f0dfd1', PALETTE.ink).toTexture(),
+      fin: finBufs.map((b) => b.toTexture()) as [THREE.CanvasTexture, THREE.CanvasTexture, THREE.CanvasTexture],
+      finFlash: finBufs.map((b) => b.makeFlashCopy().toTexture()) as [THREE.CanvasTexture, THREE.CanvasTexture, THREE.CanvasTexture],
+      headOpen: headOpenBufs.map((b) => b.toTexture()) as [THREE.CanvasTexture, THREE.CanvasTexture, THREE.CanvasTexture],
+      headSnap: headSnapBufs.map((b) => b.toTexture()) as [THREE.CanvasTexture, THREE.CanvasTexture, THREE.CanvasTexture],
+      headFlash: headOpenBufs.map((b) => b.makeFlashCopy('#f0dfd1', PALETTE.ink).toTexture()) as [THREE.CanvasTexture, THREE.CanvasTexture, THREE.CanvasTexture],
     },
     tools: {
       hook: drawHookTool(false),

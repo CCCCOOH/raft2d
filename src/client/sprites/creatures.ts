@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { EnemyKind, LivestockKind } from '../../shared/types.js';
+import type { DamageVisualStage } from '../../shared/systems/healthVisual.js';
 import { PALETTE } from '../palette.js';
 import { PixelBuffer } from '../pixelArt.js';
 
@@ -303,11 +304,32 @@ export function renderLivestockBuffer(kind: LivestockKind, v: LivestockVisualVar
   return b;
 }
 
-export function renderEnemyBuffer(kind: EnemyKind, frame: 0 | 1 = 0, special = false): PixelBuffer {
+function applyEnemyWounds(b: PixelBuffer, stage: DamageVisualStage): void {
+  if (stage < 1) return;
+  // Claw / spear gash across the torso
+  b.line(13, 16, 20, 24, PALETTE.meatDark, 2);
+  b.line(14, 17, 19, 23, PALETTE.meatLight, 1);
+  if (stage >= 2) {
+    // Second deep wound, exposed red flesh and blood drips
+    b.line(22, 15, 26, 22, PALETTE.meatDark, 2);
+    b.line(23, 16, 25, 20, PALETTE.danger, 1);
+    b.line(17, 25, 17, 29, PALETTE.meatMid, 1);
+    b.set(15, 14, PALETTE.paperDim);
+    b.set(24, 24, PALETTE.meatLight);
+  }
+}
+
+export function renderEnemyBuffer(
+  kind: EnemyKind,
+  frame: 0 | 1 = 0,
+  special = false,
+  damageStage: DamageVisualStage = 0
+): PixelBuffer {
   const b = new PixelBuffer(36, 36);
   ENEMY_DRAWERS[kind](b, frame, special);
   b.weather(8, kind.length * 31 + frame * 11);
   b.crosshatch(16);
+  applyEnemyWounds(b, damageStage);
   b.outline(PALETTE.ink, 1);
   return b;
 }
@@ -324,11 +346,18 @@ export function getLivestockTexture(kind: LivestockKind, v: LivestockVisualVaria
   return tex;
 }
 
-export function getEnemyTexture(kind: EnemyKind, frame: 0 | 1 = 0, special = false): THREE.CanvasTexture {
-  const k = `${kind}|${frame}|${special ? 1 : 0}`;
+export function getEnemyTexture(
+  kind: EnemyKind,
+  frame: 0 | 1 = 0,
+  special = false,
+  damageStage: DamageVisualStage = 0,
+  flash = false
+): THREE.CanvasTexture {
+  const k = `${kind}|${frame}|${special ? 1 : 0}|${damageStage}|${flash ? 1 : 0}`;
   const cached = enemyTexCache.get(k);
   if (cached) return cached;
-  const tex = renderEnemyBuffer(kind, frame, special).toTexture();
+  const buf = renderEnemyBuffer(kind, frame, special, damageStage);
+  const tex = (flash ? buf.makeFlashCopy() : buf).toTexture();
   enemyTexCache.set(k, tex);
   return tex;
 }

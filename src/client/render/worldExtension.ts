@@ -10,6 +10,7 @@ import {
   TILE_SIZE,
 } from '../../shared/constants';
 import { getTradingPostOffset } from '../../shared/systems/collision';
+import { getDamageVisualStage } from '../../shared/systems/healthVisual.js';
 import { buildRotationQuarter } from '../../shared/systems/blueprints';
 import { getEdgeWallEntries, isWallKind, WALL_EDGE_NORMALS } from '../../shared/systems/walls';
 import type { EdgeWallState, WallEdge } from '../../shared/types';
@@ -49,6 +50,7 @@ import {
   getIslandTerrainTexture,
   getIslandTerraceTexture,
   getLivestockTexture,
+  getSailPartTexture,
   getStationTexture,
   getWorldNodeTexture,
   type IslandLandmarkKind,
@@ -292,6 +294,7 @@ export class WorldRenderExtension {
   private islandMeshes = new Map<string, IslandVisualAssembly>();
   private nodeMeshes = new Map<number, THREE.Mesh>();
   private stationMeshes = new Map<string, THREE.Mesh>();
+  private sailClothMeshes = new Map<string, THREE.Mesh>();
   private overlayTileMeshes = new Map<string, THREE.Mesh>();
   private cableMeshes = new Map<string, THREE.Mesh>();
   private animalMeshes = new Map<number, THREE.Mesh>();
@@ -1006,7 +1009,7 @@ export class WorldRenderExtension {
         const baseOp = t.floor === 1 && activeFloor === 0 ? 0.45 : 1.0;
         const matKey =
           t.station === 'sail'
-            ? `st_sail_${stState.frame}_${stState.toggle ? 1 : 0}`
+            ? `st_sail_mast_${stState.frame}_${stState.toggle ? 1 : 0}`
             : `st_${t.station}_${stState.phase}_${stState.frame}_${stState.toggle ? 1 : 0}_${stState.growth !== undefined ? (stState.growth < 0.35 ? 0 : stState.growth < 0.85 ? 1 : 2) : 'n'}_${stState.wet ? 1 : 0}_${stState.filled ? 1 : 0}_${ori}`;
         const mat = this.getSpriteMat(matKey, tex, baseOp);
         const isFlatStation = STATION_FLAT_ART.has(t.station);
@@ -1034,14 +1037,13 @@ export class WorldRenderExtension {
         } else if (this.camera) {
           sm.quaternion.copy(this.camera.quaternion);
           if (t.station === 'streamer') sm.rotateZ(snap.nav.windAngle * 0.2);
-          else if (t.station === 'sail') sm.rotateZ(-sailAngle);
           const mirror = STATION_DIRECTIONAL_ART.has(t.station) ? 1 : stationMirrorScale(ori);
           sm.scale.set(mirror, 1, 1);
         } else {
           sm.rotation.set(
             -0.55,
             0,
-            t.station === 'streamer' ? snap.nav.windAngle * 0.25 : t.station === 'sail' ? -sailAngle : 0
+            t.station === 'streamer' ? snap.nav.windAngle * 0.25 : 0
           );
           const mirror = STATION_DIRECTIONAL_ART.has(t.station) ? 1 : stationMirrorScale(ori);
           sm.scale.set(mirror, 1, 1);
@@ -1053,6 +1055,36 @@ export class WorldRenderExtension {
             : 0.93;
           sm.scale.setScalar(sailPulse);
           sm.position.y += t.stationToggle ? Math.sin(smoothTime * 4.1 + wc.z) * 0.03 : 0;
+
+          // Boom + cloth rotates around the mast center; the mast billboard stays fixed.
+          const clothKey = `st_sail_cloth_${stState.frame}_${stState.toggle ? 1 : 0}`;
+          const clothMat = this.getSpriteMat(clothKey, getSailPartTexture('cloth', stState), baseOp);
+          let cm = this.sailClothMeshes.get(k);
+          if (!cm) {
+            cm = new THREE.Mesh(this.spriteGeo, clothMat);
+            this.group.add(cm);
+            this.sailClothMeshes.set(k, cm);
+          } else {
+            cm.material = clothMat;
+          }
+          cm.visible = true;
+          cm.position.copy(sm.position);
+          cm.scale.setScalar(sailPulse);
+          if (this.camera) {
+            // Push slightly toward the camera so cloth draws over the mast with no z-fighting.
+            this.camera.getWorldDirection(this.tempVec);
+            cm.position.addScaledVector(this.tempVec, -0.02);
+            cm.quaternion.copy(this.camera.quaternion);
+            cm.rotateZ(-sailAngle);
+          } else {
+            cm.rotation.set(-0.55, 0, -sailAngle);
+          }
+        } else {
+          const danglingCloth = this.sailClothMeshes.get(k);
+          if (danglingCloth) {
+            this.group.remove(danglingCloth);
+            this.sailClothMeshes.delete(k);
+          }
         }
 
         // Sign text labels & extended station working progress bars!
@@ -1140,6 +1172,11 @@ export class WorldRenderExtension {
         this.group.remove(sm);
         this.stationMeshes.delete(k);
         this.sailVisualAngles.delete(k);
+        const cm = this.sailClothMeshes.get(k);
+        if (cm) {
+          this.group.remove(cm);
+          this.sailClothMeshes.delete(k);
+        }
       }
     }
     for (const [k, wv] of this.wallMeshes.entries()) {
@@ -1242,8 +1279,13 @@ export class WorldRenderExtension {
         (e.kind === 'puffer' && e.phase === 'windup') ||
         (e.kind === 'mamaBear' && e.phase === 'distracted') ||
         (e.kind === 'rhinoShark' && Boolean(e.armorBroken));
-      const tex = getEnemyTexture(e.kind, ef, special);
-      const mat = this.getSpriteMat(`en_${e.kind}_${ef}_${special ? 1 : 0}`, tex);
+      const damageStage = getDamageVisualStage(e.hp, e.maxHp);
+      const flash = e.hitFlash > 0;
+      const tex = getEnemyTexture(e.kind, ef, special, damageStage, flash);
+      const mat = this.getSpriteMat(
+        `en_${e.kind}_${ef}_${special ? 1 : 0}_${damageStage}_${flash ? 1 : 0}`,
+        tex
+      );
       let em = this.enemyMeshes.get(e.id);
       if (!em) {
         em = new THREE.Mesh(this.spriteGeo, mat);
@@ -1293,12 +1335,12 @@ export class WorldRenderExtension {
       while (this.extraSharkVis.length < snap.extraSharks.length) {
         const g = new THREE.Group();
         const finMat = new THREE.MeshBasicMaterial({
-          map: this.sprites.shark.fin,
+          map: this.sprites.shark.fin[0],
           alphaTest: 0.45,
           side: THREE.DoubleSide,
         });
         const headMat = new THREE.MeshBasicMaterial({
-          map: this.sprites.shark.headOpen,
+          map: this.sprites.shark.headOpen[0],
           alphaTest: 0.45,
           side: THREE.DoubleSide,
         });
@@ -1341,13 +1383,15 @@ export class WorldRenderExtension {
         const dir = Math.cos(es.angle) >= 0 ? 1 : -1;
         vis.fin.scale.set(dir, 1, 1);
         vis.head.scale.set(dir, 1, 1);
-        vis.finMat.map = es.hitFlash > 0 ? this.sprites.shark.finFlash : this.sprites.shark.fin;
+        const esStage = getDamageVisualStage(es.hp, es.maxHp);
+        vis.finMat.map =
+          es.hitFlash > 0 ? this.sprites.shark.finFlash[esStage] : this.sprites.shark.fin[esStage];
         vis.headMat.map =
           es.hitFlash > 0
-            ? this.sprites.shark.headFlash
+            ? this.sprites.shark.headFlash[esStage]
             : es.biteAnim > 0.4
-              ? this.sprites.shark.headSnap
-              : this.sprites.shark.headOpen;
+              ? this.sprites.shark.headSnap[esStage]
+              : this.sprites.shark.headOpen[esStage];
         const targetP =
           es.targetPlayerId && (es.phase === 'telegraph' || es.phase === 'bite')
             ? snap.players.find((pl) => pl.id === es.targetPlayerId)
@@ -1646,6 +1690,7 @@ export class WorldRenderExtension {
     this.animalShadows.clear();
     this.animalGroundY.clear();
     this.sailVisualAngles.clear();
+    this.sailClothMeshes.clear();
     for (const m of this.wallMats.values()) m.dispose();
     this.wallMats.clear();
     this.interp.clear();

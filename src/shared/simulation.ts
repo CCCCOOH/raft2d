@@ -128,6 +128,7 @@ import {
   rotateRaftGrid90,
   spawnAnimalsForIsland,
   stepEnemies,
+  isLandEnemyKind,
   stepFarmingAndBees,
   stepLivestock,
   stepNavigation,
@@ -137,6 +138,10 @@ import {
   stepSeagulls,
   stepWorldClock,
   hasFoundationBelow,
+  hasElevatedSupport,
+  isElevatedSupportStation,
+  isSupportingWallKind,
+  tileProvidesElevatedSupport,
   validateBuildPlacement,
   validateRadarSetup,
   validateSavePayload,
@@ -623,7 +628,13 @@ export class RaftSimulation {
         const isl = generateProceduralIsland(this.seed, cx + dx, cz + dz);
         if (isl) {
           this.islands.push(isl);
-          this.animals.push(...spawnAnimalsForIsland(isl));
+          // Never duplicate livestock when restoring a saved world that already has animals on this island
+          const alreadyPopulated = this.animals.some(
+            (a) => !a.onRaft && Math.hypot(a.wx - isl.wx, a.wz - isl.wz) <= isl.radius + 2.5
+          );
+          if (!alreadyPopulated) {
+            this.animals.push(...spawnAnimalsForIsland(isl));
+          }
         }
       }
     }
@@ -1191,9 +1202,14 @@ export class RaftSimulation {
       migrateLegacyWall(tile);
       this.tiles.set(tileKey(tile.gx, tile.gz, tile.floor || 0), tile);
     }
-    // Sanitize legacy saves: remove orphan 2F slabs whose 1F foundation is missing.
+    // Sanitize legacy saves: remove orphan/unsupported 2F slabs (no 1F below or no
+    // direct pillar/wall/stairs support beneath). Adjacent slabs alone are not support.
     for (const [key, tile] of Array.from(this.tiles.entries())) {
-      if (tile.floor === 1 && !hasFoundationBelow(this.tiles, tile.gx, tile.gz)) {
+      if (
+        tile.floor === 1 &&
+        (!hasFoundationBelow(this.tiles, tile.gx, tile.gz) ||
+          !hasElevatedSupport(this.tiles, tile.gx, tile.gz))
+      ) {
         this.tiles.delete(key);
       }
     }
@@ -1201,7 +1217,13 @@ export class RaftSimulation {
     let maxBpSeq = 0;
     for (const bp of data.blueprints || []) {
       if (!bp || bp.status !== 'active' || !isBlueprintPlaceableMode(bp.itemId)) continue;
-      if (bp.floor === 1 && !this.tiles.has(tileKey(bp.gridX, bp.gridY, 0))) continue;
+      if (
+        bp.floor === 1 &&
+        (!this.tiles.has(tileKey(bp.gridX, bp.gridY, 0)) ||
+          !hasElevatedSupport(this.tiles, bp.gridX, bp.gridY))
+      ) {
+        continue;
+      }
       const sanitizedReq: ResourceCost = {};
       const sanitizedCont: ResourceCost = {};
       for (const [k, v] of Object.entries(bp.required || {}) as Array<[ItemId, number]>) {
@@ -3463,6 +3485,7 @@ export class RaftSimulation {
             const ek = ch.enemies[ei];
             const ed = ENEMIES[ek];
             const isBird = ek === 'seagull' || ek === 'screecher';
+            const isLand = isLandEnemyKind(ek);
             let ex = lx + randRange(-5, 5);
             let ez = lz + randRange(-5, 5);
             let ewx: number | undefined;
@@ -3474,6 +3497,16 @@ export class RaftSimulation {
               const orbitR = getIslandCollider(isl).coreRadius + 4.5;
               ewx = perch ? perch.wx : isl.wx + Math.cos(ang) * orbitR;
               ewz = perch ? perch.wz : isl.wz + Math.sin(ang) * orbitR;
+              const eloc = oceanWorldToLocal(ewx, ewz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+              ex = eloc.lx;
+              ez = eloc.lz;
+            } else if (isLand) {
+              // Land animals spawn deterministically INSIDE the island dry-land core (never in surf/ocean)
+              const col = getIslandCollider(isl);
+              const ang = (ei + 0.35) * 2.1;
+              const rr = Math.max(0.9, col.coreRadius * 0.48);
+              ewx = isl.wx + Math.cos(ang) * rr;
+              ewz = isl.wz + Math.sin(ang) * rr;
               const eloc = oceanWorldToLocal(ewx, ewz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
               ex = eloc.lx;
               ez = eloc.lz;
@@ -3515,8 +3548,11 @@ export class RaftSimulation {
             const ek = biomeEnemies[ei];
             const ed = ENEMIES[ek];
             const isBird = ek === 'screecher';
+            const isLand = isLandEnemyKind(ek);
             const ang = (ei / Math.max(1, biomeEnemies.length)) * Math.PI * 2 + 0.8;
-            const er = isBird ? getIslandCollider(isl).coreRadius + 4.5 : isl.radius * 0.48;
+            const er = isBird
+              ? getIslandCollider(isl).coreRadius + 4.5
+              : isl.radius * (isLand ? 0.42 : 0.48);
             const ewx = isl.wx + Math.cos(ang) * er;
             const ewz = isl.wz + Math.sin(ang) * er;
             const eloc = oceanWorldToLocal(ewx, ewz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
@@ -3526,8 +3562,8 @@ export class RaftSimulation {
               islandId: isl.id,
               x: eloc.lx,
               z: eloc.lz,
-              wx: isBird ? ewx : undefined,
-              wz: isBird ? ewz : undefined,
+              wx: isBird || isLand ? ewx : undefined,
+              wz: isBird || isLand ? ewz : undefined,
               birdState: isBird ? 'cruise' : undefined,
               orbitAngle: isBird ? ang : undefined,
               hp: ed.hp,
@@ -4316,6 +4352,15 @@ export class RaftSimulation {
     const wc = tileToWorld(gx, gz);
     const targetedWall = edge !== undefined ? getEdgeWall(tile, edge) : null;
     if (edge !== undefined && targetedWall) {
+      if (
+        isSupportingWallKind(targetedWall.kind) &&
+        tile.floor === 0 &&
+        this.tiles.has(tileKey(gx, gz, 1)) &&
+        !tileProvidesElevatedSupport(tile, { ignoreEdge: edge })
+      ) {
+        this.emitDenied(p, '上方 2F 楼板依赖此支撑，请先拆除 2F 楼板', wc.x, wc.z);
+        return;
+      }
       const removed = removeEdgeWall(tile, edge);
       if (removed) {
         const refund = computeDemolishRefund(COSTS[removed.kind]);
@@ -4335,6 +4380,15 @@ export class RaftSimulation {
       }
     }
     if (tile.station) {
+      if (
+        isElevatedSupportStation(tile.station) &&
+        tile.floor === 0 &&
+        this.tiles.has(tileKey(gx, gz, 1)) &&
+        !tileProvidesElevatedSupport(tile, { ignoreStation: true })
+      ) {
+        this.emitDenied(p, '上方 2F 楼板依赖此支撑，请先拆除 2F 楼板', wc.x, wc.z);
+        return;
+      }
       if (
         (tile.station === 'storageSmall' ||
           tile.station === 'storageMedium' ||
@@ -4365,6 +4419,17 @@ export class RaftSimulation {
         edge !== undefined && getEdgeWall(tile, edge)
           ? edge
           : (findWallEdgeNearPoint(tile, p.x, p.z) ?? existingWalls[0].edge);
+      const chosenWall = getEdgeWall(tile, chosenEdge);
+      if (
+        chosenWall &&
+        isSupportingWallKind(chosenWall.kind) &&
+        tile.floor === 0 &&
+        this.tiles.has(tileKey(gx, gz, 1)) &&
+        !tileProvidesElevatedSupport(tile, { ignoreEdge: chosenEdge })
+      ) {
+        this.emitDenied(p, '上方 2F 楼板依赖此支撑，请先拆除 2F 楼板', wc.x, wc.z);
+        return;
+      }
       const removed = removeEdgeWall(tile, chosenEdge);
       if (removed) {
         const refund = computeDemolishRefund(COSTS[removed.kind]);
@@ -4586,6 +4651,14 @@ export class RaftSimulation {
 
     if (mode === 'tile' || mode === 'triangleTile' || mode === 'elevatedTile') {
       if (this.tiles.has(tileKey(gx, gz, targetFloor))) return false;
+      // Re-validate 2F structural support at completion time (a blueprint may have lost
+      // its pillar/wall/stairs while waiting for materials).
+      if (
+        mode === 'elevatedTile' &&
+        (!hasFoundationBelow(this.tiles, gx, gz) || !hasElevatedSupport(this.tiles, gx, gz))
+      ) {
+        return false;
+      }
       if (
         (mode === 'tile' || mode === 'triangleTile') &&
         wouldTileOverlapIsland(gx, gz, this.nav, this.islands)
@@ -5274,19 +5347,45 @@ export class RaftSimulation {
       }
     }
 
-    // 1. Drop carried animal onto raft
+    // 1. Drop carried animal onto raft deck or island dry land (never into open water!)
     if (p.carryingAnimalId !== null) {
       const a = this.animals.find((it) => it.id === p.carryingAnimalId);
-      if (a) {
-        a.carriedBy = null;
-        a.onRaft = !p.inWater;
+      const onDeck = p.floor === 0 && Boolean(this.getTileAtWorld(p.x, p.z, 0));
+      const dryIsland = !onDeck && p.floor === 0 ? this.getDryIslandUnder(p.x, p.z) : null;
+      if (!a || p.inWater || (!onDeck && !dryIsland)) {
+        this.emitDenied(p, '水面无法放下牲畜，请回到木筏甲板或岛屿干地');
+        return;
+      }
+      a.carriedBy = null;
+      if (onDeck) {
+        a.onRaft = true;
         a.x = p.x;
         a.z = p.z;
         a.targetX = p.x;
         a.targetZ = p.z;
+      } else if (dryIsland) {
+        a.onRaft = false;
+        const col = getIslandCollider(dryIsland);
+        const wp = localToOceanWorld(p.x, p.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+        const maxR = Math.max(0.8, col.coreRadius - 0.72);
+        const dx = wp.wx - col.wx;
+        const dz = wp.wz - col.wz;
+        const d = Math.hypot(dx, dz);
+        if (d <= maxR || d < 1e-4) {
+          a.wx = wp.wx;
+          a.wz = wp.wz;
+        } else {
+          a.wx = col.wx + (dx / d) * maxR;
+          a.wz = col.wz + (dz / d) * maxR;
+        }
+        const loc = oceanWorldToLocal(a.wx, a.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+        a.x = loc.lx;
+        a.z = loc.lz;
+        a.targetX = a.x;
+        a.targetZ = a.z;
       }
       p.carryingAnimalId = null;
-      this.emitEvent({ kind: 'pickup', x: p.x, z: p.z, text: '已放下牲畜', color: '#a3d17d', playerId: p.id });
+      this.emitEvent({ kind: 'pickup', x: a.x, z: a.z, text: '已放下牲畜', color: '#a3d17d', playerId: p.id });
       return;
     }
 

@@ -69,6 +69,31 @@ export function stepLivestock(
     if (!a.onRaft || a.carriedBy) continue;
     const def = LIVESTOCK[a.kind];
 
+    // Land livestock must always stand on a real walkable raft tile.
+    // If the tile under an animal was demolished/rotated away, re-anchor it to the nearest tile
+    // instead of leaving it stranded "walking on water" at the raft edge.
+    let curGrid = worldToTile(a.x, a.z);
+    if (!isAnimalWalkableTile(tiles, curGrid.gx, curGrid.gz)) {
+      let bestTile: TileState | null = null;
+      let bestD = Infinity;
+      for (const t of walkableTiles) {
+        const wc = tileToWorld(t.gx, t.gz);
+        const d = Math.hypot(wc.x - a.x, wc.z - a.z);
+        if (d < bestD) {
+          bestD = d;
+          bestTile = t;
+        }
+      }
+      if (!bestTile) continue; // no deck tiles at all: stay put, never step onto ocean
+      const wc = tileToWorld(bestTile.gx, bestTile.gz);
+      a.x = wc.x;
+      a.z = wc.z;
+      a.targetX = a.x;
+      a.targetZ = a.z;
+      a.idleTimer = 0.5;
+      curGrid = { gx: bestTile.gx, gz: bestTile.gz };
+    }
+
     // Drain hunger and graze on wet grass plots
     a.hunger = Math.max(0, a.hunger - def.hungerDrainPerSec * dt);
     if (a.hunger < 65 && grassPlots.length > 0) {
@@ -109,10 +134,34 @@ export function stepLivestock(
       if (a.idleTimer <= 0 && walkableTiles.length > 0) {
         a.idleTimer = 2.4 + Math.random() * 2.8;
         const cur = worldToTile(a.x, a.z);
-        const nearby = walkableTiles.filter(
-          (t) => Math.hypot(t.gx - cur.gx, t.gz - cur.gz) <= 2.5
-        );
-        const pool = nearby.length > 0 ? nearby : walkableTiles;
+        // Only pick targets from the walkable deck region connected to the animal (no hopping water gaps)
+        const connected: TileState[] = [];
+        const seen = new Set<string>();
+        const queue: Array<{ gx: number; gz: number; depth: number }> = [
+          { gx: cur.gx, gz: cur.gz, depth: 0 },
+        ];
+        seen.add(`${cur.gx},${cur.gz}`);
+        while (queue.length > 0) {
+          const node = queue.shift()!;
+          const t = tiles.get(tileKey(node.gx, node.gz, 0));
+          if (t && isAnimalWalkableTile(tiles, node.gx, node.gz)) connected.push(t);
+          if (node.depth >= 3) continue;
+          for (const [ox, oz] of [
+            [1, 0],
+            [-1, 0],
+            [0, 1],
+            [0, -1],
+          ] as const) {
+            const ngx = node.gx + ox;
+            const ngz = node.gz + oz;
+            const k = `${ngx},${ngz}`;
+            if (seen.has(k)) continue;
+            if (!isAnimalWalkableTile(tiles, ngx, ngz)) continue;
+            seen.add(k);
+            queue.push({ gx: ngx, gz: ngz, depth: node.depth + 1 });
+          }
+        }
+        const pool = connected.length > 0 ? connected : walkableTiles;
         const chosen = pool[Math.floor(Math.random() * pool.length)];
         const wc = tileToWorld(chosen.gx, chosen.gz);
         a.targetX = wc.x + (Math.random() - 0.5) * 0.7;
@@ -130,7 +179,8 @@ export function stepLivestock(
       const nx = a.x + (dx / d) * step;
       const nz = a.z + (dz / d) * step;
       const nextGrid = worldToTile(nx, nz);
-      if (isAnimalWalkableTile(tiles, nextGrid.gx, nextGrid.gz)) {
+      const curOk = isAnimalWalkableTile(tiles, curGrid.gx, curGrid.gz);
+      if (curOk && isAnimalWalkableTile(tiles, nextGrid.gx, nextGrid.gz)) {
         a.x = nx;
         a.z = nz;
         a.facingX = dx >= 0 ? 1 : -1;

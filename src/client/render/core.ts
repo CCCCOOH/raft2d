@@ -60,6 +60,7 @@ import {
   projectSharkOutOfNoSwimZones,
 } from '../../shared/systems/shark';
 import { computeSailEfficiency } from '../../shared/systems/navigation';
+import { getDamageVisualStage } from '../../shared/systems/healthVisual';
 import { keybindings } from '../../shared/keybindings';
 import type {
   BuildMode,
@@ -129,14 +130,11 @@ interface PlayerVisual {
   tagRow: HTMLDivElement;
   tagDot: HTMLSpanElement;
   tagName: HTMLSpanElement;
-  tagHpWrap: HTMLDivElement;
-  tagHpFill: HTMLDivElement;
+  reviveRing: THREE.Mesh;
+  reviveRingMat: THREE.MeshBasicMaterial;
   lastTagName: string;
   lastTagIsMe: boolean;
   lastTagDot: string;
-  lastTagShowHp: boolean;
-  lastTagHpPct: number;
-  lastTagHpColor: string;
   charIndex: number;
   renderX: number;
   renderY: number;
@@ -261,8 +259,6 @@ export class GameRenderer {
   private sharkShadow: THREE.Mesh;
   private sharkPlayerWarnRing: THREE.Mesh;
   private sharkPlayerWarnMat: THREE.MeshBasicMaterial;
-  private sharkHpEl: HTMLDivElement;
-  private sharkHpFill: HTMLDivElement;
   private sharkRenderX = 7;
   private sharkRenderZ = 0;
 
@@ -299,9 +295,6 @@ export class GameRenderer {
   private raftReturnEl: HTMLDivElement;
   private lastRaftReturnText = '';
   private lastRaftReturnVisible = false;
-
-  private lastSharkHpPct = -1;
-  private lastSharkHpVisible = false;
 
   private particles: Particle[] = [];
   private particlePool: THREE.Mesh[] = [];
@@ -395,6 +388,11 @@ export class GameRenderer {
   private badgeGeo = new THREE.PlaneGeometry(0.76, 0.76);
   private warnRingGeo = (() => {
     const g = new THREE.RingGeometry(0.95, 1.18, 24);
+    g.rotateX(-Math.PI / 2);
+    return g;
+  })();
+  private reviveRingGeo = (() => {
+    const g = new THREE.RingGeometry(0.62, 0.8, 24);
     g.rotateX(-Math.PI / 2);
     return g;
   })();
@@ -499,6 +497,7 @@ export class GameRenderer {
       this.stationFlatGeo,
       this.badgeGeo,
       this.warnRingGeo,
+      this.reviveRingGeo,
       this.playerBodyGeo,
       this.playerToolGeo,
       this.playerShadowGeo,
@@ -516,7 +515,7 @@ export class GameRenderer {
     const finGeo = new THREE.PlaneGeometry(2.6, 2.25);
     finGeo.translate(0, 0.85, 0);
     this.sharkFinMat = new THREE.MeshBasicMaterial({
-      map: this.sprites.shark.fin,
+      map: this.sprites.shark.fin[0],
       alphaTest: 0.45,
       side: THREE.DoubleSide,
     });
@@ -525,7 +524,7 @@ export class GameRenderer {
     const headGeo = new THREE.PlaneGeometry(3.2, 3.2);
     headGeo.translate(0, 1.35, 0);
     this.sharkHeadMat = new THREE.MeshBasicMaterial({
-      map: this.sprites.shark.headOpen,
+      map: this.sprites.shark.headOpen[0],
       alphaTest: 0.45,
       side: THREE.DoubleSide,
     });
@@ -558,20 +557,6 @@ export class GameRenderer {
     this.sharkPlayerWarnRing.visible = false;
     this.scene.add(this.sharkPlayerWarnRing);
     this.sharedGeometries.push(pWarnGeo);
-
-    // Floating shark HP bar
-    this.sharkHpEl = document.createElement('div');
-    this.sharkHpEl.className = 'shark-hp-wrap';
-    const sTitle = document.createElement('div');
-    sTitle.className = 'shark-hp-title';
-    sTitle.textContent = '咬船鲨鱼';
-    const sBar = document.createElement('div');
-    sBar.className = 'shark-hp-bar';
-    this.sharkHpFill = document.createElement('div');
-    this.sharkHpFill.className = 'shark-hp-fill';
-    sBar.appendChild(this.sharkHpFill);
-    this.sharkHpEl.append(sTitle, sBar);
-    this.labelsRoot.appendChild(this.sharkHpEl);
 
     // Build ghost preview
     this.ghostGroup = new THREE.Group();
@@ -1016,14 +1001,22 @@ export class GameRenderer {
     tagDot.className = 'tag-dot';
     const tagName = document.createElement('span');
     tagRow.append(tagDot, tagName);
-    const tagHpWrap = document.createElement('div');
-    tagHpWrap.className = 'tag-hp';
-    tagHpWrap.style.display = 'none';
-    const tagHpFill = document.createElement('div');
-    tagHpFill.className = 'tag-hp-fill';
-    tagHpWrap.appendChild(tagHpFill);
-    labelEl.append(tagRow, tagHpWrap);
+    labelEl.append(tagRow);
     this.labelsRoot.appendChild(labelEl);
+
+    // Art-driven revive feedback replaces the old floating HP bar:
+    // a growing moss-green ring pulses around downed players while revived.
+    const reviveRingMat = new THREE.MeshBasicMaterial({
+      color: PALETTE.good,
+      transparent: true,
+      opacity: 0.7,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const reviveRing = new THREE.Mesh(this.reviveRingGeo, reviveRingMat);
+    reviveRing.position.set(0, 0.07, 0);
+    reviveRing.visible = false;
+    group.add(reviveRing);
 
     vis = {
       group,
@@ -1041,14 +1034,11 @@ export class GameRenderer {
       tagRow,
       tagDot,
       tagName,
-      tagHpWrap,
-      tagHpFill,
+      reviveRing,
+      reviveRingMat,
       lastTagName: '',
       lastTagIsMe: false,
       lastTagDot: '',
-      lastTagShowHp: false,
-      lastTagHpPct: -1,
-      lastTagHpColor: '',
       charIndex: p.charIndex,
       renderX: p.x,
       renderY: p.floor === 1 ? 2.38 : p.inWater ? -0.26 : 0.13,
@@ -2451,14 +2441,34 @@ export class GameRenderer {
       // Upright billboard with Don't Starve paper sway (yaw fixed to camera = 0, no pitch tilt).
       vis.spritePivot.quaternion.identity();
       const charSet = this.sprites.characters[p.charIndex % this.sprites.characters.length];
+      const injuryStage = getDamageVisualStage(p.hp, p.maxHp);
       if (p.hitFlash > 0) {
         vis.bodyMat.map = charSet.flash;
       } else if (p.downed) {
         vis.bodyMat.map = charSet.downed;
       } else if (isMoving) {
-        vis.bodyMat.map = charSet.walk[Math.floor(effWalkPhase / 1.8) % 2];
+        const frameIdx = Math.floor(effWalkPhase / 1.8) % 2;
+        vis.bodyMat.map =
+          injuryStage === 2
+            ? charSet.criticalWalk[frameIdx]
+            : injuryStage === 1
+              ? charSet.woundedWalk[frameIdx]
+              : charSet.walk[frameIdx];
       } else {
-        vis.bodyMat.map = charSet.idle[Math.floor(t * 1.9 + p.charIndex) % 2];
+        const frameIdx = Math.floor(t * 1.9 + p.charIndex) % 2;
+        vis.bodyMat.map =
+          injuryStage === 2
+            ? charSet.criticalIdle[frameIdx]
+            : injuryStage === 1
+              ? charSet.woundedIdle[frameIdx]
+              : charSet.idle[frameIdx];
+      }
+      const reviveActive = p.downed && p.reviveProgress > 0.005;
+      vis.reviveRing.visible = reviveActive;
+      if (reviveActive) {
+        const prog = Math.max(0, Math.min(1, p.reviveProgress));
+        vis.reviveRing.scale.setScalar(0.62 + prog * 0.52 + Math.sin(t * 9) * 0.04);
+        vis.reviveRingMat.opacity = 0.34 + prog * 0.5 + Math.sin(t * 11) * 0.06;
       }
       vis.body.scale.x = effFacingX >= 0 ? 1 : -1;
       const swayZ = p.downed
@@ -2644,24 +2654,6 @@ export class GameRenderer {
           vis.lastTagName = displayName;
           vis.tagName.textContent = displayName;
         }
-
-        const showHp = p.downed || p.hp < 95;
-        if (vis.lastTagShowHp !== showHp) {
-          vis.lastTagShowHp = showHp;
-          vis.tagHpWrap.style.display = showHp ? 'block' : 'none';
-        }
-        if (showHp) {
-          const hpColor = p.downed ? PALETTE.good : PALETTE.danger;
-          const hpPct = p.downed ? Math.round(p.reviveProgress * 100) : Math.round(p.hp);
-          if (vis.lastTagHpColor !== hpColor) {
-            vis.lastTagHpColor = hpColor;
-            vis.tagHpFill.style.background = hpColor;
-          }
-          if (vis.lastTagHpPct !== hpPct) {
-            vis.lastTagHpPct = hpPct;
-            vis.tagHpFill.style.width = `${hpPct}%`;
-          }
-        }
       } else {
         vis.labelEl.style.display = 'none';
       }
@@ -2675,6 +2667,7 @@ export class GameRenderer {
         vis.bodyMat.dispose();
         vis.toolMat.dispose();
         vis.hookMat.dispose();
+        vis.reviveRingMat.dispose();
         vis.labelEl.remove();
         this.playerRippleTimers.delete(id);
         this.playerVisuals.delete(id);
@@ -2728,15 +2721,16 @@ export class GameRenderer {
       }
       this.sharkHeadMesh.visible = showHead;
 
+      const sharkStage = getDamageVisualStage(s.hp, s.maxHp);
       if (showHead) {
         this.sharkHeadMesh.quaternion.copy(this.camera.quaternion);
         const snap = s.biteAnim > 0.4;
         this.sharkHeadMat.map =
           s.hitFlash > 0
-            ? this.sprites.shark.headFlash
+            ? this.sprites.shark.headFlash[sharkStage]
             : snap
-              ? this.sprites.shark.headSnap
-              : this.sprites.shark.headOpen;
+              ? this.sprites.shark.headSnap[sharkStage]
+              : this.sprites.shark.headOpen[sharkStage];
         const windupSwell = s.phase === 'telegraph' ? 0.08 + s.windupProgress * 0.16 : 0;
         const lungeScale = 1.0 + s.biteAnim * 0.24 + windupSwell;
         this.sharkHeadMesh.scale.set(
@@ -2751,7 +2745,8 @@ export class GameRenderer {
         this.sharkHeadMesh.rotateZ(s.hitFlash > 0 ? 0.18 : wobble);
       } else {
         this.sharkFinMesh.quaternion.copy(this.camera.quaternion);
-        this.sharkFinMat.map = s.hitFlash > 0 ? this.sprites.shark.finFlash : this.sprites.shark.fin;
+        this.sharkFinMat.map =
+          s.hitFlash > 0 ? this.sprites.shark.finFlash[sharkStage] : this.sprites.shark.fin[sharkStage];
         const faceDir = Math.cos(s.angle) >= 0 ? 1 : -1;
         this.sharkFinMesh.scale.set(faceDir, 1, 1);
         this.sharkFinMesh.rotateZ(Math.sin(t * 4.5) * 0.08 + (s.phase === 'dead' ? 1.15 : 0));
@@ -2797,41 +2792,6 @@ export class GameRenderer {
         SHARK_CONFIG.PLAYER_BITE_RANGE * (0.86 + 0.14 * windup) * pulse
       );
       this.sharkPlayerWarnMat.opacity = 0.45 + 0.32 * windup;
-    }
-
-    // Shark HP bar when attacking/telegraphing/biting or injured
-    const showSharkHp =
-      snapshot.phase === 'playing' &&
-      s.phase !== 'dead' &&
-      (s.phase === 'approach' ||
-        s.phase === 'telegraph' ||
-        s.phase === 'bite' ||
-        s.phase === 'retreat' ||
-        s.hp < s.maxHp);
-    if (showSharkHp) {
-      const sp = this.projectToScreen(
-        this.sharkRenderX,
-        sWy + (s.phase === 'bite' || s.phase === 'telegraph' || s.phase === 'retreat' ? 3.25 : 2.25),
-        this.sharkRenderZ
-      );
-      if (sp.visible) {
-        if (!this.lastSharkHpVisible) {
-          this.lastSharkHpVisible = true;
-          this.sharkHpEl.style.display = 'flex';
-        }
-        this.sharkHpEl.style.transform = `translate(${sp.sx}px, ${sp.sy}px) translate(-50%, -100%)`;
-        const pct = Math.max(0, Math.round((s.hp / Math.max(1, s.maxHp)) * 100));
-        if (this.lastSharkHpPct !== pct) {
-          this.lastSharkHpPct = pct;
-          this.sharkHpFill.style.width = `${pct}%`;
-        }
-      } else if (this.lastSharkHpVisible) {
-        this.lastSharkHpVisible = false;
-        this.sharkHpEl.style.display = 'none';
-      }
-    } else if (this.lastSharkHpVisible) {
-      this.lastSharkHpVisible = false;
-      this.sharkHpEl.style.display = 'none';
     }
 
     // Build / Demolish ghost preview + floating deficit/refund badge
@@ -3694,6 +3654,7 @@ export class GameRenderer {
       vis.bodyMat.dispose();
       vis.toolMat.dispose();
       vis.hookMat.dispose();
+      vis.reviveRingMat.dispose();
       vis.labelEl.remove();
     }
     this.playerVisuals.clear();
@@ -3753,7 +3714,6 @@ export class GameRenderer {
     disposeItemSpriteCache();
     disposeCharacterSpriteCache();
     this.disposeSpriteTextures();
-    this.sharkHpEl.remove();
     this.hoverBadgeEl.remove();
     this.interactBadgeEl.remove();
     this.navMarkerEl.remove();

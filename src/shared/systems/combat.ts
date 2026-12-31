@@ -2,16 +2,86 @@ import { localToOceanWorld, oceanWorldToLocal } from '../constants.js';
 import { ENEMIES } from '../data/index.js';
 import { DIFFICULTY_CONFIGS, getPlayerArmorReduction } from '../gameConfig.js';
 import { updateBirdStuckRecovery } from './birds.js';
-import { getIslandCollider } from './collision.js';
+import { getIslandCollider, type IslandCollider } from './collision.js';
 import type {
   AnimalEntity,
   DifficultyId,
   EnemyEntity,
+  EnemyKind,
   IslandEntity,
   NavigationState,
   PlayerState,
   ProjectileEntity,
 } from '../types.js';
+
+/**
+ * Land-bound island enemies (SSOT): they are anchored to their home island in ocean-world space,
+ * cannot enter shallow/deep water, and can never chase a player onto a raft.
+ */
+const LAND_ENEMY_KINDS: ReadonlySet<EnemyKind> = new Set<EnemyKind>([
+  'warthog',
+  'mudhog',
+  'lurker',
+  'bear',
+  'mamaBear',
+  'butlerBot',
+  'polarBear',
+  'hyena',
+  'alphaHyena',
+  'olof',
+]);
+
+export function isLandEnemyKind(kind: EnemyKind): boolean {
+  return LAND_ENEMY_KINDS.has(kind);
+}
+
+/** Body margin kept inside the island dry-land core so land enemies never stand in surf/water. */
+const LAND_ENEMY_SHORE_MARGIN = 0.72;
+
+function resolveLandEnemyHome(
+  e: EnemyEntity,
+  nav: NavigationState,
+  islands: ReadonlyArray<IslandEntity>
+): IslandCollider | null {
+  if (e.islandId) {
+    const byId = islands.find((isl) => isl.id === e.islandId);
+    if (byId) {
+      const col = getIslandCollider(byId);
+      return col.active ? col : null;
+    }
+  }
+  const wx = e.wx ?? localToOceanWorld(e.x, e.z, nav.raftX, nav.raftZ, nav.raftHeading).wx;
+  const wz = e.wz ?? localToOceanWorld(e.x, e.z, nav.raftX, nav.raftZ, nav.raftHeading).wz;
+  let best: IslandCollider | null = null;
+  let bestD = Infinity;
+  for (let i = 0; i < islands.length; i++) {
+    const col = getIslandCollider(islands[i]);
+    if (!col.active) continue;
+    const d = Math.hypot(wx - col.wx, wz - col.wz);
+    if (d <= col.coreRadius + 8 && d < bestD) {
+      bestD = d;
+      best = col;
+    }
+  }
+  return best;
+}
+
+function clampWorldToIslandCore(
+  wx: number,
+  wz: number,
+  col: IslandCollider
+): { wx: number; wz: number } {
+  const maxR = Math.max(0.8, col.coreRadius - LAND_ENEMY_SHORE_MARGIN);
+  const dx = wx - col.wx;
+  const dz = wz - col.wz;
+  const d = Math.hypot(dx, dz);
+  if (d <= maxR) return { wx, wz };
+  if (d < 1e-4) return { wx: col.wx, wz: col.wz };
+  return {
+    wx: col.wx + (dx / d) * maxR,
+    wz: col.wz + (dz / d) * maxR,
+  };
+}
 
 export function computeMetalDetectorSignal(
   p: PlayerState,
@@ -159,6 +229,42 @@ export function stepEnemies(
     // Seagulls are driven by crop/scarecrow AI in simulation.ts
     if (e.kind === 'seagull') continue;
 
+    // Land enemies are world-anchored to their home island. Sync their raft-local render position
+    // from the authoritative world coords and clamp them inside the island dry-land core every tick,
+    // so sailing away leaves them on their island instead of dragging them across the ocean.
+    const landHome =
+      ctx?.nav && ctx.islands && isLandEnemyKind(e.kind)
+        ? resolveLandEnemyHome(e, ctx.nav, ctx.islands)
+        : null;
+    if (landHome && ctx?.nav) {
+      if (e.wx === undefined || e.wz === undefined) {
+        const wp = localToOceanWorld(e.x, e.z, ctx.nav.raftX, ctx.nav.raftZ, ctx.nav.raftHeading);
+        e.wx = wp.wx;
+        e.wz = wp.wz;
+      }
+      if (!e.islandId) e.islandId = landHome.island.id;
+      const clamped = clampWorldToIslandCore(e.wx, e.wz, landHome);
+      e.wx = clamped.wx;
+      e.wz = clamped.wz;
+      const loc = oceanWorldToLocal(e.wx, e.wz, ctx.nav.raftX, ctx.nav.raftZ, ctx.nav.raftHeading);
+      e.x = loc.lx;
+      e.z = loc.lz;
+    }
+    const moveLandEnemy = (mx: number, mz: number): void => {
+      if (!landHome || !ctx?.nav) {
+        e.x += mx;
+        e.z += mz;
+        return;
+      }
+      const wp = localToOceanWorld(e.x + mx, e.z + mz, ctx.nav.raftX, ctx.nav.raftZ, ctx.nav.raftHeading);
+      const clamped = clampWorldToIslandCore(wp.wx, wp.wz, landHome);
+      e.wx = clamped.wx;
+      e.wz = clamped.wz;
+      const loc = oceanWorldToLocal(e.wx, e.wz, ctx.nav.raftX, ctx.nav.raftZ, ctx.nav.raftHeading);
+      e.x = loc.lx;
+      e.z = loc.lz;
+    };
+
     // Distracted / Stunned state (Mama Bear eating berries, Boar missed-charge stun, Rhino Shark pillar stun)
     if (e.phase === 'distracted') {
       e.timer -= dt;
@@ -180,6 +286,12 @@ export function stepEnemies(
     for (const p of players.values()) {
       if (p.downed) continue;
       if (e.submerged && !p.inWater) continue;
+      if (landHome) {
+        // Land animals only aggro players physically standing on their own island dry land.
+        // Players swimming, diving, or standing on a docked/distant raft are out of reach.
+        if (p.inWater || p.floor !== 0) continue;
+        if (p.onIslandId !== landHome.island.id) continue;
+      }
       const d = Math.hypot(p.x - e.x, p.z - e.z);
       if (d < bestD) {
         bestD = d;
@@ -330,12 +442,12 @@ export function stepEnemies(
         continue;
       }
       if (e.phase === 'attack') {
-        e.x += (e.chargeVx ?? 0) * dt;
-        e.z += (e.chargeVz ?? 0) * dt;
+        moveLandEnemy((e.chargeVx ?? 0) * dt, (e.chargeVz ?? 0) * dt);
         e.timer -= dt;
         let hitPlayer = false;
         for (const p of players.values()) {
           if (p.downed) continue;
+          if (landHome && (p.inWater || p.floor !== 0 || p.onIslandId !== landHome.island.id)) continue;
           if (Math.hypot(p.x - e.x, p.z - e.z) <= def.attackRange) {
             const dmg = def.damage * diff.enemyDamageMult * (1 - getPlayerArmorReduction(p.equipment));
             p.hp = Math.max(0, p.hp - dmg);
@@ -366,8 +478,7 @@ export function stepEnemies(
           e.targetZ = nearest.z;
         } else {
           e.phase = 'chase';
-          e.x += (dx / len) * def.speed * dt;
-          e.z += (dz / len) * def.speed * dt;
+          moveLandEnemy((dx / len) * def.speed * dt, (dz / len) * def.speed * dt);
         }
       } else {
         e.phase = 'patrol';
@@ -477,11 +588,9 @@ export function stepEnemies(
 
       if (e.kind === 'olof') {
         if (bestD < 4.5) {
-          e.x -= (dx / len) * def.speed * 0.65 * dt;
-          e.z -= (dz / len) * def.speed * 0.65 * dt;
+          moveLandEnemy(-(dx / len) * def.speed * 0.65 * dt, -(dz / len) * def.speed * 0.65 * dt);
         } else if (bestD > def.attackRange) {
-          e.x += (dx / len) * def.speed * dt;
-          e.z += (dz / len) * def.speed * dt;
+          moveLandEnemy((dx / len) * def.speed * dt, (dz / len) * def.speed * dt);
         }
         e.timer -= dt;
         if (e.timer <= 0 && bestD <= def.attackRange && ctx?.projectiles && ctx.nextProjId) {
@@ -505,8 +614,7 @@ export function stepEnemies(
       }
 
       if (bestD > def.attackRange) {
-        e.x += (dx / len) * def.speed * dt;
-        e.z += (dz / len) * def.speed * dt;
+        moveLandEnemy((dx / len) * def.speed * dt, (dz / len) * def.speed * dt);
       } else {
         e.timer -= dt;
         if (e.timer <= 0) {

@@ -19,6 +19,48 @@ export interface StationVisualState {
 
 export type StationDrawer = (b: PixelBuffer, s: StationVisualState) => void;
 
+/** Sail mast is a static anchor: only the boom+cloth rotates when adjusting sail direction. */
+function drawSailMast(b: PixelBuffer): void {
+  b.rect(16, 3, 4, 34, PALETTE.woodMid);
+  b.line(16, 4, 16, 36, PALETTE.woodHi, 1);
+  b.rect(13, 35, 10, 3, PALETTE.woodDark);
+}
+
+/** Canonical East-pointing boom + canvas. Continuous orientation is applied in 3D around Z at runtime. */
+function drawSailCloth(b: PixelBuffer, s: StationVisualState): void {
+  if (!s.toggle) {
+    // Furled sail: rolled canvas bundle lashed to the boom with rope wraps
+    box(b, 9, 12, 18, 10, PALETTE.paperWhite, PALETTE.paperDim, PALETTE.paperDim);
+    b.line(9, 15, 26, 15, PALETTE.ropeMid, 1);
+    b.line(9, 18, 26, 18, PALETTE.ropeMid, 1);
+    b.rect(16, 12, 2, 10, PALETTE.ropeHi);
+    // Small rust-gold pennant showing stored sail direction (canonical East)
+    b.polygon([[20, 5], [30, 7], [20, 10]], PALETTE.ropeMid);
+    return;
+  }
+
+  const bulge = s.frame === 1 ? 2 : 0;
+  const x0 = 18;
+  const tipX = x0 + 12 + bulge;
+  b.polygon(
+    [
+      [x0, 8],
+      [tipX, 12],
+      [tipX - 2, 27],
+      [x0, 29],
+    ],
+    PALETTE.paperWhite
+  );
+  b.line(x0, 14, tipX - 2, 15, PALETTE.paperDim, 1);
+  b.line(x0, 21, tipX - 2, 21, PALETTE.paperDim, 1);
+  b.line(x0, 9, x0, 28, PALETTE.ropeMid, 1);
+  b.line(tipX, 12, tipX - 2, 27, PALETTE.paperDim, 1);
+  const ax = 32;
+  b.line(ax, 8, ax - 4, 8, PALETTE.ropeHi, 1);
+  b.line(ax, 8, ax - 2, 6, PALETTE.ropeHi, 1);
+  b.line(ax, 8, ax - 2, 10, PALETTE.ropeHi, 1);
+}
+
 function box(b: PixelBuffer, x: number, y: number, w: number, h: number, hi: string, mid: string, dark: string): void {
   b.rect(x, y, w, h, mid);
   b.rect(x, y, w, Math.max(1, Math.floor(h * 0.22)), hi);
@@ -413,43 +455,10 @@ export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
     b.line(20, 11, 30, 12 + wave, '#e68c7d', 1);
   },
   sail: (b, s) => {
-    // Canonical East-pointing sail texture. Continuous orientation is applied in 3D by
-    // rotating the camera-facing billboard plane around Z, so only unfold/furl + bulge frame vary here.
-    b.rect(16, 3, 4, 34, PALETTE.woodMid);
-    b.line(16, 4, 16, 36, PALETTE.woodHi, 1);
-    b.rect(13, 35, 10, 3, PALETTE.woodDark);
-
-    if (!s.toggle) {
-      // Furled sail: rolled canvas bundle lashed to the mast with rope wraps
-      box(b, 9, 12, 18, 10, PALETTE.paperWhite, PALETTE.paperDim, PALETTE.paperDim);
-      b.line(9, 15, 26, 15, PALETTE.ropeMid, 1);
-      b.line(9, 18, 26, 18, PALETTE.ropeMid, 1);
-      b.rect(16, 12, 2, 10, PALETTE.ropeHi);
-      // Small rust-gold pennant showing stored sail direction (canonical East)
-      b.polygon([[20, 5], [30, 7], [20, 10]], PALETTE.ropeMid);
-      return;
-    }
-
-    const bulge = s.frame === 1 ? 2 : 0;
-    const x0 = 18;
-    const tipX = x0 + 12 + bulge;
-    b.polygon(
-      [
-        [x0, 8],
-        [tipX, 12],
-        [tipX - 2, 27],
-        [x0, 29],
-      ],
-      PALETTE.paperWhite
-    );
-    b.line(x0, 14, tipX - 2, 15, PALETTE.paperDim, 1);
-    b.line(x0, 21, tipX - 2, 21, PALETTE.paperDim, 1);
-    b.line(x0, 9, x0, 28, PALETTE.ropeMid, 1);
-    b.line(tipX, 12, tipX - 2, 27, PALETTE.paperDim, 1);
-    const ax = 32;
-    b.line(ax, 8, ax - 4, 8, PALETTE.ropeHi, 1);
-    b.line(ax, 8, ax - 2, 6, PALETTE.ropeHi, 1);
-    b.line(ax, 8, ax - 2, 10, PALETTE.ropeHi, 1);
+    // Combined identity texture (icons / blueprints / ghost). Runtime world rendering splits this
+    // into a fixed mast sprite plus a boom+sail sprite that rotates around the mast center.
+    drawSailMast(b);
+    drawSailCloth(b, s);
   },
   anchorThrow: (b, s) => {
     if (s.toggle) {
@@ -833,6 +842,34 @@ export function getStationTexture(kind: StationKind, state: StationVisualState):
 
 export function drawExtraStation(kind: StationKind): THREE.CanvasTexture {
   return getStationTexture(kind, { phase: 'idle', frame: 0, toggle: kind === 'sail' });
+}
+
+/**
+ * Split sail rendering textures: a static mast (never rotates) and the boom+cloth (rotates 360°).
+ * Both share the 36x40 canvas so the texture center (18,20) is the mast rotation pivot.
+ */
+export function getSailPartTexture(part: 'mast' | 'cloth', state: StationVisualState): THREE.CanvasTexture {
+  const cacheKey = `sail_${part}|${state.toggle ? 1 : 0}|${state.frame}`;
+  const cached = stationTexCache.get(cacheKey);
+  if (cached) return cached;
+  const tex = renderSailPartBuffer(part, state).toTexture();
+  stationTexCache.set(cacheKey, tex);
+  return tex;
+}
+
+/** Pure buffer renderer for split sail parts (mast = static anchor, cloth = rotating boom+sail). */
+export function renderSailPartBuffer(part: 'mast' | 'cloth', state: StationVisualState): PixelBuffer {
+  const b = new PixelBuffer(36, 40);
+  if (part === 'mast') {
+    drawSailMast(b);
+    b.weather(8, 4 * 41);
+  } else {
+    drawSailCloth(b, state);
+    b.weather(8, 4 * 41 + state.frame * 13);
+  }
+  b.crosshatch(18);
+  b.outline(PALETTE.ink, 1);
+  return b;
 }
 
 export function disposeStationSpriteCache(): void {

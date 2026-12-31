@@ -6,7 +6,8 @@ import type { CharacterSpriteSet } from './core.js';
 
 function drawExtendedSurvivorFrame(
   charIndex: number,
-  pose: 'idle0' | 'idle1' | 'walk0' | 'walk1' | 'downed'
+  pose: 'idle0' | 'idle1' | 'walk0' | 'walk1' | 'downed',
+  woundStage: 0 | 1 | 2 = 0
 ): PixelBuffer {
   const b = new PixelBuffer(34, 44);
   const outfit = PALETTE.chars[charIndex % PALETTE.chars.length];
@@ -86,6 +87,19 @@ function drawExtendedSurvivorFrame(
   b.rect(15, 13 + bob, 2, 2, PALETTE.ink);
   b.rect(20, 13 + bob, 2, 2, PALETTE.ink);
 
+  if (woundStage >= 1) {
+    // Field bandage on forearm + cheek scratch
+    b.rect(11, 24 + bob, 4, 2, PALETTE.paperDim);
+    b.line(11, 25 + bob, 14, 25 + bob, PALETTE.woodDark, 1);
+    b.line(20, 15 + bob, 22, 18 + bob, PALETTE.meatDark, 1);
+  }
+  if (woundStage >= 2) {
+    // Bloodied coat & forehead dressing
+    b.line(12, 18 + bob, 15, 21 + bob, PALETTE.meatDark, 2);
+    b.rect(16, 26 + bob, 5, 2, PALETTE.meatMid);
+    b.rect(12, 18 + bob, 4, 2, PALETTE.paperDim);
+  }
+
   b.weather(8, charIndex * 41 + pose.length);
   b.crosshatch(16);
   b.outline(PALETTE.ink, 1);
@@ -103,12 +117,24 @@ export function getExtendedCharacterSpriteSet(charIndex: number): CharacterSprit
   const i1 = drawExtendedSurvivorFrame(idx, 'idle1');
   const w0 = drawExtendedSurvivorFrame(idx, 'walk0');
   const w1 = drawExtendedSurvivorFrame(idx, 'walk1');
+  const wi0 = drawExtendedSurvivorFrame(idx, 'idle0', 1);
+  const wi1 = drawExtendedSurvivorFrame(idx, 'idle1', 1);
+  const ww0 = drawExtendedSurvivorFrame(idx, 'walk0', 1);
+  const ww1 = drawExtendedSurvivorFrame(idx, 'walk1', 1);
+  const ci0 = drawExtendedSurvivorFrame(idx, 'idle0', 2);
+  const ci1 = drawExtendedSurvivorFrame(idx, 'idle1', 2);
+  const cw0 = drawExtendedSurvivorFrame(idx, 'walk0', 2);
+  const cw1 = drawExtendedSurvivorFrame(idx, 'walk1', 2);
   const dn = drawExtendedSurvivorFrame(idx, 'downed');
   const fl = i0.makeFlashCopy();
 
   const set: CharacterSpriteSet = {
     idle: [i0.toTexture(), i1.toTexture()],
     walk: [w0.toTexture(), w1.toTexture()],
+    woundedIdle: [wi0.toTexture(), wi1.toTexture()],
+    woundedWalk: [ww0.toTexture(), ww1.toTexture()],
+    criticalIdle: [ci0.toTexture(), ci1.toTexture()],
+    criticalWalk: [cw0.toTexture(), cw1.toTexture()],
     downed: dn.toTexture(),
     flash: fl.toTexture(),
     portraitCanvas: i0.toCanvas(2),

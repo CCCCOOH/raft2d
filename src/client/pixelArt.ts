@@ -155,6 +155,35 @@ export class PixelBuffer {
     }
   }
 
+  erasePolygon(points: ReadonlyArray<[number, number]>): void {
+    if (points.length < 3) return;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    for (const [px, py] of points) {
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+    for (let y = Math.floor(minY); y <= Math.ceil(maxY); y++) {
+      for (let x = Math.floor(minX); x <= Math.ceil(maxX); x++) {
+        const sx = x + 0.5;
+        const sy = y + 0.5;
+        let inside = false;
+        for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+          const [xi, yi] = points[i];
+          const [xj, yj] = points[j];
+          const intersect =
+            yi > sy !== yj > sy && sx < ((xj - xi) * (sy - yi)) / (yj - yi + 1e-6) + xi;
+          if (intersect) inside = !inside;
+        }
+        if (inside) this.clear(x, y);
+      }
+    }
+  }
+
   polygon(points: ReadonlyArray<[number, number]>, hex: string, alpha?: number): void {
     if (points.length < 3) return;
     let minY = Infinity;

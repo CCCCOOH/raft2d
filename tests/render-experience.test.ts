@@ -9,7 +9,7 @@ import {
   tileKey,
   tileToWorld,
 } from '../src/shared/constants.js';
-import { renderStationBuffer } from '../src/client/sprites/stations.js';
+import { renderSailPartBuffer, renderStationBuffer } from '../src/client/sprites/stations.js';
 import {
   ELEVATED_FLOOR_VARIANTS,
   renderElevatedFloorBuffer,
@@ -377,6 +377,34 @@ test('R6 light collection reads SSOT metadata, crops by capacity, clamps intensi
   assert.ok(night.darkness > 0.5 && night.b > night.r, 'night must be deep-blue darkening');
   assert.equal(deterministicFlicker(7, 3.25), deterministicFlicker(7, 3.25));
   assert.ok(deterministicFlicker(7, 3.25) >= 0.86 && deterministicFlicker(7, 3.25) <= 1.12);
+});
+
+test('R7b sail mast stays fixed while only boom+cloth rotates', () => {
+  const mastIdle = renderSailPartBuffer('mast', { phase: 'idle', frame: 0, toggle: true });
+  const mastFurled = renderSailPartBuffer('mast', { phase: 'idle', frame: 1, toggle: false });
+  assert.equal(
+    pixelHash(mastIdle.data),
+    pixelHash(mastFurled.data),
+    'mast texture must be state-independent so it never moves when adjusting the sail'
+  );
+  assert.ok(countOpaque(mastIdle.data) > 100, 'mast sprite must be non-empty');
+
+  const clothA = renderSailPartBuffer('cloth', { phase: 'idle', frame: 0, toggle: true });
+  const clothB = renderSailPartBuffer('cloth', { phase: 'idle', frame: 1, toggle: true });
+  const clothFurled = renderSailPartBuffer('cloth', { phase: 'idle', frame: 0, toggle: false });
+  assert.notEqual(pixelHash(clothA.data), pixelHash(clothB.data), 'cloth bulge frame must animate');
+  assert.notEqual(pixelHash(clothA.data), pixelHash(clothFurled.data), 'furled cloth must differ');
+  assert.ok(countOpaque(clothA.data) > 100, 'cloth sprite must be non-empty');
+
+  // Split rendering must rotate only the cloth mesh around the mast pivot.
+  const worldSrc = fs.readFileSync(path.resolve('src/client/render/worldExtension.ts'), 'utf8');
+  const mastBlock = worldSrc.slice(worldSrc.indexOf("t.station === 'sail'", worldSrc.indexOf('let sailAngle = 0')));
+  assert.ok(mastBlock.includes('cm.rotateZ(-sailAngle)'), 'cloth mesh must carry the sail rotation');
+  assert.equal(
+    /sm\.rotateZ\(-sailAngle\)/.test(worldSrc),
+    false,
+    'mast mesh must never be rotated by sail direction'
+  );
 });
 
 test('R7 sail optimistic rotation: shortest wrap path, no rebound during partial acks, fold optimism', () => {
