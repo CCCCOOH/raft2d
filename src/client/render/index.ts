@@ -67,7 +67,8 @@ export class GameRenderer extends CoreRenderer {
     suppressInteract = false,
     localMove?: { mx: number; mz: number },
     predictedLocal?: PredictedLocalState,
-    pointerNdc?: { x: number; y: number }
+    pointerNdc?: { x: number; y: number },
+    buildRotation = 0
   ): void {
     this.syncSmoothWorld(snap, dt);
     const me = myId ? snap.players.find((p) => p.id === myId) : undefined;
@@ -80,7 +81,8 @@ export class GameRenderer extends CoreRenderer {
       suppressInteract,
       localMove,
       predictedLocal,
-      pointerNdc
+      pointerNdc,
+      buildRotation
     );
     this.atmosphere.render(snap, me, dt);
   }

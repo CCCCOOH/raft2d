@@ -33,6 +33,15 @@ import {
   getTradingPostOffset,
   wouldTileOverlapIsland,
 } from '../../shared/systems/collision';
+import {
+  canPlayerContributeToBlueprint,
+  formatBlueprintProgressText,
+} from '../../shared/systems/blueprints';
+import {
+  SHARK_RAFT_MARGIN,
+  isSharkPointClear,
+  projectSharkOutOfNoSwimZones,
+} from '../../shared/systems/shark';
 import { keybindings } from '../../shared/keybindings';
 import type {
   BuildMode,
@@ -159,8 +168,9 @@ export interface HoverInfo {
   validBuild: boolean;
   isRepair: boolean;
   isDemolish: boolean;
+  isBlueprint?: boolean;
   badgeText: string;
-  badgeKind: 'ok' | 'warn' | 'missing';
+  badgeKind: 'ok' | 'warn' | 'missing' | 'blueprint';
   deficitsText: string;
   reasonText: string;
 }
@@ -1127,6 +1137,27 @@ export class GameRenderer {
           this.spawnParticles(ev.x, wy + 0.35, ev.z, 8, this.sprites.effects.particleWood, 2.2, 2.8, 8.5, 1.0, 0.5);
           if (ev.text) this.spawnFloatingText(ev.x, wy + 1.5, ev.z, ev.text, ev.color);
           break;
+        case 'blueprintPlace':
+          sound.playBlueprintPlace();
+          this.spawnParticles(ev.x, wy + 0.35, ev.z, 6, this.sprites.effects.particleFoam, 1.8, 2.2, 6.0, 0.85, 0.45);
+          if (ev.text) this.spawnFloatingText(ev.x, wy + 1.65, ev.z, ev.text, ev.color ?? '#7cd4ff');
+          break;
+        case 'blueprintContribute':
+          sound.playBlueprintContribute();
+          this.spawnParticles(ev.x, wy + 0.45, ev.z, 5, this.sprites.effects.particleWood, 1.6, 2.2, 7.5, 0.82, 0.42);
+          if (ev.text) this.spawnFloatingText(ev.x, wy + 1.7, ev.z, ev.text, ev.color ?? '#7cd4ff');
+          break;
+        case 'blueprintComplete':
+          sound.playBlueprintComplete();
+          this.spawnParticles(ev.x, wy + 0.45, ev.z, 12, this.sprites.effects.particleWood, 2.8, 3.6, 8.5, 1.15, 0.62);
+          this.spawnParticles(ev.x, wy + 0.75, ev.z, 8, this.sprites.effects.particleFoam, 2.2, 3.0, 6.0, 0.95, 0.52);
+          if (ev.text) this.spawnFloatingText(ev.x, wy + 1.9, ev.z, ev.text, ev.color ?? '#8ee8a4');
+          break;
+        case 'blueprintCancel':
+          sound.playDemolish();
+          this.spawnParticles(ev.x, wy + 0.35, ev.z, 7, this.sprites.effects.particleFoam, 2.0, 2.4, 7.0, 0.9, 0.45);
+          if (ev.text) this.spawnFloatingText(ev.x, wy + 1.65, ev.z, ev.text, ev.color ?? '#d4ab6a');
+          break;
         case 'sharkHit':
           sound.playSpearHit();
           this.shakeMag = Math.max(this.shakeMag, 0.20);
@@ -1323,14 +1354,23 @@ export class GameRenderer {
     let validBuild = false;
     let isRepair = false;
     let isDemolish = false;
+    let isBlueprint = false;
     let badgeText = '';
     let badgeKind: HoverInfo['badgeKind'] = 'missing';
     let deficitsText = '';
     let reasonText = '';
 
+    const bpAtTarget = (snapshot.blueprints ?? []).find(
+      (bp) => bp.status === 'active' && bp.gridX === gx && bp.gridY === gz && bp.floor === targetFloor
+    );
+
     if (buildMode === 'demolish') {
       isDemolish = true;
-      if (!existing) {
+      if (bpAtTarget) {
+        validBuild = true;
+        badgeKind = 'warn';
+        badgeText = '取消蓝图 (全额返还)';
+      } else if (!existing) {
         reasonText = '此处无木筏或设施';
         badgeText = reasonText;
       } else if (!inReach) {
@@ -1405,16 +1445,20 @@ export class GameRenderer {
         } else if (wouldTileOverlapIsland(gx, gz, snapshot.nav, snapshot.islands)) {
           reasonText = '不可穿入岛屿陆地扩建木筏';
           badgeText = '不可穿入岛屿陆地';
+        } else if (bpAtTarget) {
+          reasonText = '该格已有规划蓝图';
+          badgeText = '已有蓝图 · E 补料 / X 取消';
         } else {
           const defs = isCreative ? [] : computeCostDeficits(inv, BUILD_COSTS.foundation_build);
+          validBuild = true;
           if (defs.length === 0) {
-            validBuild = true;
             badgeKind = 'ok';
             badgeText = '可扩建';
           } else {
+            isBlueprint = true;
             deficitsText = formatDeficitsShort(defs);
-            reasonText = `扩建木筏 · 缺 ${deficitsText}`;
-            badgeText = `缺 ${deficitsText}`;
+            badgeKind = 'blueprint';
+            badgeText = `缺 ${deficitsText} · 左键放蓝图`;
           }
         }
       }
@@ -1463,14 +1507,19 @@ export class GameRenderer {
         ) {
           reasonText = '不可穿入岛屿陆地扩建木筏';
           badgeText = '不可穿入岛屿陆地';
+        } else if (bpAtTarget) {
+          reasonText = '该格已有规划蓝图';
+          badgeText = '已有蓝图 · E 补料 / X 取消';
         } else if (defs.length === 0) {
           validBuild = true;
           badgeKind = 'ok';
           badgeText = `可放置 ${labelMap[buildMode]}`;
         } else {
+          validBuild = true;
+          isBlueprint = true;
           deficitsText = formatDeficitsShort(defs);
-          reasonText = `${labelMap[buildMode]} · 缺 ${deficitsText}`;
-          badgeText = `缺 ${deficitsText}`;
+          badgeKind = 'blueprint';
+          badgeText = `缺 ${deficitsText} · 左键放蓝图`;
         }
       }
     } else if (buildMode !== 'none') {
@@ -1489,16 +1538,20 @@ export class GameRenderer {
       } else if (!inReach) {
         reasonText = '距离太远，无法建造';
         badgeText = '距离太远';
+      } else if (bpAtTarget) {
+        reasonText = '该格已有规划蓝图';
+        badgeText = '已有蓝图 · E 补料 / X 取消';
       } else {
         const defs = isCreative ? [] : computeCostDeficits(inv, COSTS[buildMode]);
+        validBuild = true;
         if (defs.length === 0) {
-          validBuild = true;
           badgeKind = 'ok';
           badgeText = `可放置 ${meta.short}`;
         } else {
+          isBlueprint = true;
           deficitsText = formatDeficitsShort(defs);
-          reasonText = `建造${meta.short} · 缺 ${deficitsText}`;
-          badgeText = `缺 ${deficitsText}`;
+          badgeKind = 'blueprint';
+          badgeText = `缺 ${deficitsText} · 左键放蓝图`;
         }
       }
     }
@@ -1511,6 +1564,7 @@ export class GameRenderer {
       validBuild,
       isRepair,
       isDemolish,
+      isBlueprint,
       badgeText,
       badgeKind,
       deficitsText,
@@ -1578,7 +1632,8 @@ export class GameRenderer {
     modalOpen = false,
     localMove?: { mx: number; mz: number },
     predictedLocal?: PredictedLocalState,
-    pointerNdc?: { x: number; y: number }
+    pointerNdc?: { x: number; y: number },
+    buildRotation = 0
   ): void {
     const t = this.smoothTime;
     const localMe = localPlayerId ? snapshot.players.find((p) => p.id === localPlayerId) : undefined;
@@ -1609,7 +1664,15 @@ export class GameRenderer {
         this.interp.push(k, snapshot.time, d.x, d.z, d.vx, d.vz);
       }
       aliveInterp.add('shark_main');
-      this.interp.push('shark_main', snapshot.time, snapshot.shark.x, snapshot.shark.z);
+      const sVx =
+        snapshot.shark.phase === 'approach' || snapshot.shark.phase === 'retreat'
+          ? Math.cos(snapshot.shark.angle) * 4.5
+          : 0;
+      const sVz =
+        snapshot.shark.phase === 'approach' || snapshot.shark.phase === 'retreat'
+          ? Math.sin(snapshot.shark.angle) * 4.5
+          : 0;
+      this.interp.push('shark_main', snapshot.time, snapshot.shark.x, snapshot.shark.z, sVx, sVz);
       this.interp.prune(aliveInterp);
     }
 
@@ -2284,11 +2347,18 @@ export class GameRenderer {
       }
     }
 
-    // Update Shark with buffered Entity Interpolation & explicit Raft state visuals
+    // Update Shark with buffered Entity Interpolation & SAME No-Swim Zone constraint (prevents ~100ms chord clipping!)
     const s = snapshot.shark;
-    const sharkSample = this.interp.sample('shark_main', t, s.x, s.z);
-    this.sharkRenderX = sharkSample.x;
-    this.sharkRenderZ = sharkSample.z;
+    const sharkSampleRaw = this.interp.sample('shark_main', t, s.x, s.z);
+    const sharkClamped = projectSharkOutOfNoSwimZones(
+      sharkSampleRaw.x,
+      sharkSampleRaw.z,
+      snapshot.tiles,
+      snapshot.islands,
+      smoothNav
+    );
+    this.sharkRenderX = sharkClamped.x;
+    this.sharkRenderZ = sharkClamped.z;
     const sWy = sampleWaveHeight(this.sharkRenderX, this.sharkRenderZ, t);
 
     if (s.phase === 'dead' && s.deadY <= -1.45) {
@@ -2333,12 +2403,24 @@ export class GameRenderer {
       const ripplePeriod = this.lowSpecMode ? 0.72 : s.phase === 'approach' ? 0.24 : 0.48;
       if (this.sharkRippleTimer > ripplePeriod && s.phase !== 'dead') {
         this.sharkRippleTimer = 0;
-        this.ocean.addRipple(
-          this.sharkRenderX,
-          this.sharkRenderZ,
-          t,
-          s.phase === 'approach' || s.phase === 'telegraph' ? 1.15 : 0.72
-        );
+        if (
+          isSharkPointClear(
+            this.sharkRenderX,
+            this.sharkRenderZ,
+            snapshot.tiles,
+            snapshot.islands,
+            smoothNav,
+            SHARK_RAFT_MARGIN * 0.65,
+            0.5
+          )
+        ) {
+          this.ocean.addRipple(
+            this.sharkRenderX,
+            this.sharkRenderZ,
+            t,
+            s.phase === 'approach' || s.phase === 'telegraph' ? 1.15 : 0.72
+          );
+        }
       }
     }
 
@@ -2406,12 +2488,15 @@ export class GameRenderer {
           ? hover.validBuild
             ? '#d98a42'
             : PALETTE.danger
-          : hover.validBuild
-            ? hover.isRepair
-              ? '#d9b55c'
-              : PALETTE.good
-            : PALETTE.danger;
+          : hover.isBlueprint
+            ? '#5cc6f2'
+            : hover.validBuild
+              ? hover.isRepair
+                ? '#d9b55c'
+                : PALETTE.good
+              : PALETTE.danger;
       this.ghostTileMat.color.set(ghostColor);
+      this.ghostTileMesh.rotation.y = buildRotation;
 
       if (
         buildMode !== 'tile' &&
@@ -2436,14 +2521,19 @@ export class GameRenderer {
           getStationTexture(buildMode, { phase: 'idle', frame: 0, toggle: buildMode === 'sail' });
         this.ghostSpriteMesh.visible = Boolean(tex);
         if (tex) this.ghostSpriteMat.map = tex;
-        this.ghostSpriteMat.color.set(hover.validBuild ? '#c4ebb2' : '#eb9f96');
+        this.ghostSpriteMat.color.set(
+          hover.isBlueprint ? '#9be2ff' : hover.validBuild ? '#c4ebb2' : '#eb9f96'
+        );
+        this.ghostSpriteMat.opacity = hover.isBlueprint ? 0.56 : 0.72;
         if (buildMode === 'net' || buildMode === 'netAdv') {
           this.ghostSpriteMesh.position.set(0, 0.2, 0);
-          this.ghostSpriteMesh.rotation.set(-Math.PI / 2, 0, 0);
+          this.ghostSpriteMesh.rotation.set(-Math.PI / 2, 0, buildRotation);
+          this.ghostSpriteMesh.scale.set(1, 1, 1);
           this.ghostSpriteMesh.translateY(-1.0);
         } else {
           this.ghostSpriteMesh.position.set(0, 0, 0);
           this.ghostSpriteMesh.quaternion.copy(this.camera.quaternion);
+          this.ghostSpriteMesh.scale.set(Math.cos(buildRotation) < -0.1 ? -1 : 1, 1, 1);
         }
       } else {
         this.ghostSpriteMesh.visible = false;
@@ -2693,6 +2783,31 @@ export class GameRenderer {
             bestLabel = lbl;
             bestMuted = false;
           }
+        }
+      }
+    }
+
+    // Score nearby active Ghost Blueprints (priority E contribute prompt with live X/Y progress!)
+    if (bestLabel === '' && !me.diving) {
+      const bps = snapshot.blueprints ?? [];
+      for (let i = 0; i < bps.length; i++) {
+        const bp = bps[i];
+        if (bp.status !== 'active') continue;
+        const wc = tileToWorld(bp.gridX, bp.gridY);
+        const dx = wc.x - me.x;
+        const dz = wc.z - me.z;
+        const d = Math.hypot(dx, dz);
+        if (d > 2.95) continue;
+        const canAdd = canPlayerContributeToBlueprint(me.inventory, bp);
+        const progText = formatBlueprintProgressText(bp);
+        const score = d - (canAdd ? 0.2 : 0.05);
+        if (score < bestScore) {
+          bestScore = score;
+          bestX = wc.x;
+          bestZ = wc.z;
+          bestY = sampleWaveHeight(wc.x, wc.z, time) + (bp.floor === 1 ? 3.55 : 2.15);
+          bestLabel = canAdd ? `填入材料 · ${progText}` : `缺少材料 · ${progText}`;
+          bestMuted = !canAdd;
         }
       }
     }

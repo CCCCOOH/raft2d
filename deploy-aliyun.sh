@@ -189,8 +189,10 @@ fi
 
 if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files '$SYSTEMD_SERVICE' >/dev/null 2>&1 && systemctl list-unit-files '$SYSTEMD_SERVICE' | grep -q '$SYSTEMD_SERVICE'; then
   echo "[REMOTE] 使用 systemd 重启服务: $SYSTEMD_SERVICE"
+  systemctl daemon-reload
   systemctl restart '$SYSTEMD_SERVICE'
   systemctl is-active --quiet '$SYSTEMD_SERVICE'
+  systemctl show '$SYSTEMD_SERVICE' -p MainPID,ActiveEnterTimestamp --no-pager
 elif command -v pm2 >/dev/null 2>&1; then
   echo "[REMOTE] 使用 PM2 重启进程: $APP_NAME"
   if pm2 describe '$APP_NAME' >/dev/null 2>&1; then
@@ -334,13 +336,14 @@ OLD_LOCK_HASH=""
 [ -f package-lock.json ] && OLD_LOCK_HASH=\$(sha256sum package-lock.json 2>/dev/null | awk '{print \$1}' || true)
 
 rm -rf dist dist-server
-tar -xzf '$REMOTE_TAR' -C '$REMOTE_DIR'
+tar --warning=no-unknown-keyword -xzf '$REMOTE_TAR' -C '$REMOTE_DIR'
 rm -f '$REMOTE_TAR'
 
 NEW_PKG_HASH=\$(sha256sum package.json 2>/dev/null | awk '{print \$1}' || true)
 NEW_LOCK_HASH=\$(sha256sum package-lock.json 2>/dev/null | awk '{print \$1}' || true)
 NEED_INSTALL=0
-if [ ! -d node_modules/ws ] || [ ! -d node_modules/three ]; then
+# upload 模式下前端依赖（如 three）已由 Vite 打进 dist/，服务端运行时只需 ws
+if [ ! -d node_modules/ws ]; then
   NEED_INSTALL=1
 elif [ -n "\$OLD_LOCK_HASH" ] && [ "\$OLD_LOCK_HASH" != "\$NEW_LOCK_HASH" ]; then
   NEED_INSTALL=1
@@ -405,13 +408,14 @@ OLD_LOCK_HASH=""
 [ -f package-lock.json ] && OLD_LOCK_HASH=\$(sha256sum package-lock.json 2>/dev/null | awk '{print \$1}' || true)
 
 rm -rf dist dist-server
-tar -xzf '$REMOTE_TAR' -C '$REMOTE_DIR'
+tar --warning=no-unknown-keyword -xzf '$REMOTE_TAR' -C '$REMOTE_DIR'
 rm -f '$REMOTE_TAR'
 
 NEW_PKG_HASH=\$(sha256sum package.json 2>/dev/null | awk '{print \$1}' || true)
 NEW_LOCK_HASH=\$(sha256sum package-lock.json 2>/dev/null | awk '{print \$1}' || true)
 NEED_INSTALL=0
-if [ ! -d node_modules/ws ] || [ ! -d node_modules/three ]; then
+# upload 模式下前端依赖（如 three）已由 Vite 打进 dist/，服务端运行时只需 ws
+if [ ! -d node_modules/ws ]; then
   NEED_INSTALL=1
 elif [ -n "\$OLD_LOCK_HASH" ] && [ "\$OLD_LOCK_HASH" != "\$NEW_LOCK_HASH" ]; then
   NEED_INSTALL=1

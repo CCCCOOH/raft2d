@@ -1,15 +1,18 @@
 import {
   BLUEPRINT_REQUIREMENTS,
   BUILD_COSTS,
+  BUILD_SUB_CATEGORIES,
   CHARACTER_NAMES,
   CONTAINER_CONFIG,
   COSTS,
   CRAFT_RECIPES,
+  CRAFT_SUB_CATEGORIES,
   DEMOLISH_CONFIG,
   DIFFICULTY_CONFIGS,
   ECONOMY_CONFIG,
   ITEMS,
   RESEARCH_ITEMS,
+  RESEARCH_SUB_CATEGORIES,
   SMELTER_RECIPES,
   SMELTER_RECIPE_ORDER,
   STATION_META,
@@ -26,6 +29,9 @@ import {
   isBlueprintUnlocked,
   oceanWorldToLocal,
   tileToWorld,
+  type BuildSubCategory,
+  type CraftSubCategory,
+  type ResearchSubCategory,
 } from '../../shared/constants';
 import type { ActiveTransientHintInfo } from '../../shared/diagnostics/invariants';
 import type {
@@ -56,7 +62,7 @@ import {
 } from '../../shared/keybindings';
 import { PALETTE } from '../palette';
 import { sound } from '../sound';
-import { getItemIconCanvas, type IconKind, type SpriteLibrary } from '../sprites';
+import { getItemIconCanvas, renderStationBuffer, type IconKind, type SpriteLibrary } from '../sprites';
 
 function cloneCanvas(src: HTMLCanvasElement | undefined, className = 'pixel-icon'): HTMLCanvasElement {
   const c = document.createElement('canvas');
@@ -138,6 +144,11 @@ export class GameUI {
   private inventoryOpen = false;
   private handbookOpen = false;
   private handbookTab: HandbookTab = 'craft';
+  // Session-persisted handbook filter state per top-level tab
+  private hbSubCat: Record<HandbookTab, string> = { craft: 'all', build: 'all', research: 'all' };
+  private hbOnlyCraftable: Record<HandbookTab, boolean> = { craft: false, build: false, research: false };
+  private hbSearchQuery: Record<HandbookTab, string> = { craft: '', build: '', research: '' };
+  private hbStationThumbCache = new Map<StationKind, HTMLCanvasElement>();
   private settingsOpen = false;
   private helpOpen = false;
   private capturingAction: KeyActionId | null = null;
@@ -254,7 +265,13 @@ export class GameUI {
   // Handbook (Craft / Build / Research) Modal
   private handbookOverlay!: HTMLDivElement;
   private handbookBody!: HTMLDivElement;
+  private hbSubCatRow!: HTMLDivElement;
+  private hbSearchInput!: HTMLInputElement;
+  private hbSearchClearBtn!: HTMLButtonElement;
+  private hbOnlyCraftableInput!: HTMLInputElement;
+  private hbOnlyCraftableLabel!: HTMLLabelElement;
   private hbTabBtns = new Map<HandbookTab, HTMLButtonElement>();
+  private lastHbToolbarTab: HandbookTab | '' = '';
 
   // Gameover elements
   private gameoverOverlay!: HTMLDivElement;
@@ -788,27 +805,85 @@ export class GameUI {
       tb.addEventListener('click', () => {
         this.handbookTab = td.id;
         this.lastHandbookHash = '';
+        this.syncHbToolbarFromState();
         this.hbTabBtns.forEach((b, t) => b.classList.toggle('active', t === td.id));
       });
       hbTabs.appendChild(tb);
       this.hbTabBtns.set(td.id, tb);
     }
 
+    const scopeInfo = document.createElement('span');
+    scopeInfo.className = 'hb-scope-tip';
+    scopeInfo.textContent = '仅计随身背包+快捷栏';
+    scopeInfo.title = '材料统计口径：当前玩家随身【背包 + 快捷栏】，不自动读取储物箱；建造缺料可先放蓝图，制作缺料保持禁用。';
+
     const hbClose = document.createElement('button');
     hbClose.className = 'ink-btn copy-mini';
     hbClose.textContent = '关闭 [Esc]';
     hbClose.addEventListener('click', () => this.closeAllModals());
     this.hbCloseBtn = hbClose;
-    hbHead.append(hbTabs, hbClose);
+    hbHead.append(hbTabs, scopeInfo, hbClose);
 
-    const scopeNote = document.createElement('div');
-    scopeNote.className = 'hb-scope-note';
-    scopeNote.textContent = '材料统计口径：当前玩家随身【背包 + 快捷栏】（不自动读取箱子） · 不足项标红并禁用按钮';
+    // Compact filter toolbar: Row 1 secondary category pills, Row 2 search + "仅看可做"
+    const hbToolbar = document.createElement('div');
+    hbToolbar.className = 'hb-toolbar';
+
+    this.hbSubCatRow = document.createElement('div');
+    this.hbSubCatRow.className = 'hb-subcats';
+
+    const hbFilterRow = document.createElement('div');
+    hbFilterRow.className = 'hb-filter-row';
+
+    const searchWrap = document.createElement('div');
+    searchWrap.className = 'hb-search-wrap';
+    this.hbSearchInput = document.createElement('input');
+    this.hbSearchInput.type = 'text';
+    this.hbSearchInput.className = 'hb-search-input';
+    this.hbSearchInput.placeholder = '搜索名称 / 别名（如 钉、网、水、anchor）...';
+    this.hbSearchInput.addEventListener('input', () => {
+      this.hbSearchQuery[this.handbookTab] = this.hbSearchInput.value;
+      this.hbSearchClearBtn.style.display = this.hbSearchInput.value ? 'inline-flex' : 'none';
+      this.lastHandbookHash = '';
+    });
+    this.hbSearchInput.addEventListener('keydown', (e) => {
+      // Prevent game movement/hotkey triggers while typing in search box
+      if (e.key !== 'Escape') e.stopPropagation();
+    });
+    this.hbSearchClearBtn = document.createElement('button');
+    this.hbSearchClearBtn.type = 'button';
+    this.hbSearchClearBtn.className = 'hb-search-clear';
+    this.hbSearchClearBtn.textContent = '×';
+    this.hbSearchClearBtn.title = '清空搜索';
+    this.hbSearchClearBtn.style.display = 'none';
+    this.hbSearchClearBtn.addEventListener('click', () => {
+      this.hbSearchQuery[this.handbookTab] = '';
+      this.hbSearchInput.value = '';
+      this.hbSearchClearBtn.style.display = 'none';
+      this.lastHandbookHash = '';
+      this.hbSearchInput.focus();
+    });
+    searchWrap.append(this.hbSearchInput, this.hbSearchClearBtn);
+
+    this.hbOnlyCraftableLabel = document.createElement('label');
+    this.hbOnlyCraftableLabel.className = 'hb-only-toggle';
+    this.hbOnlyCraftableInput = document.createElement('input');
+    this.hbOnlyCraftableInput.type = 'checkbox';
+    this.hbOnlyCraftableInput.addEventListener('change', () => {
+      this.hbOnlyCraftable[this.handbookTab] = this.hbOnlyCraftableInput.checked;
+      this.hbOnlyCraftableLabel.classList.toggle('checked', this.hbOnlyCraftableInput.checked);
+      this.lastHandbookHash = '';
+    });
+    const toggleTxt = document.createElement('span');
+    toggleTxt.textContent = '仅看可做';
+    this.hbOnlyCraftableLabel.append(this.hbOnlyCraftableInput, toggleTxt);
+
+    hbFilterRow.append(searchWrap, this.hbOnlyCraftableLabel);
+    hbToolbar.append(this.hbSubCatRow, hbFilterRow);
 
     this.handbookBody = document.createElement('div');
     this.handbookBody.className = 'hb-body';
 
-    hbCard.append(hbHead, scopeNote, this.handbookBody);
+    hbCard.append(hbHead, hbToolbar, this.handbookBody);
     this.handbookOverlay.appendChild(hbCard);
 
     // 4. Lobby / Title overlay
@@ -1145,7 +1220,8 @@ export class GameUI {
       [keybindings.getLabel('handbook'), '制作 / 建造 / 研究'],
       [keybindings.getLabel('notebook'), '航海笔记本 (主线频率)'],
       [keybindings.getLabel('buildTile'), '扩建 / 修复模式'],
-      [keybindings.getLabel('demolish'), '拆除模式'],
+      [keybindings.getLabel('rotateBuild'), '旋转蓝图 / 建筑'],
+      [keybindings.getLabel('demolish'), '拆除 / 取消蓝图'],
       ['Enter', '房间联机聊天'],
       [`左键 / 右键`, '使用工具·放置 / 取消·快收'],
       [keybindings.getLabel('settings'), '自定义改键'],
@@ -1439,13 +1515,13 @@ export class GameUI {
           }
           this.buildModePill.append(header, sub);
         } else if (buildMode === 'demolish') {
-          title.textContent = `拆除模式 · ${DEMOLISH_CONFIG.label}`;
+          title.textContent = `拆除 / 取消蓝图 · ${DEMOLISH_CONFIG.label}`;
           header.appendChild(title);
           const sub = document.createElement('div');
           sub.className = 'bmp-costs';
           const refText = document.createElement('span');
           refText.className = 'cost-chip warn-chip';
-          refText.textContent = `地板返还: ${formatRefundText(computeDemolishRefund(BUILD_COSTS.foundation_build))}（空箱/空网方可拆）`;
+          refText.textContent = `蓝图返还100% · 建筑返还50%（空箱/空网方可拆）`;
           sub.appendChild(refText);
           this.buildModePill.append(header, sub);
         } else if (buildMode === 'triangleTile' || buildMode === 'elevatedTile' || buildMode === 'armor' || buildMode === 'paint') {
@@ -2112,24 +2188,120 @@ export class GameUI {
     }
   }
 
+  private getStationThumbCanvas(kind: StationKind): HTMLCanvasElement {
+    let base = this.hbStationThumbCache.get(kind);
+    if (!base) {
+      base = renderStationBuffer(kind, { phase: 'idle', frame: 0, toggle: kind === 'sail' }).toCanvas(1);
+      this.hbStationThumbCache.set(kind, base);
+    }
+    return cloneCanvas(base, 'pixel-icon hb-icon');
+  }
+
+  private syncHbToolbarFromState(): void {
+    const tab = this.handbookTab;
+    const activeSub = this.hbSubCat[tab];
+    const cats: ReadonlyArray<{ id: string; label: string }> =
+      tab === 'craft'
+        ? CRAFT_SUB_CATEGORIES
+        : tab === 'build'
+          ? BUILD_SUB_CATEGORIES
+          : RESEARCH_SUB_CATEGORIES;
+
+    this.hbSubCatRow.innerHTML = '';
+    for (const cat of cats) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `hb-subcat-pill${activeSub === cat.id ? ' active' : ''}`;
+      btn.textContent = cat.label;
+      btn.addEventListener('click', () => {
+        this.hbSubCat[tab] = cat.id;
+        this.lastHandbookHash = '';
+        this.syncHbToolbarFromState();
+      });
+      this.hbSubCatRow.appendChild(btn);
+    }
+
+    const q = this.hbSearchQuery[tab];
+    if (this.hbSearchInput.value !== q) this.hbSearchInput.value = q;
+    this.hbSearchClearBtn.style.display = q ? 'inline-flex' : 'none';
+    const only = this.hbOnlyCraftable[tab];
+    this.hbOnlyCraftableInput.checked = only;
+    this.hbOnlyCraftableLabel.classList.toggle('checked', only);
+    this.hbOnlyCraftableLabel.style.display = tab === 'research' ? 'none' : 'inline-flex';
+    this.lastHbToolbarTab = tab;
+  }
+
+  private matchesHandbookSearch(query: string, fields: ReadonlyArray<string | undefined>): boolean {
+    const q = query.trim().toLowerCase();
+    if (!q) return true;
+    for (let i = 0; i < fields.length; i++) {
+      const f = fields[i];
+      if (f && f.toLowerCase().includes(q)) return true;
+    }
+    return false;
+  }
+
+  private appendHandbookEmptyState(tab: HandbookTab): void {
+    const empty = document.createElement('div');
+    empty.className = 'hb-empty';
+    const txt = document.createElement('span');
+    txt.textContent = '没有匹配的配方，试试清空搜索或切换分类';
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.className = 'ink-btn copy-mini';
+    reset.textContent = '重置筛选';
+    reset.addEventListener('click', () => {
+      this.hbSubCat[tab] = 'all';
+      this.hbOnlyCraftable[tab] = false;
+      this.hbSearchQuery[tab] = '';
+      this.syncHbToolbarFromState();
+      this.lastHandbookHash = '';
+    });
+    empty.append(txt, reset);
+    this.handbookBody.appendChild(empty);
+  }
+
   private renderHandbook(snapshot: GameSnapshot, me: PlayerState): void {
+    const tab = this.handbookTab;
+    if (this.lastHbToolbarTab !== tab) {
+      this.syncHbToolbarFromState();
+    }
+    const subCat = this.hbSubCat[tab];
+    const onlyCraftable = this.hbOnlyCraftable[tab];
+    const query = this.hbSearchQuery[tab];
     const isCreative = snapshot.difficulty === 'creative';
     const hasRT = snapshot.tiles.some((t) => t.station === 'researchTable');
-    const hash = `${this.handbookTab}|${snapshot.difficulty}|${hasRT ? '1' : '0'}|${snapshot.researched.join(',')}|${snapshot.unlockedBlueprints.join(',')}|${this.slotHash(me.inventory)}`;
+    const hash = `${tab}|${subCat}|${onlyCraftable ? '1' : '0'}|${query}|${snapshot.difficulty}|${hasRT ? '1' : '0'}|${snapshot.researched.join(',')}|${snapshot.unlockedBlueprints.join(',')}|${this.slotHash(me.inventory)}`;
     if (hash === this.lastHandbookHash) return;
     this.lastHandbookHash = hash;
 
     this.handbookBody.innerHTML = '';
 
-    if (this.handbookTab === 'craft') {
-      for (const rec of CRAFT_RECIPES) {
+    if (tab === 'craft') {
+      const cat = subCat as CraftSubCategory;
+      const items = CRAFT_RECIPES.map((rec, idx) => {
         const unlocked =
           isCreative || isBlueprintUnlocked(rec.blueprint, snapshot.researched, snapshot.unlockedBlueprints);
         const deficits = isCreative ? [] : computeCostDeficits(me.inventory, rec.cost);
         const afford = deficits.length === 0;
+        const rank = unlocked && afford ? 0 : unlocked ? 1 : 2;
+        return { rec, idx, unlocked, deficits, afford, rank };
+      })
+        .filter(({ rec, unlocked, afford }) => {
+          if (cat !== 'all' && rec.uiCategory !== cat) return false;
+          if (onlyCraftable && !(unlocked && afford)) return false;
+          return this.matchesHandbookSearch(query, [rec.name, rec.desc, rec.outputItem, rec.id, ...(rec.searchKeywords ?? [])]);
+        })
+        .sort((a, b) => a.rank - b.rank || a.idx - b.idx);
 
+      if (items.length === 0) {
+        this.appendHandbookEmptyState(tab);
+        return;
+      }
+
+      for (const { rec, unlocked, deficits, afford } of items) {
         const card = document.createElement('div');
-        card.className = `hb-item${!unlocked ? ' locked' : ''}`;
+        card.className = `hb-item${!unlocked ? ' locked' : afford ? ' ready' : ''}`;
         card.appendChild(cloneCanvas(getItemIconCanvas(rec.outputItem), 'pixel-icon hb-icon'));
 
         const info = document.createElement('div');
@@ -2175,127 +2347,146 @@ export class GameUI {
       return;
     }
 
-    if (this.handbookTab === 'build') {
-      const fullBanner = document.createElement('div');
-      fullBanner.className = 'hb-notice';
-      fullBanner.style.cssText =
-        'display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;';
-      const fullTxt = document.createElement('span');
-      fullTxt.textContent = '此处展示核心基础建筑；船帆、锚、引擎、2F、农耕与雷达等全部 58 种设施在全图鉴中：';
-      const fullBtn = document.createElement('button');
-      fullBtn.type = 'button';
-      fullBtn.className = 'ink-btn copy-mini primary';
-      fullBtn.textContent = '打开全设施图鉴 (58种)';
-      fullBtn.addEventListener('click', () => this.actions.onOpenFullBuildDrawer());
-      fullBanner.append(fullTxt, fullBtn);
-      this.handbookBody.appendChild(fullBanner);
+    if (tab === 'build') {
+      const cat = subCat as BuildSubCategory;
+      const topBar = document.createElement('div');
+      topBar.className = 'hb-build-strip';
+      const demBtn = document.createElement('button');
+      demBtn.type = 'button';
+      demBtn.className = 'ink-btn copy-mini demolish-accent';
+      demBtn.textContent = `拆除 / 取消蓝图 [${keybindings.getLabel('demolish')}]`;
+      demBtn.addEventListener('click', () => this.actions.onPickBuildMode('demolish'));
+      const bpNote = document.createElement('span');
+      bpNote.className = 'hb-build-note';
+      bpNote.textContent = '缺材料可点「放蓝图」占位 · 靠近按 E 补料 · R 旋转';
+      topBar.append(bpNote, demBtn);
+      this.handbookBody.appendChild(topBar);
 
-      for (const mode of BUILDABLE_LIST) {
-        if (mode === 'none') continue;
-        if (mode === 'demolish') {
-          const card = document.createElement('div');
-          card.className = 'hb-item';
-          card.appendChild(cloneCanvas(this.sprites.iconCanvases.tile, 'pixel-icon hb-icon'));
-          const info = document.createElement('div');
-          info.className = 'hb-info';
-          const nm = document.createElement('div');
-          nm.className = 'hb-name';
-          nm.textContent = '拆除木筏 / 设施';
-          const desc = document.createElement('div');
-          desc.className = 'hb-desc';
-          desc.textContent = `${DEMOLISH_CONFIG.label} · 需先清空箱子/收集网；最后 ${DEMOLISH_CONFIG.minTileCount} 格地板不可拆`;
-          const refundRow = document.createElement('div');
-          refundRow.className = 'hb-cost-chips';
-          const rc = document.createElement('span');
-          rc.className = 'cost-chip warn-chip';
-          rc.textContent = `地板返还: ${formatRefundText(computeDemolishRefund(BUILD_COSTS.foundation_build))}`;
-          refundRow.appendChild(rc);
-          info.append(nm, desc, refundRow);
+      type BuildEntry = {
+        mode: BuildMode;
+        name: string;
+        desc: string;
+        uiCategory: Exclude<BuildSubCategory, 'all'>;
+        keywords: string[];
+        cost: ResourceCost;
+        unlocked: boolean;
+        blueprintReqText?: string;
+        isSpecialTile?: boolean;
+        floorReq?: 0 | 1;
+        idx: number;
+      };
 
-          const btn = document.createElement('button');
-          btn.className = 'ink-btn hb-action demolish-accent';
-          btn.textContent = '进入拆除';
-          btn.addEventListener('click', () => this.actions.onPickBuildMode('demolish'));
-          card.append(info, btn);
-          this.handbookBody.appendChild(card);
-          continue;
-        }
+      const specialDefs: Array<{
+        mode: 'tile' | 'triangleTile' | 'elevatedTile' | 'armor';
+        name: string;
+        desc: string;
+        keywords: string[];
+      }> = [
+        { mode: 'tile', name: '方形地基', desc: `1F 主甲板扩展 · 修复 ${formatCostCompact(BUILD_COSTS.foundation_repair)}`, keywords: ['地板', '地基', '扩建', '修复', 'tile'] },
+        { mode: 'triangleTile', name: '三角地基', desc: '1F 斜边甲板扩展', keywords: ['三角', '地板', '地基', 'triangle'] },
+        { mode: 'elevatedTile', name: '2F 二层楼板', desc: '需立柱/墙体/楼梯或相邻支撑', keywords: ['二层', '楼板', '2F', 'floor'] },
+        { mode: 'armor', name: '防鲨加固镶边', desc: '使外圈地基免疫鲨鱼啃咬', keywords: ['防鲨', '加固', '铁边', 'armor'] },
+      ];
 
-        const isTile = mode === 'tile';
-        const meta = isTile
-          ? {
-              name: '木筏地基 (扩建 / 修复)',
-              desc: `扩建紧贴现有边缘 · 修复仅消耗 ${formatCostCompact(BUILD_COSTS.foundation_repair)}`,
-            }
-          : STATION_META[mode as StationKind];
+      const entries: BuildEntry[] = [];
+      let idx = 0;
+      for (const sd of specialDefs) {
+        entries.push({
+          mode: sd.mode,
+          name: sd.name,
+          desc: sd.desc,
+          uiCategory: 'storage',
+          keywords: sd.keywords,
+          cost: COSTS[sd.mode],
+          unlocked: true,
+          isSpecialTile: true,
+          idx: idx++,
+        });
+      }
+
+      for (const [stKey, meta] of Object.entries(STATION_META) as Array<[StationKind, (typeof STATION_META)[StationKind]]>) {
         const unlocked =
-          isCreative ||
-          isTile ||
-          isBlueprintUnlocked(
-            STATION_META[mode as StationKind].blueprint,
-            snapshot.researched,
-            snapshot.unlockedBlueprints
-          );
-        const cost = isTile ? BUILD_COSTS.foundation_build : COSTS[mode as StationKind];
-        const deficits = isCreative ? [] : computeCostDeficits(me.inventory, cost);
-        const afford = deficits.length === 0;
-        const canRepair = isTile && canAffordSlots(me.inventory, BUILD_COSTS.foundation_repair);
+          isCreative || isBlueprintUnlocked(meta.blueprint, snapshot.researched, snapshot.unlockedBlueprints);
+        entries.push({
+          mode: stKey,
+          name: meta.name,
+          desc: meta.desc,
+          uiCategory: meta.uiCategory,
+          keywords: [meta.short, stKey, ...(meta.searchKeywords ?? [])],
+          cost: COSTS[stKey],
+          unlocked,
+          blueprintReqText:
+            !unlocked && meta.blueprint
+              ? BLUEPRINT_REQUIREMENTS[meta.blueprint].map((r) => ITEMS[r].name).join(' + ')
+              : undefined,
+          floorReq: meta.floorReq,
+          idx: idx++,
+        });
+      }
 
+      const filtered = entries
+        .map((e) => {
+          const deficits = isCreative ? [] : computeCostDeficits(me.inventory, e.cost);
+          const afford = deficits.length === 0;
+          const rank = e.unlocked && afford ? 0 : e.unlocked ? 1 : 2;
+          return { e, deficits, afford, rank };
+        })
+        .filter(({ e, afford }) => {
+          if (cat !== 'all' && e.uiCategory !== cat) return false;
+          if (onlyCraftable && !(e.unlocked && afford)) return false;
+          return this.matchesHandbookSearch(query, [e.name, e.desc, ...e.keywords]);
+        })
+        .sort((a, b) => a.rank - b.rank || a.e.idx - b.e.idx);
+
+      if (filtered.length === 0) {
+        this.appendHandbookEmptyState(tab);
+        return;
+      }
+
+      for (const { e, afford } of filtered) {
         const card = document.createElement('div');
-        card.className = `hb-item${!unlocked ? ' locked' : ''}`;
-        card.appendChild(
-          cloneCanvas(
-            (this.sprites.iconCanvases as Record<string, HTMLCanvasElement>)[isTile ? 'tile' : mode] ??
-              this.sprites.iconCanvases.tile,
-            'pixel-icon hb-icon'
-          )
-        );
+        card.className = `hb-item${!e.unlocked ? ' locked' : afford ? ' ready' : ''}`;
+        if (e.isSpecialTile) {
+          card.appendChild(cloneCanvas(this.sprites.iconCanvases.tile, 'pixel-icon hb-icon'));
+        } else {
+          card.appendChild(this.getStationThumbCanvas(e.mode as StationKind));
+        }
 
         const info = document.createElement('div');
         info.className = 'hb-info';
         const nm = document.createElement('div');
         nm.className = 'hb-name';
-        nm.textContent = meta.name;
+        nm.textContent = `${e.name}${e.floorReq === 1 ? ' [2F]' : ''}`;
         const desc = document.createElement('div');
         desc.className = 'hb-desc';
-        desc.textContent = meta.desc;
+        desc.textContent = e.desc;
         info.append(nm, desc);
-        if (unlocked) {
-          info.appendChild(this.renderCostChips(me.inventory, cost));
-          if (isTile) {
-            const rpWrap = document.createElement('div');
-            rpWrap.className = 'hb-cost-chips';
-            const rpLbl = document.createElement('span');
-            rpLbl.className = 'bmp-lbl';
-            rpLbl.textContent = '修复:';
-            rpWrap.append(rpLbl, this.renderCostChips(me.inventory, BUILD_COSTS.foundation_repair));
-            info.appendChild(rpWrap);
-          }
+        if (e.unlocked) {
+          info.appendChild(this.renderCostChips(me.inventory, e.cost));
         } else {
           const req = document.createElement('div');
           req.className = 'hb-cost';
-          req.textContent = `需研究: ${BLUEPRINT_REQUIREMENTS[STATION_META[mode as StationKind].blueprint!].map((r) => ITEMS[r].name).join(' + ')}`;
+          req.textContent = `需研究: ${e.blueprintReqText ?? '主线解锁'}`;
           info.appendChild(req);
         }
 
+        const canRepair = e.mode === 'tile' && canAffordSlots(me.inventory, BUILD_COSTS.foundation_repair);
         const btn = document.createElement('button');
-        const allowEnter = unlocked && (afford || canRepair);
-        btn.className = `ink-btn hb-action${allowEnter ? ' primary' : ' btn-disabled'}`;
-        btn.setAttribute('aria-disabled', String(!allowEnter));
-        btn.textContent = !unlocked ? '🔒 未解锁' : afford ? '放置' : canRepair ? '仅可修复' : '缺材料';
+        btn.className = `ink-btn hb-action${
+          !e.unlocked ? ' btn-disabled' : afford ? ' primary' : ' blueprint-accent'
+        }`;
+        btn.setAttribute('aria-disabled', String(!e.unlocked));
+        btn.textContent = !e.unlocked ? '🔒 未解锁' : afford ? '放置' : canRepair ? '修/蓝图' : '放蓝图';
         btn.addEventListener('click', () => {
-          if (!unlocked) {
+          if (!e.unlocked) {
             sound.playReject();
-            this.showToast(`${meta.name} 尚未解锁，请先在研究台研究!`, 'error');
+            this.showToast(`${e.name} 尚未解锁，请先在研究台研究!`, 'error');
             return;
           }
-          if (!allowEnter) {
-            sound.playReject();
-            this.replayShake(card);
-            this.showToast(`无法建造${meta.name} · 缺 ${formatDeficitsShort(deficits)}`, 'error');
-            return;
+          if (!afford) {
+            this.showToast(`材料不足 · 已进入「${e.name}」蓝图规划模式（R 旋转，靠近按 E 补料）`, 'info');
           }
-          this.actions.onPickBuildMode(mode);
+          this.actions.onPickBuildMode(e.mode);
         });
 
         card.append(info, btn);
@@ -2304,21 +2495,44 @@ export class GameUI {
       return;
     }
 
-    // Research tab
+    // Research tab: 全部 / 可研究 / 已解锁
     if (!hasRT) {
       const notice = document.createElement('div');
-      notice.className = 'hb-notice';
+      notice.className = 'hb-notice hb-full-span';
       notice.textContent = '尚未建造【研究台】！请先在【建造设施】页建造研究台。';
       this.handbookBody.appendChild(notice);
     }
-    for (const ri of RESEARCH_ITEMS) {
+
+    const rCat = subCat as ResearchSubCategory;
+    const researchList = RESEARCH_ITEMS.map((ri, idx) => {
       const done = snapshot.researched.includes(ri.id);
       const deficits = computeCostDeficits(me.inventory, { [ri.id]: 1 });
       const owned = countItemInSlots(me.inventory, ri.id);
-      const canDo = hasRT && !done && owned >= 1;
+      const available = !done && owned >= 1;
+      const canDo = hasRT && available;
+      const rank = available ? 0 : !done ? 1 : 2;
+      return { ri, idx, done, deficits, owned, available, canDo, rank };
+    })
+      .filter(({ ri, done, available }) => {
+        if (rCat === 'available' && !available) return false;
+        if (rCat === 'unlocked' && !done) return false;
+        return this.matchesHandbookSearch(query, [
+          ITEMS[ri.id].name,
+          ri.unlocksText,
+          ri.id,
+          ...(ri.searchKeywords ?? []),
+        ]);
+      })
+      .sort((a, b) => a.rank - b.rank || a.idx - b.idx);
 
+    if (researchList.length === 0) {
+      this.appendHandbookEmptyState(tab);
+      return;
+    }
+
+    for (const { ri, done, deficits, owned, canDo } of researchList) {
       const card = document.createElement('div');
-      card.className = `hb-item${done ? ' done' : ''}`;
+      card.className = `hb-item${done ? ' done' : canDo ? ' ready' : ''}`;
       card.appendChild(cloneCanvas(getItemIconCanvas(ri.id), 'pixel-icon hb-icon'));
 
       const info = document.createElement('div');

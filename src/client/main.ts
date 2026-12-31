@@ -61,6 +61,7 @@ let lastMoveMz = 0;
 let inLobbyModal = true;
 let selectedHotbar = 0;
 let buildMode: BuildMode = 'none';
+let buildRotation = 0;
 let pointerX = window.innerWidth * 0.5;
 let pointerY = window.innerHeight * 0.4;
 let leftHeld = false;
@@ -467,6 +468,11 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     ui.toggleHelp();
     uiDirty = true;
+  } else if (k === keybindings.get('rotateBuild')) {
+    if (!e.repeat && !isAnyModalOpen() && buildMode !== 'none' && buildMode !== 'demolish' && buildMode !== 'paint') {
+      buildRotation = (buildRotation + Math.PI / 2) % (Math.PI * 2);
+      ui.showToast(`已旋转角度 ${Math.round((buildRotation * 180) / Math.PI)}°`, 'info');
+    }
   } else if (k === keybindings.get('buildTile')) {
     if (!isAnyModalOpen()) {
       e.preventDefault();
@@ -595,7 +601,7 @@ sceneCanvas.addEventListener('pointerdown', (e) => {
       if (buildMode === 'demolish') {
         network.sendAction('demolish', { gx: hover.gx, gz: hover.gz, aimX: wp.x, aimZ: wp.z });
       } else {
-        network.sendBuild(hover.gx, hover.gz, buildMode, wp.x, wp.z);
+        network.sendBuild(hover.gx, hover.gz, buildMode, wp.x, wp.z, buildRotation, me?.floor ?? 0);
       }
     } else {
       sound.playReject();
@@ -747,7 +753,8 @@ function frame(now: number): void {
       modalOpen,
       { mx: moveIntent.mx, mz: moveIntent.mz },
       predictedLocal,
-      pointerNdc
+      pointerNdc,
+      buildRotation
     );
 
     // Step live runtime invariant assertions when telemetry is enabled

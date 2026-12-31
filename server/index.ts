@@ -41,6 +41,7 @@ interface Room {
 }
 
 const PORT = Number(process.env.PORT || 3000);
+const SERVER_STARTED_AT = new Date().toISOString();
 const DIST_DIR = path.resolve(process.cwd(), 'dist');
 const SAVE_DIR = path.resolve(process.cwd(), 'data', 'saves');
 const AUTOSAVE_INTERVAL_MS = 30_000;
@@ -246,19 +247,29 @@ const server = http.createServer((req, res) => {
   const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   if (reqUrl.pathname === '/health') {
     const roomList = Array.from(rooms.values());
+    const perfs = roomList.map((r) => buildPerfMetrics(r));
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(
       JSON.stringify({
         ok: true,
+        startedAt: SERVER_STARTED_AT,
+        uptimeSec: Math.round(process.uptime()),
+        broadcastEvery: STATE_BROADCAST_EVERY,
+        broadcastHz: Math.round((TICK_RATE / STATE_BROADCAST_EVERY) * 10) / 10,
+        wsDeflate: WS_DEFLATE_ENABLED,
         rooms: rooms.size,
         players: roomList.reduce((sum, r) => sum + r.clients.size, 0),
         lowSpecMode: LOW_SPEC_MODE,
         debugToolsEnabled: ENABLE_DEBUG_TOOLS,
         tickMsAvg:
-          roomList.length > 0
-            ? Math.round(
-                (roomList.reduce((sum, r) => sum + buildPerfMetrics(r).tickMsAvg, 0) / roomList.length) * 100
-              ) / 100
+          perfs.length > 0
+            ? Math.round((perfs.reduce((sum, p) => sum + p.tickMsAvg, 0) / perfs.length) * 100) / 100
+            : 0,
+        lastPayloadBytes:
+          perfs.length > 0 ? Math.max(...perfs.map((p) => p.lastPayloadBytes)) : 0,
+        deltaSavingsPct:
+          perfs.length > 0
+            ? Math.round(perfs.reduce((sum, p) => sum + p.deltaSavingsPct, 0) / perfs.length)
             : 0,
       })
     );

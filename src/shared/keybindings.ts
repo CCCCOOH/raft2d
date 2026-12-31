@@ -27,6 +27,7 @@ export type KeyActionId =
   | 'handbook'
   | 'notebook'
   | 'buildTile'
+  | 'rotateBuild'
   | 'demolish'
   | 'interact'
   | 'eatFood'
@@ -70,6 +71,7 @@ export const KEY_ACTIONS: ReadonlyArray<KeyActionDef> = [
   { id: 'handbook', label: '制作 / 研究', group: 'actions', defaultKey: 'c' },
   { id: 'notebook', label: '航海笔记本', group: 'actions', defaultKey: 't' },
   { id: 'buildTile', label: '扩建模式', group: 'actions', defaultKey: 'b' },
+  { id: 'rotateBuild', label: '旋转蓝图 / 建筑', group: 'actions', defaultKey: 'r' },
   { id: 'demolish', label: '拆除模式', group: 'actions', defaultKey: 'x' },
   { id: 'cancelHook', label: '取消甩钩 / 收竿', group: 'actions', defaultKey: 'space' },
   { id: 'cancel', label: '取消 / 关闭', group: 'actions', defaultKey: 'escape', allowUnbind: false },

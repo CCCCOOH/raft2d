@@ -70,27 +70,38 @@ import {
   SEED_TO_CROP,
   applyConsumableEffect,
   applyPaddleImpulse,
+  blueprintSlotKey,
   collectNearbyIslandColliders,
   completeStoryIsland,
+  computeContributionBatch,
   computeMetalDetectorSignal,
   computeRadarBlips,
+  computeRaftOrbitParams,
+  computeSharkAttackAnchor,
   createInitialClock,
   createInitialNavState,
   createInitialStoryState,
   createStoryIslands,
+  evaluateSharkNoSwim,
   executeTradeBuy,
   executeTradeSell,
   findSafeIslandPerchPoint,
+  formatBlueprintProgressText,
   generateProceduralIsland,
+  getBlueprintLayer,
+  getBlueprintProgress,
   getDryIslandAtLocal,
   getEmptiedContainer,
   getFilledContainer,
   getIslandCollider,
   getTradingPostOffset,
   getWorldNodeLoot,
+  isBlueprintPlaceableMode,
   isPointInsideIslandCore,
   isTileSharkProof,
   matchCookingRecipe,
+  normalizeBuildRotation,
+  projectSharkOutOfNoSwimZones,
   resolveDebrisIslandCollision,
   resolveGiveUpRespawn,
   resolvePlayerMovementShared,
@@ -98,6 +109,7 @@ import {
   resolveRaftIslandCollisions,
   rotateRaftGrid90,
   spawnAnimalsForIsland,
+  steerSharkToward,
   stepEnemies,
   stepFarmingAndBees,
   stepLivestock,
@@ -131,6 +143,7 @@ import type {
   GameEvent,
   GamePhase,
   GameSnapshot,
+  GhostBlueprint,
   IslandEntity,
   ItemId,
   NavigationState,
@@ -210,6 +223,7 @@ export class RaftSimulation {
   tick = 0;
 
   tiles = new Map<string, TileState>();
+  blueprints = new Map<string, GhostBlueprint>();
   debris: DebrisItem[] = [];
   players = new Map<string, InternalPlayer>();
   researched = new Set<ResearchMaterial>();
@@ -242,6 +256,7 @@ export class RaftSimulation {
   private nextProjId = 1;
   private nextBaitId = 1;
   private nextEnemyId = 1;
+  private nextBlueprintSeq = 1;
   private debrisSpawnTimer = 0;
   private nextSpawnInterval = 3.0;
   private chunkCheckTimer = 0;
@@ -251,6 +266,7 @@ export class RaftSimulation {
   // Dirty signatures for compact delta broadcast
   private deltaTickCounter = 0;
   private lastTileSigs = new Map<string, string>();
+  private lastBlueprintsSig = '';
   private lastIslandsSig = '';
   private lastMetaSig = '';
   private lastStatsSig = '';
@@ -350,6 +366,8 @@ export class RaftSimulation {
     this.elapsed = 0;
     this.tick = 0;
     this.tiles.clear();
+    this.blueprints.clear();
+    this.nextBlueprintSeq = 1;
     this.debris = [];
     this.researched.clear();
     this.unlockedBlueprints.clear();
@@ -761,6 +779,11 @@ export class RaftSimulation {
         cookInputs: [...t.cookInputs],
         crop: t.crop ? { ...t.crop } : null,
       })),
+      blueprints: Array.from(this.blueprints.values()).map((bp) => ({
+        ...bp,
+        required: { ...bp.required },
+        contributed: { ...bp.contributed },
+      })),
       nav: { ...this.nav },
       clock: { ...this.clock },
       trading: { ...this.trading },
@@ -809,6 +832,36 @@ export class RaftSimulation {
         crop: t.crop ? { ...t.crop } : null,
       });
     }
+    this.blueprints.clear();
+    let maxBpSeq = 0;
+    for (const bp of data.blueprints || []) {
+      if (!bp || bp.status !== 'active' || !isBlueprintPlaceableMode(bp.itemId)) continue;
+      const sanitizedReq: ResourceCost = {};
+      const sanitizedCont: ResourceCost = {};
+      for (const [k, v] of Object.entries(bp.required || {}) as Array<[ItemId, number]>) {
+        const need = Math.max(0, Math.floor(v || 0));
+        if (need <= 0) continue;
+        sanitizedReq[k] = need;
+        const got = Math.min(need, Math.max(0, Math.floor(bp.contributed?.[k] ?? 0)));
+        if (got > 0) sanitizedCont[k] = got;
+      }
+      const idNum = Number(String(bp.blueprintId || '').replace(/[^0-9]/g, ''));
+      if (Number.isFinite(idNum) && idNum > maxBpSeq) maxBpSeq = idNum;
+      this.blueprints.set(bp.blueprintId, {
+        blueprintId: bp.blueprintId,
+        itemId: bp.itemId,
+        gridX: bp.gridX,
+        gridY: bp.gridY,
+        floor: bp.floor === 1 ? 1 : 0,
+        rotation: normalizeBuildRotation(bp.rotation ?? 0),
+        required: sanitizedReq,
+        contributed: sanitizedCont,
+        status: 'active',
+        createdBy: bp.createdBy || '',
+        createdAt: Number(bp.createdAt) || 0,
+      });
+    }
+    this.nextBlueprintSeq = maxBpSeq + 1;
     this.nav = { ...data.nav };
     this.clock = { ...data.clock };
     this.trading = { ...(data.trading || { reputation: 0, tier: 1 }) };
@@ -1161,7 +1214,37 @@ export class RaftSimulation {
       return;
     }
     if (msg.action === 'build' && msg.gx !== undefined && msg.gz !== undefined) {
-      this.tryBuildOrRepair(p, msg.gx, msg.gz, msg.buildMode || p.buildMode, msg.floor ?? p.floor);
+      this.tryBuildOrRepair(p, msg.gx, msg.gz, msg.buildMode || p.buildMode, msg.floor ?? p.floor, msg.rotation ?? 0, false);
+      return;
+    }
+    if (msg.action === 'placeBlueprint' && msg.gx !== undefined && msg.gz !== undefined) {
+      this.tryBuildOrRepair(p, msg.gx, msg.gz, msg.buildMode || p.buildMode, msg.floor ?? p.floor, msg.rotation ?? 0, true);
+      return;
+    }
+    if (msg.action === 'contributeBlueprint') {
+      const bp = msg.blueprintId
+        ? this.blueprints.get(msg.blueprintId)
+        : msg.gx !== undefined && msg.gz !== undefined
+          ? this.findActiveBlueprintAt(msg.gx, msg.gz, msg.floor ?? p.floor)
+          : this.findNearestActiveBlueprint(p.x, p.z, 3.2);
+      if (!bp) {
+        this.emitDenied(p, '附近没有可填充材料的蓝图');
+        return;
+      }
+      this.tryContributeBlueprint(p, bp, msg.contributeMode ?? 'all');
+      return;
+    }
+    if (msg.action === 'cancelBlueprint') {
+      const bp = msg.blueprintId
+        ? this.blueprints.get(msg.blueprintId)
+        : msg.gx !== undefined && msg.gz !== undefined
+          ? this.findActiveBlueprintAt(msg.gx, msg.gz, msg.floor ?? p.floor)
+          : this.findNearestActiveBlueprint(p.x, p.z, 3.4);
+      if (!bp) {
+        this.emitDenied(p, '未找到可取消的蓝图');
+        return;
+      }
+      this.tryCancelBlueprint(p, bp);
       return;
     }
     if (msg.action === 'demolish' && msg.gx !== undefined && msg.gz !== undefined) {
@@ -3346,6 +3429,12 @@ export class RaftSimulation {
   private tryDemolish(p: InternalPlayer, gx: number, gz: number, floor: FloorLevel = 0): void {
     const key = tileKey(gx, gz, floor);
     const tile = this.tiles.get(key);
+    // Cancel active blueprint sitting at this grid slot first (full 100% refund!)
+    const bpHere = this.findActiveBlueprintAt(gx, gz, floor);
+    if (bpHere && (!tile || !tile.station || getBlueprintLayer(bpHere.itemId) !== 'foundation')) {
+      this.tryCancelBlueprint(p, bpHere);
+      return;
+    }
     if (!tile) {
       this.emitDenied(p, '这里没有可拆除的建筑');
       return;
@@ -3381,6 +3470,7 @@ export class RaftSimulation {
       this.emitDenied(p, '无法拆除最后一块主甲板地基');
       return;
     }
+    this.refundOrphanBlueprintsOnTile(gx, gz, floor, p);
     const refund = computeDemolishRefund(floor === 1 ? COSTS.elevatedTile : COSTS.tile);
     for (const [id, qty] of Object.entries(refund) as Array<[ItemId, number]>) {
       insertIntoSlots(p.inventory, id, qty);
@@ -3389,12 +3479,350 @@ export class RaftSimulation {
     this.emitEvent({ kind: 'demolish', x: wc.x, z: wc.z, text: '已拆除地基 (返50%)', color: '#d4ab6a', playerId: p.id });
   }
 
+  private findActiveBlueprintAt(gx: number, gz: number, floor: FloorLevel): GhostBlueprint | undefined {
+    for (const bp of this.blueprints.values()) {
+      if (bp.status === 'active' && bp.gridX === gx && bp.gridY === gz && bp.floor === floor) {
+        return bp;
+      }
+    }
+    return undefined;
+  }
+
+  private hasConflictingBlueprint(gx: number, gz: number, floor: FloorLevel, mode: BuildMode): boolean {
+    const slotKey = blueprintSlotKey(gx, gz, floor, mode);
+    for (const bp of this.blueprints.values()) {
+      if (bp.status !== 'active') continue;
+      if (blueprintSlotKey(bp.gridX, bp.gridY, bp.floor, bp.itemId) === slotKey) return true;
+    }
+    return false;
+  }
+
+  private findNearestActiveBlueprint(x: number, z: number, maxDist: number): GhostBlueprint | undefined {
+    let best: GhostBlueprint | undefined;
+    let bestD = maxDist;
+    for (const bp of this.blueprints.values()) {
+      if (bp.status !== 'active') continue;
+      const wc = tileToWorld(bp.gridX, bp.gridY);
+      const d = Math.hypot(wc.x - x, wc.z - z);
+      if (d <= bestD) {
+        bestD = d;
+        best = bp;
+      }
+    }
+    return best;
+  }
+
+  private getBlueprintDisplayName(mode: BuildMode): string {
+    if (mode === 'tile') return '木筏地基';
+    if (mode === 'triangleTile') return '三角地基';
+    if (mode === 'elevatedTile') return '2F 二层楼板';
+    if (mode === 'armor') return '防鲨加固镶边';
+    if (mode !== 'none' && mode !== 'demolish' && mode !== 'paint') {
+      return STATION_META[mode as StationKind]?.name ?? mode;
+    }
+    return mode;
+  }
+
+  private spawnRefundToPlayerOrDrop(
+    items: ResourceCost,
+    p: InternalPlayer | null,
+    wx: number,
+    wz: number
+  ): void {
+    for (const [id, rawQty] of Object.entries(items) as Array<[ItemId, number]>) {
+      let qty = Math.max(0, Math.floor(rawQty || 0));
+      if (qty <= 0) continue;
+      if (p) {
+        const added = insertIntoSlots(p.inventory, id, qty);
+        qty -= added;
+      }
+      // Drop any overflow right next to the blueprint as collectible debris (zero item loss, zero duplication!)
+      for (let i = 0; i < qty; i++) {
+        const kindMap: Partial<Record<ItemId, ResourceKind>> = {
+          wood: 'wood',
+          plastic: 'plastic',
+          leaf: 'leaf',
+          scrap: 'scrap',
+          stone: 'stone',
+          sand: 'sand',
+          clay: 'clay',
+          metalOre: 'metalOre',
+          copperOre: 'copperOre',
+          titaniumOre: 'titaniumOre',
+          seaweed: 'seaweed',
+          pearl: 'pearl',
+          egg: 'egg',
+          feather: 'feather',
+        };
+        const rk = kindMap[id];
+        if (rk) {
+          this.spawnDebrisAt(rk, wx + randRange(-0.5, 0.5), wz + randRange(-0.5, 0.5));
+        } else if (p) {
+          // Non-debris refined materials: try first available teammate before falling back to crate
+          const other = Array.from(this.players.values()).find(
+            (pl) => pl.connected && canFitInSlots(pl.inventory, id, 1)
+          );
+          if (other) {
+            insertIntoSlots(other.inventory, id, 1);
+          } else {
+            this.spawnDebrisAt('crate', wx + randRange(-0.4, 0.4), wz + randRange(-0.4, 0.4));
+          }
+        }
+      }
+    }
+  }
+
+  private refundOrphanBlueprintsOnTile(
+    gx: number,
+    gz: number,
+    floor: FloorLevel,
+    actor: InternalPlayer | null
+  ): void {
+    const orphans: GhostBlueprint[] = [];
+    for (const bp of this.blueprints.values()) {
+      if (bp.status !== 'active') continue;
+      if (bp.gridX === gx && bp.gridY === gz && bp.floor === floor && getBlueprintLayer(bp.itemId) !== 'foundation') {
+        orphans.push(bp);
+      }
+    }
+    for (const bp of orphans) {
+      this.tryCancelBlueprint(actor, bp, '地基消失，蓝图材料已全额返还');
+    }
+  }
+
+  private createBlueprint(
+    p: InternalPlayer,
+    gx: number,
+    gz: number,
+    floor: FloorLevel,
+    mode: BuildMode,
+    cost: ResourceCost,
+    rotation = 0
+  ): GhostBlueprint {
+    const required: ResourceCost = {};
+    for (const [k, v] of Object.entries(cost) as Array<[ItemId, number]>) {
+      const qty = Math.max(0, Math.floor(v || 0));
+      if (qty > 0) required[k] = qty;
+    }
+    const blueprintId = `bp_${this.nextBlueprintSeq++}`;
+    const bp: GhostBlueprint = {
+      blueprintId,
+      itemId: mode,
+      gridX: gx,
+      gridY: gz,
+      floor,
+      rotation: normalizeBuildRotation(rotation),
+      required,
+      contributed: {},
+      status: 'active',
+      createdBy: p.id,
+      createdAt: this.time,
+    };
+    this.blueprints.set(blueprintId, bp);
+    const wc = tileToWorld(gx, gz);
+    this.emitEvent({
+      kind: 'blueprintPlace',
+      x: wc.x,
+      z: wc.z,
+      text: `放置蓝图 · ${this.getBlueprintDisplayName(mode)} (${formatBlueprintProgressText(bp)})`,
+      color: '#7cd4ff',
+      playerId: p.id,
+    });
+    return bp;
+  }
+
+  private materializeCompletedBuild(
+    p: InternalPlayer,
+    gx: number,
+    gz: number,
+    targetFloor: FloorLevel,
+    mode: BuildMode,
+    rotation: number,
+    isCreative: boolean
+  ): boolean {
+    const wc = tileToWorld(gx, gz);
+    if (mode === 'armor') {
+      const target = this.tiles.get(tileKey(gx, gz, 0));
+      if (!target || target.armored) return false;
+      target.armored = true;
+      target.maxHp = TILE_MAX_HP + TILE_ARMOR_BONUS_HP;
+      target.hp = target.maxHp;
+      return true;
+    }
+
+    if (mode === 'tile' || mode === 'triangleTile' || mode === 'elevatedTile') {
+      if (this.tiles.has(tileKey(gx, gz, targetFloor))) return false;
+      if (
+        (mode === 'tile' || mode === 'triangleTile') &&
+        wouldTileOverlapIsland(gx, gz, this.nav, this.islands)
+      ) {
+        return false;
+      }
+      const shape: TileShape = mode === 'triangleTile' ? 'triangle' : mode === 'elevatedTile' ? 'elevated' : 'square';
+      const created = this.makeTile(gx, gz, targetFloor, shape, this.tiles.size + 1);
+      this.tiles.set(tileKey(gx, gz, targetFloor), created);
+      if (this.tiles.size > this.maxTiles) this.maxTiles = this.tiles.size;
+      return true;
+    }
+
+    const st = mode as StationKind;
+    const meta = STATION_META[st];
+    const host = this.tiles.get(tileKey(gx, gz, targetFloor));
+    if (!host || host.station !== null) return false;
+
+    host.station = st;
+    host.stationState = 'idle';
+    host.stationProgress = 0;
+    host.stationTimer = 0;
+    host.stationCount = 0;
+    host.stationLoot = [];
+    host.stationRotation = st === 'sail' && rotation === 0 ? -Math.PI / 2 : normalizeBuildRotation(rotation);
+    host.stationToggle = st === 'sail';
+    host.stationBattery = isCreative && meta.needsPower ? 100 : 0;
+    host.stationLabel = isCreative && meta.needsPower ? 'batterySimple' : '';
+    host.stationWater = st === 'plotGrass' ? 60 : 0;
+    host.stationFuel = st === 'engine' || st === 'biofuelTank' ? 40 : 0;
+    if (st === 'storageSmall') host.chestSlots = Array(CONTAINER_CONFIG.CHEST_SMALL_SLOTS).fill(null);
+    else if (st === 'storageMedium') host.chestSlots = Array(CONTAINER_CONFIG.CHEST_MEDIUM_SLOTS).fill(null);
+    else if (st === 'locker') host.chestSlots = Array(CONTAINER_CONFIG.LOCKER_SLOTS).fill(null);
+    else host.chestSlots = [];
+
+    if (st === 'ziplinePost') {
+      const other = Array.from(this.tiles.values()).find(
+        (t) => t !== host && t.station === 'ziplinePost' && !t.stationLinkKey
+      );
+      if (other) {
+        const hk = tileKey(host.gx, host.gz, host.floor);
+        const ok = tileKey(other.gx, other.gz, other.floor);
+        host.stationLinkKey = ok;
+        other.stationLinkKey = hk;
+      }
+    }
+    return wc !== null;
+  }
+
+  private tryContributeBlueprint(
+    p: InternalPlayer,
+    bp: GhostBlueprint,
+    mode: 'all' | 'one' = 'all'
+  ): boolean {
+    // Atomic status check: prevent duplicate contribution on completed/cancelled blueprints
+    if (bp.status !== 'active' || !this.blueprints.has(bp.blueprintId)) return false;
+    if (p.diving) {
+      this.emitDenied(p, '水下无法向蓝图填入材料');
+      return false;
+    }
+    const wc = tileToWorld(bp.gridX, bp.gridY);
+    if (Math.hypot(wc.x - p.x, wc.z - p.z) > 3.6) {
+      this.emitDenied(p, '请靠近蓝图再填入材料', wc.x, wc.z);
+      return false;
+    }
+
+    // Re-validate legality before accepting more materials
+    const check = validateBuildPlacement(this.tiles, bp.gridX, bp.gridY, bp.itemId, bp.floor);
+    if (!check.ok) {
+      this.tryCancelBlueprint(p, bp, `蓝图位置已失效(${check.reason})，已全额返还材料`);
+      return false;
+    }
+
+    const batch = computeContributionBatch(p.inventory, bp, mode);
+    const entries = Object.entries(batch) as Array<[ItemId, number]>;
+    if (entries.length === 0) {
+      this.emitDenied(p, `缺少蓝图材料 · ${formatBlueprintProgressText(bp)}`, wc.x, wc.z);
+      return false;
+    }
+
+    // Atomic deduct & record (double-checks exact inventory counts)
+    for (const [itemId, qty] of entries) {
+      const need = Math.max(0, Math.floor((bp.required[itemId] ?? 0) - (bp.contributed[itemId] ?? 0)));
+      const owned = countItemInSlots(p.inventory, itemId);
+      const take = Math.min(qty, need, owned);
+      if (take <= 0) continue;
+      if (!consumeFromSlots(p.inventory, { [itemId]: take })) continue;
+      bp.contributed[itemId] = (bp.contributed[itemId] ?? 0) + take;
+    }
+
+    const prog = getBlueprintProgress(bp);
+    if (prog.complete) {
+      // Remove atomically BEFORE building so no concurrent action can double-complete or refund!
+      bp.status = 'completed';
+      this.blueprints.delete(bp.blueprintId);
+      const ok = this.materializeCompletedBuild(
+        p,
+        bp.gridX,
+        bp.gridY,
+        check.targetFloor,
+        bp.itemId,
+        bp.rotation,
+        DIFFICULTY_CONFIGS[this.difficulty].freeBuild
+      );
+      if (!ok) {
+        this.spawnRefundToPlayerOrDrop(bp.contributed, p, wc.x, wc.z);
+        this.emitEvent({
+          kind: 'blueprintCancel',
+          x: wc.x,
+          z: wc.z,
+          text: '建造位置被占用，已全额返还蓝图材料',
+          color: '#e0a96a',
+          playerId: p.id,
+        });
+        return false;
+      }
+      this.emitEvent({
+        kind: 'blueprintComplete',
+        x: wc.x,
+        z: wc.z,
+        text: `${this.getBlueprintDisplayName(bp.itemId)} 完工!`,
+        color: '#8ee8a4',
+        playerId: p.id,
+      });
+      return true;
+    }
+
+    this.emitEvent({
+      kind: 'blueprintContribute',
+      x: wc.x,
+      z: wc.z,
+      text: `已投入 · ${formatBlueprintProgressText(bp)}`,
+      color: '#7cd4ff',
+      playerId: p.id,
+    });
+    return true;
+  }
+
+  private tryCancelBlueprint(
+    p: InternalPlayer | null,
+    bp: GhostBlueprint,
+    customText?: string
+  ): boolean {
+    // Atomic claim: immediately mark cancelled and remove so concurrent cancels CANNOT double-refund!
+    if (bp.status !== 'active' || !this.blueprints.delete(bp.blueprintId)) return false;
+    bp.status = 'cancelled';
+
+    const wc = tileToWorld(bp.gridX, bp.gridY);
+    const hasRefund = Object.values(bp.contributed).some((v) => (v ?? 0) > 0);
+    if (hasRefund) {
+      this.spawnRefundToPlayerOrDrop(bp.contributed, p, wc.x, wc.z);
+    }
+    this.emitEvent({
+      kind: 'blueprintCancel',
+      x: wc.x,
+      z: wc.z,
+      text: customText ?? (hasRefund ? '已取消蓝图（全额返还已投材料）' : '已取消蓝图'),
+      color: '#d4ab6a',
+      playerId: p?.id,
+    });
+    return true;
+  }
+
   private tryBuildOrRepair(
     p: InternalPlayer,
     gx: number,
     gz: number,
     mode: BuildMode,
-    floor: FloorLevel = 0
+    floor: FloorLevel = 0,
+    rotation = 0,
+    forceBlueprint = false
   ): void {
     if (mode === 'none' || mode === 'demolish') return;
     if (p.diving) {
@@ -3405,7 +3833,7 @@ export class RaftSimulation {
     const wc = tileToWorld(gx, gz);
 
     // Repair damaged tile in tile mode
-    if (mode === 'tile') {
+    if (mode === 'tile' && !forceBlueprint) {
       const existing = this.tiles.get(tileKey(gx, gz, 0));
       if (existing && existing.hp < existing.maxHp) {
         if (!isCreative && !canAffordSlots(p.inventory, COSTS.repair)) {
@@ -3444,17 +3872,20 @@ export class RaftSimulation {
       return;
     }
 
+    if (this.hasConflictingBlueprint(gx, gz, check.targetFloor, mode)) {
+      this.emitDenied(p, '该格已有规划蓝图，靠近按 E 填入材料或用 X 取消', wc.x, wc.z);
+      return;
+    }
+
     if (mode === 'armor') {
       const target = this.tiles.get(tileKey(gx, gz, 0));
       if (!target) return;
-      if (!isCreative && !canAffordSlots(p.inventory, COSTS.armor)) {
-        this.emitDenied(p, `材料不足，还缺 ${formatDeficitsShort(computeCostDeficits(p.inventory, COSTS.armor))}`);
+      if (forceBlueprint || (!isCreative && !canAffordSlots(p.inventory, COSTS.armor))) {
+        this.createBlueprint(p, gx, gz, 0, mode, COSTS.armor, rotation);
         return;
       }
       if (!isCreative) consumeFromSlots(p.inventory, COSTS.armor);
-      target.armored = true;
-      target.maxHp = TILE_MAX_HP + TILE_ARMOR_BONUS_HP;
-      target.hp = target.maxHp;
+      this.materializeCompletedBuild(p, gx, gz, 0, mode, rotation, isCreative);
       this.emitEvent({ kind: 'build', x: wc.x, z: wc.z, text: '已加固防鲨镶边!', color: '#c4d4e0', playerId: p.id });
       return;
     }
@@ -3469,15 +3900,12 @@ export class RaftSimulation {
       }
       const costKey = mode === 'triangleTile' ? 'triangleTile' : mode === 'elevatedTile' ? 'elevatedTile' : 'tile';
       const cost = COSTS[costKey];
-      if (!isCreative && !canAffordSlots(p.inventory, cost)) {
-        this.emitDenied(p, `材料不足，还缺 ${formatDeficitsShort(computeCostDeficits(p.inventory, cost))}`);
+      if (forceBlueprint || (!isCreative && !canAffordSlots(p.inventory, cost))) {
+        this.createBlueprint(p, gx, gz, check.targetFloor, mode, cost, rotation);
         return;
       }
       if (!isCreative) consumeFromSlots(p.inventory, cost);
-      const shape: TileShape = mode === 'triangleTile' ? 'triangle' : mode === 'elevatedTile' ? 'elevated' : 'square';
-      const created = this.makeTile(gx, gz, check.targetFloor, shape, this.tiles.size + 1);
-      this.tiles.set(tileKey(gx, gz, check.targetFloor), created);
-      if (this.tiles.size > this.maxTiles) this.maxTiles = this.tiles.size;
+      this.materializeCompletedBuild(p, gx, gz, check.targetFloor, mode, rotation, isCreative);
       this.emitEvent({
         kind: 'build',
         x: wc.x,
@@ -3489,7 +3917,7 @@ export class RaftSimulation {
       return;
     }
 
-    // Station build
+    // Station build (supports Ghost Blueprint when materials are insufficient!)
     const st = mode as StationKind;
     const meta = STATION_META[st];
     if (!isCreative && !isBlueprintUnlocked(meta.blueprint, this.researched, this.unlockedBlueprints)) {
@@ -3497,42 +3925,14 @@ export class RaftSimulation {
       return;
     }
     const cost = COSTS[st];
-    if (!isCreative && !canAffordSlots(p.inventory, cost)) {
-      this.emitDenied(p, `材料不足，还缺 ${formatDeficitsShort(computeCostDeficits(p.inventory, cost))}`);
-      return;
-    }
     const host = this.tiles.get(tileKey(gx, gz, check.targetFloor));
     if (!host) return;
-    if (!isCreative) consumeFromSlots(p.inventory, cost);
-
-    host.station = st;
-    host.stationState = 'idle';
-    host.stationProgress = 0;
-    host.stationTimer = 0;
-    host.stationCount = 0;
-    host.stationLoot = [];
-    host.stationToggle = st === 'sail';
-    host.stationBattery = isCreative && meta.needsPower ? 100 : 0;
-    host.stationLabel = isCreative && meta.needsPower ? 'batterySimple' : '';
-    host.stationWater = st === 'plotGrass' ? 60 : 0;
-    host.stationFuel = st === 'engine' || st === 'biofuelTank' ? 40 : 0;
-    if (st === 'storageSmall') host.chestSlots = Array(CONTAINER_CONFIG.CHEST_SMALL_SLOTS).fill(null);
-    else if (st === 'storageMedium') host.chestSlots = Array(CONTAINER_CONFIG.CHEST_MEDIUM_SLOTS).fill(null);
-    else if (st === 'locker') host.chestSlots = Array(CONTAINER_CONFIG.LOCKER_SLOTS).fill(null);
-    else host.chestSlots = [];
-
-    // Auto-link zipline posts if another unlinked post exists
-    if (st === 'ziplinePost') {
-      const other = Array.from(this.tiles.values()).find(
-        (t) => t !== host && t.station === 'ziplinePost' && !t.stationLinkKey
-      );
-      if (other) {
-        const hk = tileKey(host.gx, host.gz, host.floor);
-        const ok = tileKey(other.gx, other.gz, other.floor);
-        host.stationLinkKey = ok;
-        other.stationLinkKey = hk;
-      }
+    if (forceBlueprint || (!isCreative && !canAffordSlots(p.inventory, cost))) {
+      this.createBlueprint(p, gx, gz, check.targetFloor, mode, cost, rotation);
+      return;
     }
+    if (!isCreative) consumeFromSlots(p.inventory, cost);
+    this.materializeCompletedBuild(p, gx, gz, check.targetFloor, mode, rotation, isCreative);
 
     this.emitEvent({
       kind: 'build',
@@ -4061,7 +4461,21 @@ export class RaftSimulation {
       return;
     }
 
-    // 5. Interact with nearest raft station
+    // 5. Interact with nearest Ghost Blueprint OR raft station (fair distance competition!)
+    let bestBp: GhostBlueprint | null = null;
+    let bestBpD = 2.9;
+    if (!p.diving) {
+      for (const bp of this.blueprints.values()) {
+        if (bp.status !== 'active') continue;
+        const bwc = tileToWorld(bp.gridX, bp.gridY);
+        const bd = Math.hypot(bwc.x - p.x, bwc.z - p.z);
+        if (bd < bestBpD) {
+          bestBpD = bd;
+          bestBp = bp;
+        }
+      }
+    }
+
     let bestTile: TileState | null = null;
     let bestD = 2.6;
     for (const t of this.tiles.values()) {
@@ -4072,6 +4486,11 @@ export class RaftSimulation {
         bestD = d;
         bestTile = t;
       }
+    }
+
+    if (bestBp && (!bestTile || bestBpD <= bestD + 0.05)) {
+      this.tryContributeBlueprint(p, bestBp, 'all');
+      return;
     }
     if (!bestTile || !bestTile.station) return;
     const key = tileKey(bestTile.gx, bestTile.gz, bestTile.floor);
@@ -4138,6 +4557,7 @@ export class RaftSimulation {
         sharkBaits: this.sharkBaits,
         projectiles: this.projectiles,
         enemies: this.enemies,
+        blueprints: this.blueprints,
         islandPlayerIds,
       });
       for (const pl of this.players.values()) {
@@ -4579,15 +4999,7 @@ export class RaftSimulation {
           if (s.staggerHits >= interruptNeed) {
             s.staggerHits = 0;
             const wasPlayerTarget = Boolean(s.targetPlayerId);
-            s.targetTileKey = null;
-            s.targetPlayerId = null;
-            s.biteResolved = true;
-            s.windupProgress = 0;
-            s.phase = 'retreat';
-            s.phaseTimer = SHARK_CONFIG.RETREAT_DURATION;
-            s.biteCooldown = wasPlayerTarget
-              ? randRange(SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MIN, SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MAX)
-              : randRange(SHARK_CONFIG.BITE_COOLDOWN_MIN, SHARK_CONFIG.BITE_COOLDOWN_MAX);
+            this.enterSharkRetreat(s, wasPlayerTarget, s.retreatDirX, s.retreatDirZ);
             this.emitEvent({
               kind: 'sharkHit',
               x: s.x,
@@ -4619,37 +5031,73 @@ export class RaftSimulation {
 
   private updateSharkLobby(dt: number): void {
     const s = this.shark;
+    const orbit = computeRaftOrbitParams(this.tiles.values());
+    const r = Math.max(7.8, orbit.outerR + 3.6);
     s.orbitAngle += dt * 0.45 * s.orbitDir;
-    s.x = Math.cos(s.orbitAngle) * 7.8;
-    s.z = Math.sin(s.orbitAngle) * 7.8;
-    s.angle = s.orbitAngle + (s.orbitDir > 0 ? Math.PI * 0.5 : -Math.PI * 0.5);
-  }
-
-  private keepSharkOutOfIslands(s: SharkState): void {
-    const wp = localToOceanWorld(s.x, s.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
-    for (let i = 0; i < this.islands.length; i++) {
-      const col = getIslandCollider(this.islands[i]);
-      if (!col.active) continue;
-      const dx = wp.wx - col.wx;
-      const dz = wp.wz - col.wz;
-      const lim = Math.max(col.coreRadius, col.visualRadius) + 1.25;
-      if (dx * dx + dz * dz < lim * lim) {
-        const d = Math.hypot(dx, dz) || 1;
-        const outWx = col.wx + (dx / d) * (lim + 0.15);
-        const outWz = col.wz + (dz / d) * (lim + 0.15);
-        const loc = oceanWorldToLocal(outWx, outWz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
-        s.x = loc.lx;
-        s.z = loc.lz;
-      }
+    const tx = orbit.cx + Math.cos(s.orbitAngle) * r;
+    const tz = orbit.cz + Math.sin(s.orbitAngle) * r;
+    const steered = steerSharkToward({
+      x: s.x,
+      z: s.z,
+      angle: s.angle,
+      targetX: tx,
+      targetZ: tz,
+      speed: 4.0,
+      dt,
+      preferDir: s.orbitDir,
+      tiles: this.tiles.values(),
+      islands: this.islands,
+      nav: this.nav,
+    });
+    s.x = steered.x;
+    s.z = steered.z;
+    s.angle = steered.angle;
+    if (steered.pushed) {
+      s.orbitAngle = Math.atan2(s.z - orbit.cz, s.x - orbit.cx);
     }
   }
 
-  private enterSharkRetreat(s: SharkState, wasPlayerTarget: boolean): void {
+  private keepSharkOutOfNoSwimZones(s: SharkState): { pushed: boolean; hitRaft: boolean; hitIsland: boolean } {
+    const proj = projectSharkOutOfNoSwimZones(s.x, s.z, this.tiles.values(), this.islands, this.nav);
+    s.x = proj.x;
+    s.z = proj.z;
+    if (proj.pushed) {
+      const orbit = computeRaftOrbitParams(this.tiles.values());
+      s.orbitAngle = Math.atan2(s.z - orbit.cz, s.x - orbit.cx);
+    }
+    return proj;
+  }
+
+  private enterSharkRetreat(s: SharkState, wasPlayerTarget: boolean, awayX?: number, awayZ?: number): void {
+    let rx = awayX ?? 0;
+    let rz = awayZ ?? 0;
+    if (Math.hypot(rx, rz) < 1e-4) {
+      if (s.retreatDirX !== undefined && s.retreatDirZ !== undefined && Math.hypot(s.retreatDirX, s.retreatDirZ) > 1e-4) {
+        rx = s.retreatDirX;
+        rz = s.retreatDirZ;
+      } else {
+        const orbit = computeRaftOrbitParams(this.tiles.values());
+        const dx = s.x - orbit.cx;
+        const dz = s.z - orbit.cz;
+        const d = Math.hypot(dx, dz) || 1;
+        rx = dx / d;
+        rz = dz / d;
+      }
+    } else {
+      const rl = Math.hypot(rx, rz);
+      rx /= rl;
+      rz /= rl;
+    }
+
     s.phase = 'retreat';
     s.phaseTimer = SHARK_CONFIG.RETREAT_DURATION;
     s.biteCooldown = wasPlayerTarget
       ? randRange(SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MIN, SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MAX)
       : randRange(SHARK_CONFIG.BITE_COOLDOWN_MIN, SHARK_CONFIG.BITE_COOLDOWN_MAX);
+    s.retreatDirX = rx;
+    s.retreatDirZ = rz;
+    s.attackAnchorX = undefined;
+    s.attackAnchorZ = undefined;
     s.targetTileKey = null;
     s.targetPlayerId = null;
     s.windupProgress = 0;
@@ -4658,8 +5106,8 @@ export class RaftSimulation {
   }
 
   /**
-   * Explicit Raft-like Shark State Machine:
-   * PATROL -> APPROACH -> TELEGRAPH -> BITE (strict single settlement) -> RETREAT -> COOLDOWN -> PATROL
+   * Explicit Raft-like Shark State Machine with Unified Raft/Island No-Swim Zone Enforcement:
+   * PATROL -> APPROACH (to exterior Attack Anchor!) -> TELEGRAPH -> BITE (single hit) -> RETREAT (outward!) -> COOLDOWN -> PATROL
    */
   private updateShark(s: SharkState, dt: number): void {
     const diff = DIFFICULTY_CONFIGS[this.difficulty];
@@ -4676,22 +5124,39 @@ export class RaftSimulation {
       return;
     }
 
-    // Shark bait overrides aggression for 60s
+    const orbit = computeRaftOrbitParams(this.tiles.values());
+
+    // Always ensure shark starts each step strictly outside raft hull & island core
+    const preEv = evaluateSharkNoSwim(s.x, s.z, this.tiles.values(), this.islands, this.nav, 0, 0);
+    if (preEv.insideRaft || preEv.insideIsland) {
+      this.keepSharkOutOfNoSwimZones(s);
+    }
+
+    // Shark bait overrides aggression for 60s (steers around raft & islands!)
     if (this.sharkBaits.length > 0) {
       const bait = this.sharkBaits[0];
-      const dx = bait.x - s.x;
-      const dz = bait.z - s.z;
-      const d = Math.hypot(dx, dz) || 1;
       s.phase = 'bait';
       s.targetTileKey = null;
       s.targetPlayerId = null;
+      s.attackAnchorX = undefined;
+      s.attackAnchorZ = undefined;
       s.aggroSuppressed = true;
-      if (d > 1.0) {
-        s.x += (dx / d) * 4.5 * dt;
-        s.z += (dz / d) * 4.5 * dt;
-      }
-      s.angle = Math.atan2(dz, dx);
-      this.keepSharkOutOfIslands(s);
+      const steered = steerSharkToward({
+        x: s.x,
+        z: s.z,
+        angle: s.angle,
+        targetX: bait.x,
+        targetZ: bait.z,
+        speed: 4.5,
+        dt,
+        preferDir: s.orbitDir,
+        tiles: this.tiles.values(),
+        islands: this.islands,
+        nav: this.nav,
+      });
+      s.x = steered.x;
+      s.z = steered.z;
+      s.angle = steered.angle;
       return;
     }
     if (s.phase === 'bait') {
@@ -4704,23 +5169,37 @@ export class RaftSimulation {
       s.phase = 'patrol';
       s.aggroSuppressed = true;
       s.orbitAngle += dt * 0.4 * s.orbitDir;
-      const r = this.getRaftOuterRadius() + 3.5;
-      s.x = Math.cos(s.orbitAngle) * r;
-      s.z = Math.sin(s.orbitAngle) * r;
-      s.angle = s.orbitAngle + (s.orbitDir > 0 ? Math.PI * 0.5 : -Math.PI * 0.5);
-      this.keepSharkOutOfIslands(s);
+      const r = orbit.outerR + 3.6;
+      const tx = orbit.cx + Math.cos(s.orbitAngle) * r;
+      const tz = orbit.cz + Math.sin(s.orbitAngle) * r;
+      const steered = steerSharkToward({
+        x: s.x,
+        z: s.z,
+        angle: s.angle,
+        targetX: tx,
+        targetZ: tz,
+        speed: 4.2,
+        dt,
+        preferDir: s.orbitDir,
+        tiles: this.tiles.values(),
+        islands: this.islands,
+        nav: this.nav,
+      });
+      s.x = steered.x;
+      s.z = steered.z;
+      s.angle = steered.angle;
+      if (steered.pushed) {
+        s.orbitAngle = Math.atan2(s.z - orbit.cz, s.x - orbit.cx);
+      }
       return;
     }
 
-    // Evaluate aggro suppression rules:
-    // - If all active players are ashore / far from raft (> 18m), suppress unattended raft biting
-    // - If raft is anchored or docked near an island, slow down bite cooldown tick rate
     const activePlayers = Array.from(this.players.values()).filter((p) => !p.downed);
-    const raftOuterR = this.getRaftOuterRadius();
+    const raftOuterR = orbit.outerR;
     const allPlayersAwayFromRaft =
       activePlayers.length > 0 &&
       activePlayers.every(
-        (p) => !this.getTileAtWorld(p.x, p.z, p.floor) && (Boolean(this.getDryIslandUnder(p.x, p.z)) || Math.hypot(p.x, p.z) > raftOuterR + 14)
+        (p) => !this.getTileAtWorld(p.x, p.z, p.floor) && (Boolean(this.getDryIslandUnder(p.x, p.z)) || Math.hypot(p.x - orbit.cx, p.z - orbit.cz) > raftOuterR + 14)
       );
     const nearIslandOrAnchored =
       this.nav.anchored || this.nearestIslandClearance < SHARK_CONFIG.ISLAND_SAFE_DIST;
@@ -4731,9 +5210,9 @@ export class RaftSimulation {
       let bestD = Infinity;
       for (const p of activePlayers) {
         if (!p.inWater || this.debugFlags.godMode) continue;
-        if (Math.hypot(p.x, p.z) > raftOuterR + SHARK_CONFIG.PLAYER_AGGRO_MAX_DIST) continue;
+        if (Math.hypot(p.x - orbit.cx, p.z - orbit.cz) > raftOuterR + SHARK_CONFIG.PLAYER_AGGRO_MAX_DIST) continue;
         const wp = localToOceanWorld(p.x, p.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
-        if (isPointInsideIslandCore(wp.wx, wp.wz, this.islands, 0.8)) continue;
+        if (isPointInsideIslandCore(wp.wx, wp.wz, this.islands, 1.0)) continue;
         const d = Math.hypot(p.x - s.x, p.z - s.z);
         if (d < bestD) {
           bestD = d;
@@ -4743,21 +5222,50 @@ export class RaftSimulation {
       return best;
     };
 
-    // 1. RETREAT: actively swim away from raft/player after bite or spear interrupt
+    // 1. RETREAT: actively swim outward away from raft/player using obstacle-avoiding steering
     if (s.phase === 'retreat') {
       s.phaseTimer -= dt;
-      s.x -= Math.cos(s.angle) * SHARK_CONFIG.RETREAT_SPEED * dt;
-      s.z -= Math.sin(s.angle) * SHARK_CONFIG.RETREAT_SPEED * dt;
-      this.keepSharkOutOfIslands(s);
+      let rx = s.retreatDirX ?? 0;
+      let rz = s.retreatDirZ ?? 0;
+      if (Math.hypot(rx, rz) < 1e-4) {
+        const dx = s.x - orbit.cx;
+        const dz = s.z - orbit.cz;
+        const d = Math.hypot(dx, dz) || 1;
+        rx = dx / d;
+        rz = dz / d;
+        s.retreatDirX = rx;
+        s.retreatDirZ = rz;
+      }
+      const steered = steerSharkToward({
+        x: s.x,
+        z: s.z,
+        angle: s.angle,
+        targetX: s.x + rx * 10,
+        targetZ: s.z + rz * 10,
+        speed: SHARK_CONFIG.RETREAT_SPEED,
+        dt,
+        preferDir: s.orbitDir,
+        tiles: this.tiles.values(),
+        islands: this.islands,
+        nav: this.nav,
+      });
+      s.x = steered.x;
+      s.z = steered.z;
+      s.angle = steered.angle;
+      if (steered.blocked) {
+        s.orbitDir = s.orbitDir === 1 ? -1 : 1;
+      }
       if (s.phaseTimer <= 0) {
-        s.orbitAngle = Math.atan2(s.z, s.x);
+        s.orbitAngle = Math.atan2(s.z - orbit.cz, s.x - orbit.cx);
+        s.retreatDirX = undefined;
+        s.retreatDirZ = undefined;
         s.phase = 'cooldown';
         s.phaseTimer = Math.max(1, s.biteCooldown);
       }
       return;
     }
 
-    // 2. COOLDOWN / PATROL: orbit smoothly while ticking independent biteCooldown
+    // 2. COOLDOWN / PATROL: steer cleanly around raft hull & islands while ticking biteCooldown
     if (s.phase === 'cooldown' || s.phase === 'patrol') {
       const cdRate = allPlayersAwayFromRaft
         ? 0
@@ -4773,24 +5281,42 @@ export class RaftSimulation {
         s.phase = 'patrol';
       }
 
-      const r = raftOuterR + 3.4;
+      const r = raftOuterR + 3.5;
       s.orbitAngle += dt * 0.44 * s.orbitDir;
-      const targetOx = Math.cos(s.orbitAngle) * r;
-      const targetOz = Math.sin(s.orbitAngle) * r;
-      const orbitBlend = Math.min(1, dt * 3.5);
-      s.x += (targetOx - s.x) * orbitBlend;
-      s.z += (targetOz - s.z) * orbitBlend;
-      s.angle = s.orbitAngle + (s.orbitDir > 0 ? Math.PI * 0.5 : -Math.PI * 0.5);
-      this.keepSharkOutOfIslands(s);
+      const targetOx = orbit.cx + Math.cos(s.orbitAngle) * r;
+      const targetOz = orbit.cz + Math.sin(s.orbitAngle) * r;
+      const steered = steerSharkToward({
+        x: s.x,
+        z: s.z,
+        angle: s.angle,
+        targetX: targetOx,
+        targetZ: targetOz,
+        speed: Math.max(3.8, r * 0.46),
+        dt,
+        preferDir: s.orbitDir,
+        tiles: this.tiles.values(),
+        islands: this.islands,
+        nav: this.nav,
+      });
+      s.x = steered.x;
+      s.z = steered.z;
+      s.angle = steered.angle;
+      if (steered.blocked || steered.hitIsland) {
+        // Flip orbit direction smoothly when blocked by a shoreline so shark patrols the open arc!
+        s.orbitAngle = Math.atan2(s.z - orbit.cz, s.x - orbit.cx);
+        if (steered.hitIsland) {
+          s.orbitDir = s.orbitDir === 1 ? -1 : 1;
+        }
+      }
 
-      // Only initiate player chase when not in active post-bite retreat cooldown (< player cooldown window)
       const swimmer = findValidSwimmer();
       if (swimmer && s.biteCooldown <= Math.max(0, SHARK_CONFIG.BITE_COOLDOWN_MIN - 6)) {
-        // If shark just bit a player, wait full player cooldown (biteCooldown <= 0 when triggered by player bite)
         const playerReady = s.phase === 'patrol' || s.biteCooldown <= 0;
         if (playerReady) {
           s.targetPlayerId = swimmer.id;
           s.targetTileKey = null;
+          s.attackAnchorX = undefined;
+          s.attackAnchorZ = undefined;
           s.biteResolved = false;
           s.staggerHits = 0;
           s.phase = 'approach';
@@ -4798,18 +5324,32 @@ export class RaftSimulation {
         }
       }
 
-      // Raft attack strictly gated by independent biteCooldown <= 0 & non-suppressed aggro
+      // Pick an exposed edge tile that has a VALID exterior Attack Anchor clear of islands!
       if (s.biteCooldown <= 0 && !allPlayersAwayFromRaft) {
         const edges = this.getExposedEdgeTiles();
-        if (edges.length > 0) {
-          const t = edges[Math.floor(Math.random() * edges.length)];
-          s.targetTileKey = tileKey(t.gx, t.gz, 0);
+        const anchoredCandidates = edges
+          .map((t) => ({
+            tile: t,
+            anchor: computeSharkAttackAnchor(t, this.tiles, this.islands, this.nav, s.x, s.z),
+          }))
+          .filter((c): c is { tile: TileState; anchor: NonNullable<typeof c.anchor> } => c.anchor !== null);
+        if (anchoredCandidates.length > 0) {
+          // Prefer closer exposed edges so shark doesn't unnecessarily cross the entire raft width
+          anchoredCandidates.sort(
+            (a, b) => Math.hypot(a.anchor.x - s.x, a.anchor.z - s.z) - Math.hypot(b.anchor.x - s.x, b.anchor.z - s.z)
+          );
+          const pickPool = anchoredCandidates.slice(0, Math.min(3, anchoredCandidates.length));
+          const picked = pickPool[Math.floor(Math.random() * pickPool.length)];
+          s.targetTileKey = picked.anchor.tileKey;
+          s.attackAnchorX = picked.anchor.x;
+          s.attackAnchorZ = picked.anchor.z;
+          s.retreatDirX = picked.anchor.nx;
+          s.retreatDirZ = picked.anchor.nz;
           s.targetPlayerId = null;
           s.biteResolved = false;
           s.staggerHits = 0;
           s.phase = 'approach';
         } else {
-          // All outer foundations armored: reset a brief patrol check cooldown
           s.biteCooldown = 14;
           s.phaseTimer = 14;
         }
@@ -4817,10 +5357,13 @@ export class RaftSimulation {
       return;
     }
 
-    // 3. APPROACH: swim toward validated target tile or swimming player
+    // 3. APPROACH: steer around raft & islands to exterior ATTACK ANCHOR (never straight through hull!)
     if (s.phase === 'approach') {
       let tx = 0;
       let tz = 0;
+      let faceAngle = s.angle;
+      let stopDist = 0.55;
+
       if (s.targetPlayerId) {
         const tp = this.players.get(s.targetPlayerId);
         const wp = tp ? localToOceanWorld(tp.x, tp.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading) : null;
@@ -4829,8 +5372,8 @@ export class RaftSimulation {
           !tp.inWater ||
           tp.downed ||
           this.debugFlags.godMode ||
-          Math.hypot(tp.x, tp.z) > raftOuterR + SHARK_CONFIG.PLAYER_AGGRO_MAX_DIST ||
-          (wp && isPointInsideIslandCore(wp.wx, wp.wz, this.islands, 0.8))
+          Math.hypot(tp.x - orbit.cx, tp.z - orbit.cz) > raftOuterR + SHARK_CONFIG.PLAYER_AGGRO_MAX_DIST ||
+          (wp && isPointInsideIslandCore(wp.wx, wp.wz, this.islands, 1.0))
         ) {
           s.targetPlayerId = null;
           s.phase = 'patrol';
@@ -4839,9 +5382,13 @@ export class RaftSimulation {
         }
         tx = tp.x;
         tz = tp.z;
+        faceAngle = Math.atan2(tz - s.z, tx - s.x);
+        stopDist = 1.65;
       } else if (s.targetTileKey) {
         if (allPlayersAwayFromRaft) {
           s.targetTileKey = null;
+          s.attackAnchorX = undefined;
+          s.attackAnchorZ = undefined;
           s.phase = 'patrol';
           s.biteCooldown = Math.max(s.biteCooldown, 10);
           return;
@@ -4849,27 +5396,59 @@ export class RaftSimulation {
         const t = this.tiles.get(s.targetTileKey);
         if (!t || isTileSharkProof(t)) {
           s.targetTileKey = null;
+          s.attackAnchorX = undefined;
+          s.attackAnchorZ = undefined;
           s.phase = 'patrol';
           s.biteCooldown = Math.max(s.biteCooldown, 10);
           return;
         }
-        const wc = tileToWorld(t.gx, t.gz);
-        tx = wc.x;
-        tz = wc.z;
+        const anchor = computeSharkAttackAnchor(t, this.tiles, this.islands, this.nav, s.x, s.z);
+        if (!anchor) {
+          s.targetTileKey = null;
+          s.attackAnchorX = undefined;
+          s.attackAnchorZ = undefined;
+          s.phase = 'patrol';
+          s.biteCooldown = Math.max(s.biteCooldown, 8);
+          return;
+        }
+        tx = anchor.x;
+        tz = anchor.z;
+        s.attackAnchorX = anchor.x;
+        s.attackAnchorZ = anchor.z;
+        s.retreatDirX = anchor.nx;
+        s.retreatDirZ = anchor.nz;
+        faceAngle = anchor.faceAngle;
+        stopDist = 0.58;
       } else {
         s.phase = 'patrol';
         return;
       }
 
-      const dx = tx - s.x;
-      const dz = tz - s.z;
-      const d = Math.hypot(dx, dz) || 1;
-      s.angle = Math.atan2(dz, dx);
-      if (d > 1.85) {
-        s.x += (dx / d) * SHARK_CONFIG.APPROACH_SPEED * dt;
-        s.z += (dz / d) * SHARK_CONFIG.APPROACH_SPEED * dt;
-        this.keepSharkOutOfIslands(s);
+      const d = Math.hypot(tx - s.x, tz - s.z);
+      if (d > stopDist) {
+        const steered = steerSharkToward({
+          x: s.x,
+          z: s.z,
+          angle: s.angle,
+          targetX: tx,
+          targetZ: tz,
+          speed: SHARK_CONFIG.APPROACH_SPEED,
+          dt,
+          preferDir: s.orbitDir,
+          tiles: this.tiles.values(),
+          islands: this.islands,
+          nav: this.nav,
+        });
+        s.x = steered.x;
+        s.z = steered.z;
+        s.angle = steered.angle;
       } else {
+        if (!s.targetPlayerId && s.attackAnchorX !== undefined && s.attackAnchorZ !== undefined) {
+          s.x = s.attackAnchorX;
+          s.z = s.attackAnchorZ;
+          this.keepSharkOutOfNoSwimZones(s);
+        }
+        s.angle = faceAngle;
         s.phase = 'telegraph';
         s.windupProgress = 0;
         s.staggerHits = 0;
@@ -4885,9 +5464,8 @@ export class RaftSimulation {
       return;
     }
 
-    // 4. TELEGRAPH: explicit windup window (interruptible by spear!)
+    // 4. TELEGRAPH: hold strictly outside Attack Anchor (interruptible by spear!)
     if (s.phase === 'telegraph') {
-      // Re-validate target during telegraph
       if (s.targetPlayerId) {
         const tp = this.players.get(s.targetPlayerId);
         if (!tp || !tp.inWater || tp.downed || Math.hypot(tp.x - s.x, tp.z - s.z) > 4.2) {
@@ -4902,11 +5480,14 @@ export class RaftSimulation {
         const t = this.tiles.get(s.targetTileKey);
         if (!t || isTileSharkProof(t)) {
           s.targetTileKey = null;
+          s.attackAnchorX = undefined;
+          s.attackAnchorZ = undefined;
           s.phase = 'patrol';
           s.windupProgress = 0;
           s.biteCooldown = Math.max(s.biteCooldown, 12);
           return;
         }
+        this.keepSharkOutOfNoSwimZones(s);
       }
 
       s.windupProgress = Math.min(1, s.windupProgress + dt / SHARK_CONFIG.TELEGRAPH_DURATION);
@@ -4919,7 +5500,7 @@ export class RaftSimulation {
       return;
     }
 
-    // 5. BITE: strict single-settlement strike -> mandatory RETREAT + independent COOLDOWN
+    // 5. BITE: strict single-settlement strike from exterior Attack Anchor -> outward RETREAT
     if (s.phase === 'bite') {
       if (!s.biteResolved) {
         s.biteResolved = true;
@@ -4950,6 +5531,7 @@ export class RaftSimulation {
             const wc = tileToWorld(t.gx, t.gz);
             this.emitEvent({ kind: 'bite', x: wc.x, z: wc.z, text: '鲨鱼啃咬!', color: '#e07a68' });
             if (t.hp <= 0) {
+              this.refundOrphanBlueprintsOnTile(t.gx, t.gz, t.floor, null);
               this.tiles.delete(s.targetTileKey);
               this.emitEvent({ kind: 'break', x: wc.x, z: wc.z, text: '地基被咬碎!' });
             }
@@ -4957,10 +5539,11 @@ export class RaftSimulation {
         }
       }
 
+      this.keepSharkOutOfNoSwimZones(s);
       s.biteTimer -= dt;
       if (s.biteTimer <= 0) {
         const wasPlayer = Boolean(s.targetPlayerId);
-        this.enterSharkRetreat(s, wasPlayer);
+        this.enterSharkRetreat(s, wasPlayer, s.retreatDirX, s.retreatDirZ);
       }
     }
   }
@@ -5259,6 +5842,7 @@ export class RaftSimulation {
 
   invalidateDeltaCache(): void {
     this.lastTileSigs.clear();
+    this.lastBlueprintsSig = '';
     this.lastIslandsSig = '';
     this.lastMetaSig = '';
     this.lastStatsSig = '';
@@ -5339,7 +5923,21 @@ export class RaftSimulation {
       }
     }
 
-    // 2. Check visible islands dirty signature
+    // 2. Check active blueprints dirty signature
+    const bpList = Array.from(this.blueprints.values());
+    let bpSig = `${bpList.length}|`;
+    for (let i = 0; i < bpList.length; i++) {
+      const bp = bpList[i];
+      const cSig = Object.entries(bp.contributed)
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([k, v]) => `${k}:${v}`)
+        .join(',');
+      bpSig += `${bp.blueprintId}:${bp.gridX},${bp.gridY}@${bp.floor}:${bp.itemId}:${bp.rotation.toFixed(2)}:${cSig};`;
+    }
+    const blueprintsDirty = forcePeriodicSync || bpSig !== this.lastBlueprintsSig;
+    if (blueprintsDirty) this.lastBlueprintsSig = bpSig;
+
+    // 3. Check visible islands dirty signature
     const visibleIslands = this.getVisibleIslands();
     let islSig = `${visibleIslands.length}|`;
     for (const isl of visibleIslands) {
@@ -5602,6 +6200,13 @@ export class RaftSimulation {
       if (removedTileKeys.length > 0) delta.removedTileKeys = removedTileKeys;
     }
 
+    if (blueprintsDirty) {
+      delta.blueprints = bpList.map((bp) => ({
+        ...bp,
+        required: { ...bp.required },
+        contributed: { ...bp.contributed },
+      }));
+    }
     if (islandsDirty) delta.islands = visibleIslands;
     if (metaDirty) {
       delta.researched = Array.from(this.researched);
@@ -5720,6 +6325,11 @@ export class RaftSimulation {
       researched: Array.from(this.researched),
       unlockedBlueprints: Array.from(this.unlockedBlueprints),
       tiles: Array.from(this.tiles.values()),
+      blueprints: Array.from(this.blueprints.values()).map((bp) => ({
+        ...bp,
+        required: { ...bp.required },
+        contributed: { ...bp.contributed },
+      })),
       debris: this.debris,
       players,
       shark: this.shark,

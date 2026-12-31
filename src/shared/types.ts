@@ -615,6 +615,22 @@ export interface PlayerState {
   surface?: SurfaceZone;
 }
 
+export type BlueprintStatus = 'active' | 'completed' | 'cancelled';
+
+export interface GhostBlueprint {
+  blueprintId: string;
+  itemId: BuildMode;
+  gridX: number;
+  gridY: number; // corresponds to raft tile gz
+  floor: FloorLevel;
+  rotation: number; // radians (0, π/2, π, 3π/2)
+  required: ResourceCost;
+  contributed: ResourceCost;
+  status: BlueprintStatus;
+  createdBy: string;
+  createdAt: number;
+}
+
 export interface SharkState {
   id?: number;
   phase: SharkPhase;
@@ -628,6 +644,10 @@ export interface SharkState {
   maxHp: number;
   targetTileKey: string | null;
   targetPlayerId: string | null;
+  attackAnchorX?: number;
+  attackAnchorZ?: number;
+  retreatDirX?: number;
+  retreatDirZ?: number;
   phaseTimer: number;
   biteCooldown: number;
   biteResolved: boolean;
@@ -836,6 +856,10 @@ export interface GameEvent {
     | 'build'
     | 'repair'
     | 'demolish'
+    | 'blueprintPlace'
+    | 'blueprintContribute'
+    | 'blueprintComplete'
+    | 'blueprintCancel'
     | 'actionDenied'
     | 'break'
     | 'windup'
@@ -1023,6 +1047,7 @@ export interface StateDelta {
   tiles?: TileState[];
   tilePatches?: TileState[];
   removedTileKeys?: string[];
+  blueprints?: GhostBlueprint[];
   islands?: IslandEntity[];
   researched?: ResearchMaterial[];
   unlockedBlueprints?: BlueprintId[];
@@ -1045,6 +1070,7 @@ export interface GameSnapshot {
   researched: ResearchMaterial[];
   unlockedBlueprints: BlueprintId[];
   tiles: TileState[];
+  blueprints: GhostBlueprint[];
   debris: DebrisItem[];
   players: PlayerState[];
   shark: SharkState;
@@ -1085,6 +1111,7 @@ export interface SaveFilePayload {
   researched: ResearchMaterial[];
   unlockedBlueprints: BlueprintId[];
   tiles: TileState[];
+  blueprints?: GhostBlueprint[];
   nav: NavigationState;
   clock: WorldClockState;
   trading: TradingState;
@@ -1133,6 +1160,9 @@ export type ClientActionType =
   | 'selectCookingRecipe'
   | 'addCookInput'
   | 'build'
+  | 'placeBlueprint'
+  | 'contributeBlueprint'
+  | 'cancelBlueprint'
   | 'demolish'
   | 'eatFood'
   | 'selectHotbar'
@@ -1169,6 +1199,9 @@ export interface ClientActionMessage {
   gx?: number;
   gz?: number;
   floor?: FloorLevel;
+  rotation?: number;
+  blueprintId?: string;
+  contributeMode?: 'all' | 'one';
   aimX?: number;
   aimZ?: number;
   buildMode?: BuildMode;

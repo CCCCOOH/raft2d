@@ -8,7 +8,9 @@ import {
   TILE_SIZE,
 } from '../../shared/constants';
 import { getTradingPostOffset } from '../../shared/systems/collision';
+import { projectSharkOutOfNoSwimZones } from '../../shared/systems/shark';
 import type {
+  BuildMode,
   EquipSlot,
   FloorLevel,
   GameSnapshot,
@@ -107,6 +109,63 @@ function pickIslandLandmarkKind(isl: IslandEntity): IslandLandmarkKind {
  * - Hard mode extra sharks, fishing bobbers & lines, player equipment overlays
  * - Sign labels & progress bars for extended working stations
  */
+interface BlueprintVisual {
+  group: THREE.Group;
+  frameMesh: THREE.Mesh;
+  frameMat: THREE.MeshBasicMaterial;
+  spriteMesh: THREE.Mesh;
+  spriteMat: THREE.MeshBasicMaterial;
+  itemId: BuildMode;
+}
+
+function createBlueprintGridTexture(): THREE.CanvasTexture {
+  const size = 64;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  // Subtle translucent cyan blueprint drafting fill + fine pixel grid
+  ctx.fillStyle = 'rgba(72, 184, 232, 0.24)';
+  ctx.fillRect(4, 4, size - 8, size - 8);
+  ctx.fillStyle = 'rgba(130, 218, 255, 0.16)';
+  for (let p = 16; p < size - 8; p += 16) {
+    ctx.fillRect(p, 6, 1, size - 12);
+    ctx.fillRect(6, p, size - 12, 1);
+  }
+
+  // Dark pixel ink border for strong readability over both wood & ocean
+  ctx.fillStyle = '#151210';
+  ctx.fillRect(0, 0, size, 2);
+  ctx.fillRect(0, size - 2, size, 2);
+  ctx.fillRect(0, 0, 2, size);
+  ctx.fillRect(size - 2, 0, 2, size);
+
+  // Crisp cyan dashed drafting border
+  ctx.fillStyle = '#7cd8ff';
+  for (let i = 4; i < size - 4; i += 8) {
+    ctx.fillRect(i, 2, 5, 3);
+    ctx.fillRect(i, size - 5, 5, 3);
+    ctx.fillRect(2, i, 3, 5);
+    ctx.fillRect(size - 5, i, 3, 5);
+  }
+
+  // Corner drafting brackets
+  ctx.fillStyle = '#d4f4ff';
+  const br = 10;
+  ctx.fillRect(2, 2, br, 3); ctx.fillRect(2, 2, 3, br);
+  ctx.fillRect(size - 2 - br, 2, br, 3); ctx.fillRect(size - 5, 2, 3, br);
+  ctx.fillRect(2, size - 5, br, 3); ctx.fillRect(2, size - 2 - br, 3, br);
+  ctx.fillRect(size - 2 - br, size - 5, br, 3); ctx.fillRect(size - 5, size - 2 - br, 3, br);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 export class WorldRenderExtension {
   private group = new THREE.Group();
   private scene: THREE.Scene;
@@ -171,6 +230,13 @@ export class WorldRenderExtension {
   private baitMeshes = new Map<number, THREE.Mesh>();
   private bobberMeshes = new Map<string, { bobber: THREE.Mesh; line: THREE.Mesh }>();
   private extraSharkVis: ExtraSharkVis[] = [];
+  private blueprintMeshes = new Map<string, BlueprintVisual>();
+  private blueprintFrameGeo = (() => {
+    const g = new THREE.PlaneGeometry(TILE_SIZE - 0.04, TILE_SIZE - 0.04);
+    g.rotateX(-Math.PI / 2);
+    return g;
+  })();
+  private blueprintFrameTex: THREE.CanvasTexture = createBlueprintGridTexture();
   private playerEquipMeshes = new Map<string, THREE.Mesh[]>();
   private extLabels = new Map<string, ExtStationLabel>();
   private interp = new EntityInterpolationBuffer(0.105);
@@ -932,7 +998,14 @@ export class WorldRenderExtension {
           continue;
         }
         vis.group.visible = true;
-        const esp = this.interp.sample(`eshark_${i}`, smoothTime, es.x, es.z);
+        const espRaw = this.interp.sample(`eshark_${i}`, smoothTime, es.x, es.z);
+        const esp = projectSharkOutOfNoSwimZones(
+          espRaw.x,
+          espRaw.z,
+          snap.tiles,
+          snap.islands,
+          { raftX: smoothRaftX, raftZ: smoothRaftZ, raftHeading: snap.nav.raftHeading }
+        );
         const swy = sampleWaveHeight(esp.x, esp.z, smoothTime);
         vis.group.position.set(esp.x, swy - 0.05, esp.z);
         const showHead = es.phase === 'telegraph' || es.phase === 'bite' || es.phase === 'retreat';
@@ -1076,6 +1149,105 @@ export class WorldRenderExtension {
         this.baitMeshes.delete(id);
       }
     }
+
+    // 7. Translucent 2.5D Ghost Blueprints (planning mode + multi-player progress!)
+    const activeBps = snap.blueprints ?? [];
+    const seenBps = new Set<string>();
+    const bpCoreMap: Partial<Record<StationKind, THREE.CanvasTexture>> = this.sprites
+      ? {
+          grill: this.sprites.stations.grillIdle,
+          purifier: this.sprites.stations.purifierIdle,
+          researchTable: this.sprites.stations.researchTable,
+          net: this.sprites.stations.netIdle,
+          smelter: this.sprites.stations.smelterIdle,
+          storageSmall: this.sprites.stations.storageSmall,
+          grillAdv: this.sprites.stations.grillAdvIdle,
+          purifierAdv: this.sprites.stations.purifierAdvIdle,
+        }
+      : {};
+    for (let i = 0; i < activeBps.length; i++) {
+      const bp = activeBps[i];
+      if (bp.status !== 'active') continue;
+      seenBps.add(bp.blueprintId);
+      let vis = this.blueprintMeshes.get(bp.blueprintId);
+      if (!vis) {
+        const g = new THREE.Group();
+        const frameMat = new THREE.MeshBasicMaterial({
+          map: this.blueprintFrameTex,
+          transparent: true,
+          opacity: 0.85,
+          depthWrite: false,
+        });
+        const frameMesh = new THREE.Mesh(this.blueprintFrameGeo, frameMat);
+        frameMesh.renderOrder = 6;
+        const spriteMat = new THREE.MeshBasicMaterial({
+          color: '#8ee0ff',
+          transparent: true,
+          opacity: 0.5,
+          alphaTest: 0.12,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        const spriteMesh = new THREE.Mesh(this.spriteGeo, spriteMat);
+        spriteMesh.renderOrder = 7;
+        g.add(frameMesh, spriteMesh);
+        this.group.add(g);
+        vis = { group: g, frameMesh, frameMat, spriteMesh, spriteMat, itemId: bp.itemId };
+        this.blueprintMeshes.set(bp.blueprintId, vis);
+      }
+
+      const wc = tileToWorld(bp.gridX, bp.gridY);
+      const wy = sampleWaveHeight(wc.x, wc.z, smoothTime);
+      const isFoundation =
+        bp.itemId === 'tile' || bp.itemId === 'triangleTile' || bp.itemId === 'elevatedTile';
+      const isUpper = bp.floor === 1 || bp.itemId === 'elevatedTile';
+      const baseY = isUpper ? wy + 2.28 : isFoundation ? wy + 0.08 : wy + 0.24;
+      const pulse = 0.72 + Math.sin(smoothTime * 3.8 + i) * 0.14;
+      vis.group.position.set(wc.x, baseY, wc.z);
+      vis.frameMat.opacity = pulse;
+
+      // Keep foundation blueprints visible as a crisp grid frame; fade upper blueprints when player is on 1F
+      const isStation =
+        bp.itemId !== 'none' &&
+        bp.itemId !== 'demolish' &&
+        bp.itemId !== 'paint' &&
+        !isFoundation &&
+        bp.itemId !== 'armor';
+      const upperAlpha = isUpper && activeFloor === 0 ? 0.52 : 1.0;
+      vis.frameMat.opacity = pulse * upperAlpha;
+
+      if (isStation) {
+        const st = bp.itemId as StationKind;
+        const tex =
+          bpCoreMap[st] ?? getStationTexture(st, { phase: 'idle', frame: 0, toggle: st === 'sail' });
+        if (vis.spriteMat.map !== tex) {
+          vis.spriteMat.map = tex;
+          vis.spriteMat.needsUpdate = true;
+        }
+        vis.spriteMesh.visible = true;
+        vis.spriteMat.opacity = (0.44 + Math.sin(smoothTime * 3.8 + i) * 0.08) * upperAlpha;
+        if (st === 'net' || st === 'netAdv') {
+          vis.spriteMesh.position.set(0, 0.06, 0);
+          vis.spriteMesh.rotation.set(-Math.PI / 2, 0, bp.rotation);
+        } else {
+          vis.spriteMesh.position.set(0, 0.92, 0);
+          if (this.camera) vis.spriteMesh.quaternion.copy(this.camera.quaternion);
+          const flipX = Math.cos(bp.rotation) < -0.1 ? -1 : 1;
+          vis.spriteMesh.scale.set(flipX, 1, 1);
+        }
+      } else {
+        vis.spriteMesh.visible = false;
+        vis.frameMesh.rotation.y = bp.rotation;
+      }
+    }
+    for (const [id, vis] of this.blueprintMeshes.entries()) {
+      if (!seenBps.has(id)) {
+        this.group.remove(vis.group);
+        vis.frameMat.dispose();
+        vis.spriteMat.dispose();
+        this.blueprintMeshes.delete(id);
+      }
+    }
   }
 
   dispose(): void {
@@ -1109,6 +1281,13 @@ export class WorldRenderExtension {
     }
     this.overlayTileMeshes.clear();
     this.interp.clear();
+    for (const vis of this.blueprintMeshes.values()) {
+      vis.frameMat.dispose();
+      vis.spriteMat.dispose();
+    }
+    this.blueprintMeshes.clear();
+    this.blueprintFrameGeo.dispose();
+    this.blueprintFrameTex.dispose();
     for (const es of this.extraSharkVis) {
       es.finMat.dispose();
       es.headMat.dispose();

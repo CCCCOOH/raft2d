@@ -7,11 +7,14 @@ import {
   PX_PER_METER,
   hasIslandObstacleClearance,
 } from '../systems/collision.js';
+import { evaluateSharkNoSwim } from '../systems/shark.js';
 import type {
   EnemyEntity,
   IslandEntity,
   NavigationState,
+  SharkState,
   SurfaceZone,
+  TileState,
 } from '../types.js';
 
 export interface ActiveTransientHintInfo {
@@ -23,7 +26,14 @@ export interface ActiveTransientHintInfo {
 }
 
 export interface InvariantViolation {
-  kind: 'bird_stuck' | 'bird_obstacle_overlap' | 'hint_lingering' | 'hint_ttl_exceeded' | 'backward_rubberband';
+  kind:
+    | 'bird_stuck'
+    | 'bird_obstacle_overlap'
+    | 'hint_lingering'
+    | 'hint_ttl_exceeded'
+    | 'backward_rubberband'
+    | 'shark_raft_clip'
+    | 'shark_island_clip';
   message: string;
   timeMs: number;
 }
@@ -33,6 +43,8 @@ export interface InvariantSummary {
   birdObstacleOverlaps: number;
   hintViolations: number;
   backwardJumpAlerts: number;
+  sharkRaftClipAlerts: number;
+  sharkIslandClipAlerts: number;
   violations: InvariantViolation[];
 }
 
@@ -67,6 +79,8 @@ export class StateInvariantChecker {
   birdObstacleOverlaps = 0;
   hintViolations = 0;
   backwardJumpAlerts = 0;
+  sharkRaftClipAlerts = 0;
+  sharkIslandClipAlerts = 0;
   violations: InvariantViolation[] = [];
 
   reset(): void {
@@ -80,7 +94,44 @@ export class StateInvariantChecker {
     this.birdObstacleOverlaps = 0;
     this.hintViolations = 0;
     this.backwardJumpAlerts = 0;
+    this.sharkRaftClipAlerts = 0;
+    this.sharkIslandClipAlerts = 0;
     this.violations = [];
+  }
+
+  /**
+   * Diagnostic assertion for shark AI:
+   * Entering raft foundation interior or island land core is recorded immediately as a failure alert.
+   */
+  checkSharks(
+    sharks: ReadonlyArray<SharkState>,
+    tiles: Iterable<TileState>,
+    islands: ReadonlyArray<IslandEntity>,
+    nav: Pick<NavigationState, 'raftX' | 'raftZ' | 'raftHeading'>,
+    nowMs: number
+  ): void {
+    const tileList = Array.isArray(tiles) ? tiles : Array.from(tiles);
+    for (let i = 0; i < sharks.length; i++) {
+      const s = sharks[i];
+      if (s.phase === 'dead') continue;
+      const ev = evaluateSharkNoSwim(s.x, s.z, tileList, islands, nav, 0, 0);
+      if (ev.insideRaft) {
+        this.sharkRaftClipAlerts++;
+        this.pushViolation(
+          'shark_raft_clip',
+          `Shark #${s.id ?? i} (phase=${s.phase}) entered raft interior at (${s.x.toFixed(2)}, ${s.z.toFixed(2)}) edgeDist=${ev.minRaftEdgeDist.toFixed(2)}`,
+          nowMs
+        );
+      }
+      if (ev.insideIsland) {
+        this.sharkIslandClipAlerts++;
+        this.pushViolation(
+          'shark_island_clip',
+          `Shark #${s.id ?? i} (phase=${s.phase}) entered island land core at (${s.x.toFixed(2)}, ${s.z.toFixed(2)}) coreDist=${ev.minIslandCoreDist.toFixed(2)}`,
+          nowMs
+        );
+      }
+    }
   }
 
   private pushViolation(kind: InvariantViolation['kind'], message: string, timeMs: number): void {
@@ -264,6 +315,8 @@ export class StateInvariantChecker {
       birdObstacleOverlaps: this.birdObstacleOverlaps,
       hintViolations: this.hintViolations,
       backwardJumpAlerts: this.backwardJumpAlerts,
+      sharkRaftClipAlerts: this.sharkRaftClipAlerts,
+      sharkIslandClipAlerts: this.sharkIslandClipAlerts,
       violations: [...this.violations],
     };
   }

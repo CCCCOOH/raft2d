@@ -86,6 +86,13 @@ class SoundEngine {
   playWindup(): void { this.tone(120, 220, 0.22, 'sine', 0.08); }
   playChestOpen(): void { this.tone(260, 340, 0.08, 'triangle', 0.08); }
   playCraft(): void { this.tone(520, 740, 0.1, 'triangle', 0.09); }
+  playBlueprintPlace(): void { this.tone(480, 640, 0.09, 'sine', 0.075); }
+  playBlueprintContribute(): void { this.tone(360, 520, 0.07, 'triangle', 0.07); }
+  playBlueprintComplete(): void {
+    this.tone(523, 523, 0.09, 'triangle', 0.09);
+    setTimeout(() => this.tone(659, 659, 0.09, 'triangle', 0.09), 70);
+    setTimeout(() => this.tone(784, 988, 0.18, 'triangle', 0.11), 140);
+  }
   playReject(): void { this.noise(0.055, 520, 0.12); this.tone(175, 105, 0.11, 'square', 0.075); }
   playDemolish(): void { this.noise(0.16, 1100, 0.14); this.tone(240, 95, 0.15, 'sawtooth', 0.09); }
 

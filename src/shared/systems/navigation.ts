@@ -7,6 +7,7 @@ import type {
   AnimalEntity,
   DebrisItem,
   EnemyEntity,
+  GhostBlueprint,
   NavigationState,
   PlayerState,
   ProjectileEntity,
@@ -224,6 +225,7 @@ export interface RotateWorldExtras {
   sharkBaits?: SharkBaitEntity[];
   projectiles?: ProjectileEntity[];
   enemies?: EnemyEntity[];
+  blueprints?: Map<string, GhostBlueprint>;
   islandPlayerIds?: Set<string>;
 }
 
@@ -332,7 +334,26 @@ export function rotateRaftGrid90(
       s.z = pos.nz;
       s.angle -= dir * (Math.PI / 2);
       s.orbitAngle -= dir * (Math.PI / 2);
+      if (s.attackAnchorX !== undefined && s.attackAnchorZ !== undefined) {
+        const anchor = rotWorldPos(s.attackAnchorX, s.attackAnchorZ);
+        s.attackAnchorX = anchor.nx;
+        s.attackAnchorZ = anchor.nz;
+      }
+      if (s.retreatDirX !== undefined && s.retreatDirZ !== undefined) {
+        const rd = rotWorldPos(s.retreatDirX, s.retreatDirZ);
+        s.retreatDirX = rd.nx;
+        s.retreatDirZ = rd.nz;
+      }
       if (s.targetTileKey) s.targetTileKey = mapKey(s.targetTileKey);
+    }
+  }
+
+  if (worldExtras?.blueprints) {
+    for (const bp of worldExtras.blueprints.values()) {
+      const { nx, nz } = rotCoord(bp.gridX, bp.gridY);
+      bp.gridX = nx;
+      bp.gridY = nz;
+      bp.rotation = ((bp.rotation + dir * (Math.PI / 2)) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2);
     }
   }
 

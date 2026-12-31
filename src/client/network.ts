@@ -212,6 +212,7 @@ export class GameNetwork {
       researched: delta.researched ?? prev.researched,
       unlockedBlueprints: delta.unlockedBlueprints ?? prev.unlockedBlueprints,
       tiles: mergedTiles,
+      blueprints: delta.blueprints ?? prev.blueprints ?? [],
       debris: delta.debris ?? prev.debris,
       players: mergedPlayers,
       shark: delta.shark,
@@ -395,8 +396,16 @@ export class GameNetwork {
     this.send({ type: 'action', action: 'setBuildMode', buildMode });
   }
 
-  sendBuild(gx: number, gz: number, buildMode: BuildMode, aimX?: number, aimZ?: number): void {
-    this.send({ type: 'action', action: 'build', gx, gz, buildMode, aimX, aimZ });
+  sendBuild(
+    gx: number,
+    gz: number,
+    buildMode: BuildMode,
+    aimX?: number,
+    aimZ?: number,
+    rotation?: number,
+    floor?: 0 | 1
+  ): void {
+    this.send({ type: 'action', action: 'build', gx, gz, buildMode, aimX, aimZ, rotation, floor });
   }
 
   sendCraft(recipeId: CraftRecipeId): void {

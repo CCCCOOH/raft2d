@@ -579,10 +579,13 @@ export class ExtendedUIPanels {
           `display:flex;align-items:flex-start;gap:8px;text-align:left;padding:8px;background:${canBuild ? '#3a352c' : '#2b2520'};border:2px solid #151210;border-radius:6px;color:#e6deca;cursor:pointer;opacity:${canBuild ? 1 : 0.72};`;
         const info = document.createElement('div');
         info.style.flex = '1';
-        info.innerHTML = `<div style="font-weight:bold;color:#f0cf7d;">${label}</div><div style="font-size:11px;color:#c2b69e;">${desc}</div>`;
+        info.innerHTML = `<div style="font-weight:bold;color:#f0cf7d;">${label}</div><div style="font-size:11px;color:#c2b69e;">${desc}${canBuild ? '' : ' · <span style="color:#7cd8ff;">可先放蓝图</span>'}</div>`;
         if (cost) info.appendChild(this.renderCostLine(cost, me, isCreative));
         card.appendChild(info);
         card.onclick = () => {
+          if (!canBuild) {
+            this.cb.onToast?.(`材料不足 · 已进入「${label}」蓝图规划模式（R 旋转，靠近按 E 补料）`, 'info');
+          }
           this.cb.onPickBuildMode(mode);
           this.closeAll();
         };
@@ -605,7 +608,7 @@ export class ExtendedUIPanels {
       const info = document.createElement('div');
       info.style.flex = '1';
       info.innerHTML =
-        `<div style="font-weight:bold;font-size:13px;color:${unlocked ? '#f0e2be' : '#9c9284'};">${unlocked ? '' : '🔒 '}${meta.name}${meta.floorReq === 1 ? ' <span style="font-size:10px;color:#8bc4d4;">[2F]</span>' : ''}</div>` +
+        `<div style="font-weight:bold;font-size:13px;color:${unlocked ? '#f0e2be' : '#9c9284'};">${unlocked ? '' : '🔒 '}${meta.name}${meta.floorReq === 1 ? ' <span style="font-size:10px;color:#8bc4d4;">[2F]</span>' : ''}${unlocked && deficits.length > 0 ? ' <span style="font-size:10px;color:#7cd8ff;">[可放蓝图]</span>' : ''}</div>` +
         `<div style="font-size:10px;color:#bfb49c;">${meta.desc}</div>`;
       if (unlocked) {
         info.appendChild(this.renderCostLine(cost, me, isCreative));
@@ -623,6 +626,9 @@ export class ExtendedUIPanels {
             'error'
           );
           return;
+        }
+        if (deficits.length > 0) {
+          this.cb.onToast?.(`材料不足 · 已进入「${meta.name}」蓝图规划模式（R 旋转，靠近按 E 补料）`, 'info');
         }
         this.cb.onPickBuildMode(stKey);
         this.closeAll();
