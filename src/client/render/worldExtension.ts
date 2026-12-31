@@ -18,6 +18,7 @@ import type {
   PlayerState,
   StationKind,
 } from '../../shared/types';
+import { PALETTE } from '../palette';
 import { EntityInterpolationBuffer } from '../interpolation';
 import {
   disposeCreatureSpriteCache,
@@ -25,6 +26,7 @@ import {
   disposeStationSpriteCache,
   disposeWorldSpriteCache,
   getEnemyTexture,
+  getElevatedFloorTexture,
   getEquipmentOverlayTexture,
   getIslandCliffColor,
   getIslandFoamTexture,
@@ -193,7 +195,7 @@ export class WorldRenderExtension {
   private spriteGeo = new THREE.PlaneGeometry(1.8, 2.0);
   private equipGeo = new THREE.PlaneGeometry(1.38, 1.82);
   private armorTrimGeo = new THREE.BoxGeometry(TILE_SIZE + 0.08, 0.34, TILE_SIZE + 0.08);
-  private upperTileGeo = new THREE.BoxGeometry(TILE_SIZE - 0.04, 0.18, TILE_SIZE - 0.04);
+  private upperTileGeo = new THREE.BoxGeometry(TILE_SIZE - 0.02, 0.22, TILE_SIZE - 0.02);
   private projGeo = new THREE.SphereGeometry(0.18, 6, 6);
   private baitGeo = new THREE.BoxGeometry(0.65, 0.35, 0.65);
   private bobberGeo = new THREE.SphereGeometry(0.15, 8, 8);
@@ -217,6 +219,7 @@ export class WorldRenderExtension {
     side: THREE.DoubleSide,
   });
   private sharedMats = new Map<string, THREE.MeshBasicMaterial>();
+  private elevatedFloorMats = new Map<string, THREE.MeshBasicMaterial[]>();
 
   private islandMeshes = new Map<string, IslandVisualAssembly>();
   private nodeMeshes = new Map<number, THREE.Mesh>();
@@ -273,6 +276,35 @@ export class WorldRenderExtension {
       this.sharedMats.set(mk, m);
     }
     return m;
+  }
+
+  private getElevatedFloorMaterial(seed: number, paintColor: string | null, cutaway: boolean): THREE.MeshBasicMaterial[] {
+    const variant = Math.abs(Math.floor(seed)) % 4;
+    const key = `${variant}|${paintColor ?? ''}|${cutaway ? 'cut' : 'full'}`;
+    const cached = this.elevatedFloorMats.get(key);
+    if (cached) return cached;
+    const tex = getElevatedFloorTexture(seed, variant);
+    const opacity = cutaway ? 0.32 : 0.95;
+    const top = new THREE.MeshBasicMaterial({
+      map: tex,
+      color: paintColor ?? '#ffffff',
+      transparent: true,
+      opacity,
+    });
+    const side = new THREE.MeshBasicMaterial({
+      color: PALETTE.woodWet,
+      transparent: true,
+      opacity,
+    });
+    const bottom = new THREE.MeshBasicMaterial({
+      color: PALETTE.inkSoft,
+      transparent: true,
+      opacity,
+    });
+    // BoxGeometry material order: +X, -X, +Y(top), -Y(bottom), +Z, -Z
+    const mats = [side, side, top, bottom, side, side];
+    this.elevatedFloorMats.set(key, mats);
+    return mats;
   }
 
   private project(x: number, y: number, z: number): { sx: number; sy: number; visible: boolean } {
@@ -674,21 +706,12 @@ export class WorldRenderExtension {
         seenOverlays.add(uk);
         let um = this.overlayTileMeshes.get(uk);
         if (!um) {
-          um = new THREE.Mesh(
-            this.upperTileGeo,
-            new THREE.MeshBasicMaterial({
-              color: t.paintColor ?? '#8a6f50',
-              transparent: true,
-              opacity: 0.92,
-            })
-          );
+          um = new THREE.Mesh(this.upperTileGeo, this.getElevatedFloorMaterial(t.seed, t.paintColor ?? null, false));
           this.group.add(um);
           this.overlayTileMeshes.set(uk, um);
         }
-        const mat = um.material as THREE.MeshBasicMaterial;
-        mat.color.set(t.paintColor ?? '#8a6f50');
-        const nearUnder = me && activeFloor === 0 && Math.hypot(wc.x - me.x, wc.z - me.z) < 4.5;
-        mat.opacity = nearUnder ? 0.32 : 0.95;
+        const nearUnder = Boolean(me && activeFloor === 0 && Math.hypot(wc.x - me.x, wc.z - me.z) < 4.5);
+        um.material = this.getElevatedFloorMaterial(t.seed, t.paintColor ?? null, nearUnder);
         um.position.set(wc.x, wy + 2.25, wc.z);
       }
 
@@ -874,7 +897,6 @@ export class WorldRenderExtension {
     }
     for (const [k, om] of this.overlayTileMeshes.entries()) {
       if (!seenOverlays.has(k)) {
-        if (k.endsWith('_2f')) (om.material as THREE.Material).dispose();
         this.group.remove(om);
         this.overlayTileMeshes.delete(k);
       }
@@ -1287,10 +1309,11 @@ export class WorldRenderExtension {
     this.fishLineMat.dispose();
     this.cableMat.dispose();
     this.warnRingMat.dispose();
-    for (const [k, om] of this.overlayTileMeshes.entries()) {
-      if (k.endsWith('_2f')) (om.material as THREE.Material).dispose();
-    }
     this.overlayTileMeshes.clear();
+    for (const mats of this.elevatedFloorMats.values()) {
+      for (const m of mats) m.dispose();
+    }
+    this.elevatedFloorMats.clear();
     this.interp.clear();
     for (const vis of this.blueprintMeshes.values()) {
       vis.frameMat.dispose();

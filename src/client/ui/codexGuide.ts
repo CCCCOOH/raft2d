@@ -261,8 +261,7 @@ export function renderCodexEntries(
     titleRow.append(nm, tag);
 
     const acqEl = document.createElement('div');
-    acqEl.className = 'hb-desc';
-    acqEl.style.color = '#d9c598';
+    acqEl.className = 'hb-desc codex-acq';
     acqEl.textContent = `获取：${e.acq}`;
 
     const roleEl = document.createElement('div');
@@ -280,8 +279,7 @@ export function renderCodexEntries(
     }
     if (relParts.length > 0) {
       const relEl = document.createElement('div');
-      relEl.className = 'hb-desc';
-      relEl.style.color = '#9ec4d6';
+      relEl.className = 'hb-desc codex-rel';
       relEl.textContent = relParts.join(' · ');
       info.appendChild(relEl);
     }
@@ -372,15 +370,13 @@ export function renderGuideEntries(container: HTMLDivElement, snapshot: GameSnap
 
     for (const line of s.body) {
       const p = document.createElement('div');
-      p.className = 'hb-desc';
-      p.style.lineHeight = '1.5';
+      p.className = 'hb-desc guide-desc';
       p.textContent = line;
       info.appendChild(p);
     }
     if (s.meta) {
       const meta = document.createElement('div');
-      meta.className = 'hb-desc';
-      meta.style.cssText = 'color:#e6c675;margin-top:3px;';
+      meta.className = 'hb-desc guide-meta';
       meta.textContent = s.meta;
       info.appendChild(meta);
     }

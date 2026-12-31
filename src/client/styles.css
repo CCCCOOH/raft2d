@@ -1204,7 +1204,7 @@ body {
   align-items: center;
   gap: 8px;
   padding: 6px 8px;
-  background: #dfd3b6;
+  background: #e6dcc2;
   border: 2px solid var(--ink);
   border-radius: 6px;
   min-width: 0;
@@ -1251,6 +1251,32 @@ body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Codex & guide cards: full readable wrapping text with >=4.5:1 contrast on parchment */
+.codex-card .hb-desc,
+.guide-step-card .hb-desc {
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.codex-card .codex-acq,
+.guide-step-card .guide-meta {
+  color: #5b4318;
+}
+
+.codex-card .codex-rel {
+  color: #2a5568;
+}
+
+.guide-step-card .guide-meta {
+  margin-top: 3px;
+  font-weight: 800;
 }
 
 .hb-cost {

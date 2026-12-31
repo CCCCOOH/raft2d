@@ -252,7 +252,109 @@ export function drawWorldNodeSprite(kind: WorldNode['kind']): THREE.CanvasTextur
   return getWorldNodeTexture(kind, 0);
 }
 
+
+// ---------------------------------------------------------------------------
+// 2F Elevated Floor Deck Textures (same pixel density / palette / plank pitch
+// as 1F raftTiles, with a dark-gold rim bevel for 2F readability)
+// ---------------------------------------------------------------------------
+const elevatedFloorTexCache = new Map<string, THREE.CanvasTexture>();
+
+export const ELEVATED_FLOOR_VARIANTS = 4;
+
+export function getElevatedFloorTexture(
+  seed: number,
+  variant = 0
+): THREE.CanvasTexture {
+  const v = ((Math.floor(variant) % ELEVATED_FLOOR_VARIANTS) + ELEVATED_FLOOR_VARIANTS) % ELEVATED_FLOOR_VARIANTS;
+  const s = Math.abs(Math.floor(seed)) + v * 17;
+  const key = `elev_${s}_${v}`;
+  const cached = elevatedFloorTexCache.get(key);
+  if (cached) return cached;
+
+  const S = 64;
+  const buf = new PixelBuffer(S, S);
+  const plankCount = 5;
+  const ph = S / plankCount;
+  const tones = [PALETTE.woodMid, PALETTE.woodLight, PALETTE.woodMid, PALETTE.woodDark];
+
+  for (let p = 0; p < plankCount; p++) {
+    const y0 = Math.round(p * ph);
+    const y1 = Math.round((p + 1) * ph);
+    const base = tones[(p + s) % tones.length];
+    buf.rect(1, y0 + 1, S - 2, y1 - y0 - 2, base);
+
+    // Longitudinal grain streaks (identical density to 1F raft tiles)
+    for (let g = 0; g < 6; g++) {
+      const gy = y0 + 2 + ((p * 7 + g * 3 + s) % Math.max(2, y1 - y0 - 4));
+      const gx = 3 + ((s * 13 + g * 19 + p * 5) % (S - 18));
+      const gw = 8 + ((g * 7 + s) % 16);
+      const col = g % 2 === 0 ? PALETTE.woodDark : PALETTE.woodHi;
+      buf.line(gx, gy, Math.min(S - 4, gx + gw), gy, col, 1);
+    }
+
+    // Staggered plank butt-joint seam + nails
+    const splitX = 16 + ((p * 23 + s * 11) % 30);
+    buf.line(splitX, y0 + 1, splitX, y1 - 1, PALETTE.inkSoft, 1);
+    buf.rect(splitX - 3, y0 + 3, 2, 2, PALETTE.nail);
+    buf.rect(splitX - 3, y1 - 5, 2, 2, PALETTE.nail);
+    buf.rect(splitX + 2, y0 + 3, 2, 2, PALETTE.nail);
+    buf.rect(splitX + 2, y1 - 5, 2, 2, PALETTE.nail);
+
+    // Occasional wood knot
+    if ((p + s) % 3 === 0) {
+      const kx = 10 + ((s * 17 + p * 29) % 44);
+      const ky = Math.round((y0 + y1) / 2);
+      buf.ellipse(kx, ky, 3, 1.8, PALETTE.woodDark);
+      buf.set(kx, ky, PALETTE.inkSoft);
+    }
+
+    // Dark ink groove between planks (same pitch)
+    buf.line(0, y0, S - 1, y0, PALETTE.ink, 1);
+  }
+  buf.line(0, S - 1, S - 1, S - 1, PALETTE.ink, 1);
+
+  // Outer ink border + dark-gold 2F trim bevel
+  buf.rect(0, 0, S, 2, PALETTE.ink);
+  buf.rect(0, S - 2, S, 2, PALETTE.ink);
+  buf.rect(0, 0, 2, S, PALETTE.ink);
+  buf.rect(S - 2, 0, 2, S, PALETTE.ink);
+  buf.rect(3, 3, S - 6, 2, PALETTE.ropeDark);
+  buf.rect(3, 3, 2, S - 6, PALETTE.ropeDark);
+  buf.rect(3, S - 5, S - 6, 2, PALETTE.ropeMid);
+  buf.rect(S - 5, 3, 2, S - 6, PALETTE.ropeMid);
+  // Corner brass rivets
+  for (const [rx, ry] of [[7, 7], [S - 9, 7], [7, S - 9], [S - 9, S - 9]] as const) {
+    buf.rect(rx, ry, 2, 2, PALETTE.ropeHi);
+    buf.set(rx + 1, ry + 1, PALETTE.nail);
+  }
+  // Subtle worn edge darkening matching 1F damp bevel
+  buf.rect(3, S - 7, S - 6, 2, PALETTE.woodWet, 90);
+
+  // Variant-specific wear: scuffs / patched nail lines
+  if (v === 1) {
+    buf.line(12, 18, 22, 28, PALETTE.woodDark, 1);
+    buf.line(40, 34, 52, 34, PALETTE.woodHi, 1);
+  } else if (v === 2) {
+    buf.line(18, 40, 30, 46, PALETTE.woodDark, 1);
+    buf.set(46, 16, PALETTE.woodDark);
+    buf.set(47, 17, PALETTE.woodDark);
+  } else if (v === 3) {
+    buf.line(8, 44, 16, 52, PALETTE.woodDark, 1);
+    buf.line(44, 10, 52, 18, PALETTE.woodHi, 1);
+  }
+
+  const tex = buf.toTexture();
+  elevatedFloorTexCache.set(key, tex);
+  return tex;
+}
+
+export function disposeElevatedFloorCache(): void {
+  for (const tex of elevatedFloorTexCache.values()) tex.dispose();
+  elevatedFloorTexCache.clear();
+}
+
 export function disposeWorldSpriteCache(): void {
   for (const tex of nodeTexCache.values()) tex.dispose();
   nodeTexCache.clear();
+  disposeElevatedFloorCache();
 }

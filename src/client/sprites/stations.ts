@@ -158,13 +158,43 @@ export const STATION_DRAWERS: Record<StationKind, StationDrawer> = {
     }
   },
   netAdv: (b, s) => {
-    box(b, 3, 24, 30, 12, '#a8b8c4', PALETTE.ironMid, PALETTE.ironDark);
-    b.rect(6, 26, 24, 8, PALETTE.oceanMid);
-    for (let x = 8; x <= 28; x += 4) b.line(x, 26, x, 34, PALETTE.ropeHi, 1);
-    b.line(6, 30, 30, 30, PALETTE.ropeHi, 1);
+    // Back-to-front layered build so water never washes out the metal frame and catch never covers the mesh:
+    // 1) Wooden raft deck base
+    woodPlanks(b, 3, 27, 30, 11, 2);
+    // 2) Recessed dark inner cavity + top inner shadow
+    box(b, 4, 16, 28, 13, PALETTE.ironMid, PALETTE.ironDark, PALETTE.inkDeep);
+    b.rect(6, 18, 24, 10, PALETTE.oceanDeep);
+    b.line(6, 18, 29, 18, PALETTE.inkDeep, 1);
+    // 3) Translucent sea water layer inside the cavity
+    b.rect(6, 19, 24, 9, PALETTE.oceanMid, 200);
+    b.line(7, 20, 25, 20, PALETTE.oceanCrest, 1);
+    b.line(12, 22, 28, 22, PALETTE.oceanCrest, 1);
+    // 4) Floating catch / debris content between water and mesh
     if (s.filled || s.phase === 'ready') {
-      b.rect(9, 27, 6, 4, PALETTE.woodLight);
-      b.ellipse(22, 29, 4, 3, '#c48f5a');
+      b.rect(9, 21, 7, 5, PALETTE.woodLight);
+      b.line(9, 22, 15, 22, PALETTE.woodHi, 1);
+      b.ellipse(22, 23, 4, 3, PALETTE.plasticMid);
+      b.ellipse(21, 22, 2, 1.5, PALETTE.plasticHi);
+      b.ellipse(27, 25, 2.5, 1.8, PALETTE.fishMid);
+    }
+    // 5) Iron mesh bars + rope cross-lines above contents
+    for (let x = 8; x <= 28; x += 4) b.line(x, 19, x, 27, PALETTE.ironMid, 1);
+    for (let y = 21; y <= 26; y += 3) b.line(6, y, 29, y, PALETTE.ropeMid, 1);
+    b.line(6, 23, 29, 23, PALETTE.ropeHi, 1);
+    // 6) Outer riveted metal frame + inner shadow lip (keeps 1px dark ink outline consistency with net)
+    b.line(4, 16, 31, 16, PALETTE.ironHi, 2);
+    b.line(4, 28, 31, 28, PALETTE.ironDark, 2);
+    b.line(4, 16, 4, 28, PALETTE.ironMid, 2);
+    b.line(31, 16, 31, 28, PALETTE.ironMid, 2);
+    b.line(6, 28, 29, 28, PALETTE.inkSoft, 1);
+    b.set(7, 17, PALETTE.ironHi);
+    b.set(28, 17, PALETTE.ironHi);
+    b.set(7, 27, PALETTE.ironHi);
+    b.set(28, 27, PALETTE.ironHi);
+    // 7) Load indicator: filled mesh glows softly with water crest ticks
+    if (s.filled || s.phase === 'ready') {
+      b.line(8, 19, 12, 19, PALETTE.waterHi, 1);
+      b.line(20, 19, 24, 19, PALETTE.waterHi, 1);
     }
   },
   smelter: (b, s) => {

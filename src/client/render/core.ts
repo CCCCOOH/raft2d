@@ -863,7 +863,7 @@ export class GameRenderer {
       badgeMat,
       warnRing,
       variantKey: 'healthy',
-      lastTopColor: '#ffffff',
+      lastTopColor: '',
     };
     this.tileVisuals.set(key, vis);
     return vis;
@@ -1832,6 +1832,10 @@ export class GameRenderer {
 
     // Update raft tiles (1F base deck; 2F elevated tiles are rendered by WorldRenderExtension with cutaway alpha)
     const aliveTileKeys = new Set<string>();
+    const coveredByUpper = new Set<string>();
+    for (const tile of snapshot.tiles) {
+      if (tile.floor === 1) coveredByUpper.add(tileKey(tile.gx, tile.gz, 0));
+    }
     for (const tile of snapshot.tiles) {
       if (tile.floor === 1) continue;
       const key = tileKey(tile.gx, tile.gz);
@@ -1859,10 +1863,13 @@ export class GameRenderer {
         vis.topMat.needsUpdate = true;
       }
 
+      const covered = coveredByUpper.has(key);
       const topColor = tile.hitFlash > 0 ? '#ffe4df' : (tile.paintColor ?? '#ffffff');
-      if (vis.lastTopColor !== topColor) {
-        vis.lastTopColor = topColor;
+      const colorKey = `${topColor}|${covered ? 'dim' : 'lit'}`;
+      if (vis.lastTopColor !== colorKey) {
+        vis.lastTopColor = colorKey;
         vis.topMat.color.set(topColor);
+        if (covered) vis.topMat.color.multiplyScalar(0.55);
       }
 
       // Highlight tile if shark is approaching / telegraphing / biting it!
