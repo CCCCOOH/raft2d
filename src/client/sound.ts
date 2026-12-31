@@ -5,9 +5,10 @@
 class SoundEngine {
   private ctx: AudioContext | null = null;
   private muted = false;
+  private volume = 0.8;
 
   private ensureCtx(): AudioContext | null {
-    if (this.muted || typeof window === 'undefined') return null;
+    if (this.muted || this.volume <= 0.001 || typeof window === 'undefined') return null;
     if (!this.ctx) {
       const AC =
         window.AudioContext ||
@@ -29,6 +30,18 @@ class SoundEngine {
     this.muted = m;
   }
 
+  isMuted(): boolean {
+    return this.muted;
+  }
+
+  setVolume(v: number): void {
+    this.volume = Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0.8));
+  }
+
+  getVolume(): number {
+    return this.volume;
+  }
+
   private tone(
     freq: number,
     endFreq: number,
@@ -38,14 +51,15 @@ class SoundEngine {
   ): void {
     const ctx = this.ensureCtx();
     if (!ctx) return;
+    const scaled = Math.max(0.001, gainVal * this.volume);
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = type;
     osc.frequency.setValueAtTime(freq, now);
     osc.frequency.exponentialRampToValueAtTime(Math.max(25, endFreq), now + dur);
-    g.gain.setValueAtTime(gainVal, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    g.gain.setValueAtTime(scaled, now);
+    g.gain.exponentialRampToValueAtTime(0.0005, now + dur);
     osc.connect(g).connect(ctx.destination);
     osc.start(now);
     osc.stop(now + dur);
@@ -54,6 +68,7 @@ class SoundEngine {
   private noise(dur: number, cutoff = 1200, gainVal = 0.1): void {
     const ctx = this.ensureCtx();
     if (!ctx) return;
+    const scaled = Math.max(0.001, gainVal * this.volume);
     const now = ctx.currentTime;
     const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
     const buf = ctx.createBuffer(1, len, ctx.sampleRate);
@@ -67,8 +82,8 @@ class SoundEngine {
     filter.type = 'lowpass';
     filter.frequency.setValueAtTime(cutoff, now);
     const g = ctx.createGain();
-    g.gain.setValueAtTime(gainVal, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    g.gain.setValueAtTime(scaled, now);
+    g.gain.exponentialRampToValueAtTime(0.0005, now + dur);
     src.connect(filter).connect(g).connect(ctx.destination);
     src.start(now);
   }

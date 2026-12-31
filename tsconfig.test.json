@@ -13,5 +13,5 @@
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true
   },
-  "include": ["tests/**/*.ts", "scripts/**/*.ts", "src/shared/**/*.ts"]
+  "include": ["tests/**/*.ts", "scripts/**/*.ts", "src/shared/**/*.ts", "server/roomRegistry.ts", "server/serverApp.ts"]
 }

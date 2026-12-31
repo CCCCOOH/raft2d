@@ -1100,10 +1100,22 @@ export interface GameSnapshot {
   debug?: DebugFlags;
 }
 
+export interface SavedIslandState {
+  id: string;
+  visited: boolean;
+  completed: boolean;
+  puzzleProgress: number;
+  harvestedNodeIds: number[];
+  sinkProgress?: number;
+}
+
 export interface SaveFilePayload {
   version: 2;
   savedAt: string;
   roomCode: string;
+  worldId?: string;
+  worldName?: string;
+  ownerToken?: string;
   seed: number;
   difficulty: DifficultyId;
   phase: GamePhase;
@@ -1119,6 +1131,7 @@ export interface SaveFilePayload {
   animals: AnimalEntity[];
   visitedIslands: string[];
   completedIslands: StoryIslandId[];
+  islandStates?: SavedIslandState[];
   playerInventories: Record<
     string,
     {
@@ -1135,6 +1148,74 @@ export interface SaveFilePayload {
   >;
   stats: GameSnapshot['stats'];
 }
+
+export interface PlayerWorldSave {
+  version: 1;
+  worldId: string;
+  playerToken: string;
+  name: string;
+  charIndex: number;
+  inventory: ContainerSlot[];
+  equipment: PlayerEquipment;
+  selectedHotbar: number;
+  hp: number;
+  maxHp: number;
+  hunger: number;
+  bonusHunger: number;
+  thirst: number;
+  bonusThirst: number;
+  oxygen: number;
+  maxOxygen: number;
+  downed: boolean;
+  floor: FloorLevel;
+  x: number;
+  z: number;
+  onIslandId: string | null;
+  worldX?: number;
+  worldZ?: number;
+  caughtCount: number;
+  sharkHits: number;
+  savedAt: string;
+}
+
+export interface CloudWorldMeta {
+  version: 1;
+  worldId: string;
+  name: string;
+  ownerToken: string;
+  difficulty: DifficultyId;
+  day: number;
+  tileCount: number;
+  createdAt: number;
+  updatedAt: number;
+  lastPlayedAt: number;
+}
+
+export interface CloudWorldSummary {
+  worldId: string;
+  name: string;
+  ownerToken: string;
+  isOwner: boolean;
+  difficulty: DifficultyId;
+  day: number;
+  tileCount: number;
+  createdAt: number;
+  updatedAt: number;
+  lastPlayedAt: number;
+  activeRoomId: string | null;
+  activePlayers: number;
+  hasBackup: boolean;
+}
+
+export interface PlayerIdentityProfile {
+  token: string;
+  name: string;
+  charIndex: number;
+  createdAt: number;
+  lastSeenAt: number;
+}
+
+export type CloudSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
 
 export interface ClientInput {
   seq?: number;
@@ -1231,15 +1312,72 @@ export interface ClientActionMessage {
   nodeId?: number;
 }
 
+export type RoomStatus = 'waiting' | 'sailing' | 'gameover' | 'victory';
+
+export type RoomErrorCode =
+  | 'ROOM_NOT_FOUND'
+  | 'ROOM_FULL'
+  | 'PASSWORD_REQUIRED'
+  | 'INVALID_PASSWORD'
+  | 'ROOM_ALREADY_EXISTS'
+  | 'INVALID_ROOM_CONFIG'
+  | 'INVALID_SAVE_DATA'
+  | 'WORLD_NOT_FOUND'
+  | 'WORLD_FORBIDDEN'
+  | 'WORLD_ALREADY_HOSTED'
+  | 'WORLD_IN_USE'
+  | 'INVALID_WORLD_NAME'
+  | 'INVALID_PLAYER_TOKEN'
+  | 'REPLACED_BY_NEW_SESSION';
+
+export interface RoomPublicSummary {
+  roomId: string;
+  worldId?: string;
+  worldName?: string;
+  title: string;
+  description: string;
+  hasPassword: boolean;
+  maxPlayers: number;
+  currentPlayers: number;
+  day: number;
+  difficulty: DifficultyId;
+  status: RoomStatus;
+  hostName: string;
+  updatedAt: number;
+  lastSavedAt?: number;
+}
+
+export interface CreateRoomRequest {
+  roomId?: string;
+  worldId?: string;
+  worldName?: string;
+  playerToken?: string;
+  title?: string;
+  description?: string;
+  password?: string;
+  maxPlayers?: number;
+  difficulty?: DifficultyId;
+  hostName?: string;
+  saveData?: SaveFilePayload;
+  startImmediately?: boolean;
+}
+
 export type ClientMessage =
   | {
       type: 'join';
       roomCode: string;
       name: string;
       charIndex: number;
+      playerToken?: string;
       startIfLobby?: boolean;
       difficulty?: DifficultyId;
+      password?: string;
+      createIfMissing?: boolean;
     }
+  | { type: 'leaveRoom' }
+  | { type: 'saveAndLeave' }
+  | { type: 'saveNow' }
+  | { type: 'listRooms' }
   | { type: 'updateProfile'; name: string; charIndex: number }
   | { type: 'setDifficulty'; difficulty: DifficultyId }
   | { type: 'startGame'; difficulty?: DifficultyId }
@@ -1256,15 +1394,29 @@ export type ServerMessage =
   | {
       type: 'welcome';
       playerId: string;
+      playerToken?: string;
       roomCode: string;
+      worldId?: string;
+      worldName?: string;
+      lastSavedAt?: number;
       maxPlayers: number;
       isHost?: boolean;
       debugAllowed?: boolean;
       chatHistory?: ChatMessage[];
+      roomInfo?: RoomPublicSummary;
+    }
+  | { type: 'roomInfo'; room: RoomPublicSummary }
+  | { type: 'roomList'; rooms: RoomPublicSummary[]; serverTime: number }
+  | { type: 'leftRoom'; savedAt?: number }
+  | {
+      type: 'saveStatus';
+      status: 'saving' | 'saved' | 'error';
+      savedAt?: number;
+      message?: string;
     }
   | { type: 'state'; state: GameSnapshot }
   | { type: 'delta'; delta: StateDelta }
   | { type: 'chat'; message: ChatMessage }
   | { type: 'saveExport'; data: SaveFilePayload }
-  | { type: 'error'; message: string }
+  | { type: 'error'; message: string; code?: RoomErrorCode; roomId?: string; activeRoomId?: string }
   | { type: 'pong'; ts: number };

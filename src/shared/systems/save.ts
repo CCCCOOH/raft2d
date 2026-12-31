@@ -1,7 +1,9 @@
 import { CONTAINER_CONFIG, DIFFICULTY_CONFIGS } from '../gameConfig.js';
 import type {
+  CloudWorldMeta,
   DifficultyId,
   PlayerState,
+  PlayerWorldSave,
   SaveFilePayload,
 } from '../types.js';
 
@@ -17,6 +19,40 @@ export function validateSavePayload(raw: unknown): raw is SaveFilePayload {
     Boolean(s.nav) &&
     Boolean(s.clock) &&
     Boolean(s.story)
+  );
+}
+
+export function validatePlayerWorldSave(raw: unknown): raw is PlayerWorldSave {
+  if (!raw || typeof raw !== 'object') return false;
+  const p = raw as Partial<PlayerWorldSave>;
+  return (
+    p.version === 1 &&
+    typeof p.worldId === 'string' &&
+    p.worldId.length > 0 &&
+    typeof p.playerToken === 'string' &&
+    p.playerToken.length > 0 &&
+    Array.isArray(p.inventory) &&
+    Boolean(p.equipment) &&
+    typeof p.hp === 'number' &&
+    typeof p.hunger === 'number' &&
+    typeof p.thirst === 'number'
+  );
+}
+
+export function validateCloudWorldMeta(raw: unknown): raw is CloudWorldMeta {
+  if (!raw || typeof raw !== 'object') return false;
+  const m = raw as Partial<CloudWorldMeta>;
+  return (
+    m.version === 1 &&
+    typeof m.worldId === 'string' &&
+    m.worldId.length > 0 &&
+    typeof m.name === 'string' &&
+    m.name.length > 0 &&
+    typeof m.ownerToken === 'string' &&
+    typeof m.day === 'number' &&
+    typeof m.tileCount === 'number' &&
+    typeof m.createdAt === 'number' &&
+    typeof m.lastPlayedAt === 'number'
   );
 }
 

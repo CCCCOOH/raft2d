@@ -45,6 +45,7 @@ import type {
   PlayerState,
   ResearchMaterial,
   ResourceCost,
+  RoomPublicSummary,
   SmelterRecipeId,
   StationKind,
 } from '../../shared/types';
@@ -111,6 +112,9 @@ export interface UIActions {
   onCloseChest: () => void;
   onGiveUpRevive: () => void;
   onOpenFullBuildDrawer: () => void;
+  onOpenServerBrowser: () => void;
+  onOpenPauseMenu: () => void;
+  onOpenSettings: () => void;
   onRestart: () => void;
   onCopyInvite: (roomCode: string) => void;
 }
@@ -140,6 +144,10 @@ export class GameUI {
   private selectedChar = Math.floor(Math.random() * 4);
   private currentRoom = '';
   private currentName = DEFAULT_NAMES[Math.floor(Math.random() * DEFAULT_NAMES.length)];
+  private currentRoomInfo: RoomPublicSummary | null = null;
+  private lobbyRoomMetaEl!: HTMLDivElement;
+  private lobbyBackBrowserBtn!: HTMLButtonElement;
+  private hudMenuMiniBtn!: HTMLButtonElement;
 
   private inventoryOpen = false;
   private handbookOpen = false;
@@ -314,6 +322,59 @@ export class GameUI {
         this.roomInput.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '') || this.currentRoom
       ).slice(0, 6),
     };
+  }
+
+  setProfile(name: string, charIndex: number): void {
+    this.currentName = name;
+    this.selectedChar = charIndex;
+    if (this.nameInput.value !== name) {
+      this.nameInput.value = name;
+    }
+    this.charCards.forEach((c) => c.classList.toggle('selected', Number(c.dataset.charIndex) === charIndex));
+  }
+
+  setRoomCode(code: string): void {
+    this.currentRoom = code;
+    if (this.roomInput.value !== code) {
+      this.roomInput.value = code;
+    }
+  }
+
+  setRoomInfo(info: RoomPublicSummary | null): void {
+    this.currentRoomInfo = info;
+    if (info?.roomId) {
+      this.setRoomCode(info.roomId);
+    }
+    this.lastTopStatsHash = '';
+    this.lastLobbyHash = '';
+    this.updateLobbyRoomMeta();
+  }
+
+  setLobbyHidden(hidden: boolean): void {
+    this.lobbyOverlay.classList.toggle('hidden', hidden);
+    if (hidden) {
+      this.lobbyError.style.display = 'none';
+    }
+  }
+
+  setHudHidden(hidden: boolean): void {
+    this.hudWrap.classList.toggle('hidden', hidden);
+  }
+
+  private updateLobbyRoomMeta(): void {
+    if (!this.lobbyRoomMetaEl) return;
+    const info = this.currentRoomInfo;
+    if (!info) {
+      this.lobbyRoomMetaEl.classList.add('hidden');
+      this.lobbyRoomMetaEl.textContent = '';
+      return;
+    }
+    const lockTxt = info.hasPassword ? '🔒 加密房' : '公开房';
+    const diffTxt = DIFFICULTY_CONFIGS[info.difficulty]?.label ?? info.difficulty;
+    const descPart = info.description ? ` · ${info.description}` : '';
+    this.lobbyRoomMetaEl.textContent = `${info.title}（${lockTxt} · ${info.currentPlayers}/${info.maxPlayers}人 · ${diffTxt}）${descPart}`;
+    this.lobbyRoomMetaEl.title = `房间标题：${info.title}\n房间号：${info.roomId}\n描述：${info.description || '无'}\n加密状态：${lockTxt}`;
+    this.lobbyRoomMetaEl.classList.remove('hidden');
   }
 
   isCapturingKey(): boolean {
@@ -538,18 +599,29 @@ export class GameUI {
     this.copyMiniBtn.className = 'ink-btn copy-mini';
     this.copyMiniBtn.textContent = '复制链接';
     this.copyMiniBtn.addEventListener('click', () => {
-      this.actions.onCopyInvite(this.getProfile().roomCode);
+      this.actions.onCopyInvite(this.currentRoomInfo?.roomId || this.getProfile().roomCode);
       this.flashCopyBtn(this.copyMiniBtn);
+    });
+
+    this.hudMenuMiniBtn = document.createElement('button');
+    this.hudMenuMiniBtn.type = 'button';
+    this.hudMenuMiniBtn.id = 'hud-menu-btn';
+    this.hudMenuMiniBtn.className = 'ink-btn copy-mini hud-menu-mini';
+    this.hudMenuMiniBtn.textContent = '☰ 菜单';
+    this.hudMenuMiniBtn.title = '打开房间菜单（保存 / 设置 / 退出房间）[Esc]';
+    this.hudMenuMiniBtn.addEventListener('click', () => {
+      this.hudMenuMiniBtn.blur();
+      this.actions.onOpenPauseMenu();
     });
 
     this.settingsBtn = document.createElement('button');
     this.settingsBtn.type = 'button';
     this.settingsBtn.className = 'ink-btn icon-mini-btn';
-    this.settingsBtn.setAttribute('aria-label', '键位设置');
+    this.settingsBtn.setAttribute('aria-label', '游戏设置');
     this.settingsBtn.textContent = '⚙';
     this.settingsBtn.addEventListener('click', () => {
       this.settingsBtn.blur();
-      this.toggleSettings();
+      this.actions.onOpenSettings();
     });
 
     this.helpBtn = document.createElement('button');
@@ -579,6 +651,7 @@ export class GameUI {
       this.fpsBadge,
       this.pingBadge,
       this.copyMiniBtn,
+      this.hudMenuMiniBtn,
       this.settingsBtn,
       this.helpBtn
     );
@@ -901,7 +974,9 @@ export class GameUI {
     const sub = document.createElement('div');
     sub.className = 'lobby-sub';
     sub.textContent = '实体背包 · 双栏储物箱 · 工具耐久碎裂 · 硬核经济重构';
-    header.append(title, sub);
+    this.lobbyRoomMetaEl = document.createElement('div');
+    this.lobbyRoomMetaEl.className = 'lobby-room-meta hidden';
+    header.append(title, sub, this.lobbyRoomMetaEl);
 
     const fieldRow = document.createElement('div');
     fieldRow.className = 'field-row';
@@ -950,6 +1025,7 @@ export class GameUI {
     const btnRow = document.createElement('div');
     btnRow.className = 'lobby-actions';
     this.lobbyStartBtn = document.createElement('button');
+    this.lobbyStartBtn.id = 'lobby-start-btn';
     this.lobbyStartBtn.className = 'ink-btn primary';
     this.lobbyStartBtn.textContent = '起航开捞';
     this.lobbyStartBtn.addEventListener('click', () => {
@@ -965,7 +1041,15 @@ export class GameUI {
       this.actions.onCopyInvite(this.getProfile().roomCode);
       this.flashCopyBtn(this.lobbyCopyBtn);
     });
-    btnRow.append(this.lobbyStartBtn, this.lobbyCopyBtn);
+
+    this.lobbyBackBrowserBtn = document.createElement('button');
+    this.lobbyBackBrowserBtn.type = 'button';
+    this.lobbyBackBrowserBtn.className = 'ink-btn secondary';
+    this.lobbyBackBrowserBtn.textContent = '联机大厅';
+    this.lobbyBackBrowserBtn.addEventListener('click', () => {
+      this.actions.onOpenServerBrowser();
+    });
+    btnRow.append(this.lobbyStartBtn, this.lobbyCopyBtn, this.lobbyBackBrowserBtn);
 
     const meta = document.createElement('div');
     meta.className = 'lobby-meta';
@@ -998,6 +1082,8 @@ export class GameUI {
     this.goCrewEl = document.createElement('div');
     this.goCrewEl.className = 'crew-list';
 
+    const goBtnRow = document.createElement('div');
+    goBtnRow.className = 'lobby-actions';
     const goBtn = document.createElement('button');
     goBtn.className = 'ink-btn primary';
     goBtn.style.padding = '11px';
@@ -1005,7 +1091,16 @@ export class GameUI {
     goBtn.textContent = '重新起航';
     goBtn.addEventListener('click', () => this.actions.onRestart());
 
-    goCard.append(goHead, this.goStatsEl, this.goCrewEl, goBtn);
+    const goLobbyBtn = document.createElement('button');
+    goLobbyBtn.type = 'button';
+    goLobbyBtn.className = 'ink-btn secondary';
+    goLobbyBtn.style.padding = '11px';
+    goLobbyBtn.style.fontSize = '15px';
+    goLobbyBtn.textContent = '返回联机大厅';
+    goLobbyBtn.addEventListener('click', () => this.actions.onOpenServerBrowser());
+    goBtnRow.append(goBtn, goLobbyBtn);
+
+    goCard.append(goHead, this.goStatsEl, this.goCrewEl, goBtnRow);
     this.gameoverOverlay.appendChild(goCard);
 
     this.root.append(
@@ -1309,6 +1404,11 @@ export class GameUI {
     }
   }
 
+  setNetMetricsVisible(visible: boolean): void {
+    this.fpsBadge.classList.toggle('hidden', !visible);
+    this.pingBadge.classList.toggle('hidden', !visible);
+  }
+
   updateNetTelemetry(fps: number | null, pingMs: number | null): void {
     if (fps !== null) {
       const fTxt = `${fps} FPS`;
@@ -1353,9 +1453,10 @@ export class GameUI {
     localPlayerId: string | null,
     selectedHotbar: number,
     buildMode: BuildMode,
-    inLobbyModal: boolean
+    inLobbyModal: boolean,
+    suppressLobbyCard = false
   ): void {
-    if (snapshot.phase === 'gameover' && !inLobbyModal) {
+    if (snapshot.phase === 'gameover' && !inLobbyModal && !suppressLobbyCard) {
       this.lobbyOverlay.classList.add('hidden');
       this.hudWrap.classList.add('hidden');
       this.invOverlay.classList.add('hidden');
@@ -1399,7 +1500,7 @@ export class GameUI {
     this.lastGameoverHash = '';
 
     if (inLobbyModal) {
-      this.lobbyOverlay.classList.remove('hidden');
+      this.lobbyOverlay.classList.toggle('hidden', suppressLobbyCard);
       this.hudWrap.classList.add('hidden');
       this.invOverlay.classList.add('hidden');
       this.handbookOverlay.classList.add('hidden');
@@ -1428,11 +1529,30 @@ export class GameUI {
     this.hudWrap.classList.remove('hidden');
 
     const timeStr = formatTime(snapshot.elapsed);
-    const topHash = `${snapshot.roomCode}|${snapshot.players.length}|${timeStr}|${snapshot.tiles.length}|${snapshot.stats.sharksKilled}`;
+    const rInfo = this.currentRoomInfo;
+    const maxPlayers = rInfo?.maxPlayers ?? 4;
+    const rTitle = rInfo?.title || '';
+    const rDesc = rInfo?.description || '';
+    const rLock = rInfo?.hasPassword ? 1 : 0;
+    const rHost = rInfo?.hostName || '';
+    const topHash = `${snapshot.roomCode}|${rTitle}|${rDesc}|${rLock}|${rHost}|${snapshot.players.length}|${maxPlayers}|${timeStr}|${snapshot.tiles.length}|${snapshot.stats.sharksKilled}`;
     if (topHash !== this.lastTopStatsHash) {
       this.lastTopStatsHash = topHash;
-      this.roomBadge.textContent = `房间 ${snapshot.roomCode}`;
-      this.playerCountBadge.textContent = `${snapshot.players.length}/4`;
+      const lockPrefix = rLock ? '🔒 ' : '';
+      const shortTitle = rTitle.length > 14 ? `${rTitle.slice(0, 14)}…` : rTitle;
+      this.roomBadge.className = 'room-stat room-title-badge';
+      this.roomBadge.textContent = shortTitle
+        ? `${lockPrefix}${shortTitle} · #${snapshot.roomCode}`
+        : `${lockPrefix}房间 ${snapshot.roomCode}`;
+      const diffLabel = DIFFICULTY_CONFIGS[snapshot.difficulty]?.label ?? snapshot.difficulty;
+      this.roomBadge.title = [
+        `房间标题：${rTitle || `漂流木筏 #${snapshot.roomCode}`}`,
+        `房间号：${snapshot.roomCode}`,
+        `描述：${rDesc || '无'}`,
+        `加密状态：${rLock ? '🔒 已加密' : '公开房间'}`,
+        `房主：${rHost || '船长'} · 人数：${snapshot.players.length}/${maxPlayers} · 难度：${diffLabel}`,
+      ].join('\n');
+      this.playerCountBadge.textContent = `${snapshot.players.length}/${maxPlayers}`;
       this.timerBadge.textContent = timeStr;
       this.tileBadge.textContent = String(snapshot.tiles.length);
       this.sharkBadge.textContent = String(snapshot.stats.sharksKilled);

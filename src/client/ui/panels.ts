@@ -17,6 +17,7 @@ import {
 import type {
   BlueprintId,
   BuildMode,
+  CloudSaveStatus,
   CookingRecipeId,
   DifficultyId,
   EquipSlot,
@@ -24,12 +25,11 @@ import type {
   ItemId,
   PlayerState,
   ResourceCost,
-  SaveFilePayload,
   StationKind,
 } from '../../shared/types';
-import { validateSavePayload } from '../../shared/systems/save';
 import type { GameNetwork } from '../network';
 import { getItemIconCanvas, renderStationBuffer } from '../sprites';
+import { formatClockHHMM } from './navigationOverlays';
 import { drawRadarScope, RadarHudWidget } from './radarScope';
 
 const EQUIP_LABELS: Record<EquipSlot, string> = {
@@ -94,13 +94,12 @@ function cloneItemIcon(itemId: ItemId, size = 24): HTMLCanvasElement {
 export interface ExtendedPanelsCallbacks {
   onPickBuildMode: (mode: BuildMode) => void;
   onToast?: (msg: string, kind: 'info' | 'error') => void;
-  onSaveImported?: (roomCode: string) => void;
 }
 
 /**
  * Modular, dirty-hash cached overlay panels for all upgraded Raft2D systems:
- * - Lobby 5-difficulty selector & JSON save import with Toast & auto-enter
- * - Top telemetry strip (Day, Weather, Wind, Heading, Speed, O2, Notebook, Export Save)
+ * - Lobby 5-difficulty selector
+ * - Top telemetry strip (Day, Weather, Wind, Heading, Speed, Notebook, minimalist Cloud Auto-Save indicator)
  * - Notebook (T) showing all 8 story chapters, codes, notes & characters
  * - Radar Receiver circular scope with live blips & 4-digit frequency input
  * - Trading Post Tier 1..3 buy/sell console with pixel item icons
@@ -115,19 +114,18 @@ export class ExtendedUIPanels {
   private notebookOpen = false;
   private buildDrawerOpen = false;
   private receiverLocalOpen = false;
-  private pendingSaveImportRoom: string | null = null;
   private miniRadar: RadarHudWidget;
   private receiverCanvas: HTMLCanvasElement | null = null;
   private lastReceiverDrawAt = 0;
 
   private stripEl: HTMLDivElement;
   private stripInfoEl: HTMLSpanElement;
+  private cloudSavePillEl: HTMLSpanElement;
   private oxyWrap: HTMLDivElement;
   private oxyFill: HTMLDivElement;
   private oxyText: HTMLSpanElement;
   private lastOxyPct = -1;
   private lastOxyVisible = false;
-  private currentRoomCode = 'RAFT';
   private modalOverlay: HTMLDivElement;
   private modalContent: HTMLDivElement;
   private lobbyExtEl: HTMLDivElement;
@@ -143,11 +141,11 @@ export class ExtendedUIPanels {
     this.net = net;
     this.cb = typeof cbOrPick === 'function' ? { onPickBuildMode: cbOrPick } : cbOrPick;
 
-    // 1. Compact Top-Right Telemetry Strip (persistent buttons, zero innerHTML rebuild thrashing!)
+    // 1. Compact Top-Right Telemetry Strip (persistent buttons + minimalist Cloud Auto-Save indicator)
     this.stripEl = document.createElement('div');
     this.stripEl.id = 'raft-telemetry-strip';
     this.stripEl.style.cssText =
-      'position:fixed;top:66px;right:12px;z-index:3;display:flex;align-items:center;gap:6px;padding:5px 9px;' +
+      'position:fixed;top:66px;right:12px;z-index:3;display:none;align-items:center;gap:6px;padding:5px 9px;' +
       'background:rgba(28,24,20,0.88);border:2px solid #151210;border-radius:6px;color:#e6deca;' +
       'font-size:12px;box-shadow:0 3px 0 rgba(0,0,0,0.4);pointer-events:auto;';
     this.stripInfoEl = document.createElement('span');
@@ -162,8 +160,15 @@ export class ExtendedUIPanels {
     };
     this.stripEl.appendChild(mkStripBtn('扩建图鉴', () => this.toggleBuildDrawer(), '#4d5c46'));
     this.stripEl.appendChild(mkStripBtn('笔记(T)', () => this.toggleNotebook(), '#5c4e38'));
-    this.stripEl.appendChild(mkStripBtn('导出存档', () => this.downloadSave(this.currentRoomCode), '#3d5866'));
-    this.stripEl.appendChild(mkStripBtn('导入存档', () => this.triggerImportSave(), '#4a4f66'));
+
+    // Minimalist non-intrusive Cloud Auto-Save indicator (replaces immersion-breaking Export/Import buttons)
+    this.cloudSavePillEl = document.createElement('span');
+    this.cloudSavePillEl.id = 'raft-cloud-save-status';
+    this.cloudSavePillEl.className = 'hud-cloud-save is-idle';
+    this.cloudSavePillEl.title = '服务端自动云存档（定时与关键节点自动同步）';
+    this.cloudSavePillEl.textContent = '☁ 云同步';
+    this.stripEl.appendChild(this.cloudSavePillEl);
+
     document.body.appendChild(this.stripEl);
 
     // 2. Underwater Oxygen Bar (visible only while diving or regenerating O2)
@@ -199,7 +204,7 @@ export class ExtendedUIPanels {
     this.lobbyExtEl.id = 'raft-lobby-ext';
     this.lobbyExtEl.style.cssText =
       'position:fixed;bottom:18px;left:50%;transform:translateX(-50%);z-index:55;' +
-      'display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px;padding:8px 12px;' +
+      'display:none;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px;padding:8px 12px;' +
       'background:rgba(28,24,20,0.92);border:2px solid #151210;border-radius:8px;color:#e6deca;font-size:12px;';
     document.body.appendChild(this.lobbyExtEl);
 
@@ -270,54 +275,40 @@ export class ExtendedUIPanels {
     drawRadarScope(this.receiverCanvas, snap, now / 1000, { compact: false, showLabels: true });
   }
 
-  private triggerImportSave(): void {
-    const inp = document.createElement('input');
-    inp.type = 'file';
-    inp.accept = '.json,application/json';
-    inp.onchange = () => {
-      const f = inp.files?.[0];
-      if (!f) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        try {
-          const parsed = JSON.parse(String(reader.result)) as unknown;
-          if (!validateSavePayload(parsed)) {
-            this.cb.onToast?.('存档导入失败：文件格式无效或版本不兼容', 'error');
-            return;
-          }
-          const saveData = parsed as SaveFilePayload;
-          this.pendingSaveImportRoom = saveData.roomCode || 'RAFT';
-          this.net.send({ type: 'loadSave', saveData });
-          this.cb.onToast?.(`存档导入成功（第 ${saveData.clock.day} 天）正在进入房间...`, 'info');
-          this.cb.onSaveImported?.(this.pendingSaveImportRoom);
-        } catch {
-          this.cb.onToast?.('存档导入失败：JSON 文件损坏或无法解析', 'error');
-        }
-      };
-      reader.onerror = () => {
-        this.cb.onToast?.('存档读取失败，请重试', 'error');
-      };
-      reader.readAsText(f);
-    };
-    inp.click();
+  setCloudSaveStatus(
+    status: CloudSaveStatus,
+    savedAt?: number | null,
+    worldName?: string | null
+  ): void {
+    const t = formatClockHHMM(savedAt);
+    const worldTip = worldName ? `世界「${worldName}」` : '当前世界';
+    if (status === 'saving') {
+      this.cloudSavePillEl.className = 'hud-cloud-save is-saving';
+      this.cloudSavePillEl.textContent = '☁ 同步中…';
+      this.cloudSavePillEl.title = `${worldTip} · 正在自动保存至服务端`;
+    } else if (status === 'error') {
+      this.cloudSavePillEl.className = 'hud-cloud-save is-error';
+      this.cloudSavePillEl.textContent = '☁ 保存重试中';
+      this.cloudSavePillEl.title = `${worldTip} · 上次自动保存失败，将稍后重试`;
+    } else if (t) {
+      this.cloudSavePillEl.className = 'hud-cloud-save is-saved';
+      this.cloudSavePillEl.textContent = `☁ 已保存 ${t}`;
+      this.cloudSavePillEl.title = `${worldTip} · 已于 ${t} 自动同步到服务端云存档`;
+    } else {
+      this.cloudSavePillEl.className = 'hud-cloud-save is-idle';
+      this.cloudSavePillEl.textContent = '☁ 云同步';
+      this.cloudSavePillEl.title = `${worldTip} · 服务端自动云存档已开启`;
+    }
   }
 
-  private downloadSave(roomCode: string): void {
-    const url = `/api/save/${encodeURIComponent(roomCode)}`;
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `raft2d-${roomCode}.json`;
-    a.click();
-    this.cb.onToast?.(`正在导出房间 ${roomCode} 的存档 JSON`, 'info');
-  }
-
-  update(snap: GameSnapshot, myId: string | null, inLobby: boolean): void {
+  update(snap: GameSnapshot, myId: string | null, inLobby: boolean, hideLobbyBar = false): void {
     const me = myId ? snap.players.find((p) => p.id === myId) : undefined;
 
-    // Lobby bar
-    this.lobbyExtEl.style.display = inLobby ? 'flex' : 'none';
-    if (inLobby) {
-      const lh = `${this.selectedDifficulty}`;
+    // Lobby bar (5 Difficulties)
+    this.lobbyExtEl.style.display = inLobby && !hideLobbyBar ? 'flex' : 'none';
+    if (inLobby && !hideLobbyBar) {
+      this.selectedDifficulty = snap.difficulty;
+      const lh = `${snap.difficulty}`;
       if (lh !== this.lastLobbyHash) {
         this.lastLobbyHash = lh;
         this.lobbyExtEl.innerHTML = '';
@@ -342,17 +333,10 @@ export class ExtendedUIPanels {
           };
           this.lobbyExtEl.appendChild(btn);
         }
-        const impBtn = document.createElement('button');
-        impBtn.textContent = '导入存档';
-        impBtn.style.cssText =
-          'margin-left:6px;padding:3px 9px;border:2px solid #151210;border-radius:4px;background:#4c6e78;color:#e6deca;cursor:pointer;font-size:12px;';
-        impBtn.onclick = () => this.triggerImportSave();
-        this.lobbyExtEl.appendChild(impBtn);
       }
     }
 
     // Telemetry strip (text-only update, zero button recreation!)
-    this.currentRoomCode = snap.roomCode;
     this.stripEl.style.display = inLobby ? 'none' : 'flex';
     if (!inLobby) {
       const wName = WEATHER_CONFIG[snap.clock.weather].name;
@@ -937,6 +921,22 @@ export class ExtendedUIPanels {
     return (Object.keys(EQUIP_LABELS) as EquipSlot[])
       .map((slot) => `${EQUIP_LABELS[slot]}:${me.equipment[slot] ? ITEMS[me.equipment[slot]!.itemId].name : '空'}`)
       .join(' · ');
+  }
+
+  hideAll(): void {
+    this.notebookOpen = false;
+    this.buildDrawerOpen = false;
+    this.receiverLocalOpen = false;
+    this.receiverCanvas = null;
+    this.stripEl.style.display = 'none';
+    this.oxyWrap.style.display = 'none';
+    this.modalOverlay.style.display = 'none';
+    this.lobbyExtEl.style.display = 'none';
+    this.victoryBanner.style.display = 'none';
+    this.miniRadar.update(null, true);
+    this.lastOxyVisible = false;
+    this.lastVictory = false;
+    this.lastModalHash = '';
   }
 
   dispose(): void {

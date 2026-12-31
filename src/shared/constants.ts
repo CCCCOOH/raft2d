@@ -1,4 +1,5 @@
 export * from './gameConfig.js';
+export * from './rooms.js';
 
 export const TILE_SIZE = 2.0;
 export const MAX_PLAYERS = 4;

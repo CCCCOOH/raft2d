@@ -737,8 +737,188 @@ export class RaftSimulation {
   }
 
   // -------------------------------------------------------------------------
-  // Save / Load World Persistence
+  // Save / Load World Persistence + Per-Player Cloud Save Separation
   // -------------------------------------------------------------------------
+  exportPlayerSave(
+    playerId: string,
+    worldId: string,
+    playerToken: string
+  ): import('./types.js').PlayerWorldSave | null {
+    const p = this.players.get(playerId);
+    if (!p) return null;
+    return {
+      version: 1,
+      worldId,
+      playerToken,
+      name: p.name,
+      charIndex: p.charIndex,
+      inventory: p.inventory.map((s) => (s ? { ...s } : null)),
+      equipment: {
+        head: p.equipment.head ? { ...p.equipment.head } : null,
+        body: p.equipment.body ? { ...p.equipment.body } : null,
+        legs: p.equipment.legs ? { ...p.equipment.legs } : null,
+        back: p.equipment.back ? { ...p.equipment.back } : null,
+        feet: p.equipment.feet ? { ...p.equipment.feet } : null,
+        accessory: p.equipment.accessory ? { ...p.equipment.accessory } : null,
+      },
+      selectedHotbar: clamp(Math.floor(p.selectedHotbar || 0), 0, CONTAINER_CONFIG.HOTBAR_SLOTS - 1),
+      hp: p.hp,
+      maxHp: p.maxHp,
+      hunger: p.hunger,
+      bonusHunger: p.bonusHunger,
+      thirst: p.thirst,
+      bonusThirst: p.bonusThirst,
+      oxygen: p.oxygen,
+      maxOxygen: p.maxOxygen,
+      downed: p.downed,
+      floor: p.floor === 1 ? 1 : 0,
+      x: p.x,
+      z: p.z,
+      onIslandId: p.onIslandId ?? null,
+      worldX: p.worldX,
+      worldZ: p.worldZ,
+      caughtCount: p.caughtCount,
+      sharkHits: p.sharkHits,
+      savedAt: new Date().toISOString(),
+    };
+  }
+
+  private findSafeRaftSpawnNear(targetX: number, targetZ: number): { x: number; z: number; floor: FloorLevel } {
+    let bestTile: TileState | null = null;
+    let bestDistSq = Infinity;
+    for (const t of this.tiles.values()) {
+      if (t.floor !== 0) continue;
+      const pos = tileToWorld(t.gx, t.gz);
+      const dx = pos.x - targetX;
+      const dz = pos.z - targetZ;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        bestTile = t;
+      }
+    }
+    if (bestTile) {
+      const pos = tileToWorld(bestTile.gx, bestTile.gz);
+      return { x: pos.x, z: pos.z, floor: 0 };
+    }
+    const fallback = tileToWorld(STARTER_TILES[0][0], STARTER_TILES[0][1]);
+    return { x: fallback.x, z: fallback.z, floor: 0 };
+  }
+
+  applyPlayerSave(playerId: string, save: import('./types.js').PlayerWorldSave): boolean {
+    const p = this.players.get(playerId);
+    if (!p) return false;
+
+    const slots = save.inventory.map((s) => (s ? { ...s } : null));
+    while (slots.length < CONTAINER_CONFIG.PLAYER_TOTAL_SLOTS) {
+      slots.push(null);
+    }
+    p.inventory = slots.slice(0, CONTAINER_CONFIG.PLAYER_TOTAL_SLOTS);
+    p.equipment = {
+      head: save.equipment.head ? { ...save.equipment.head } : null,
+      body: save.equipment.body ? { ...save.equipment.body } : null,
+      legs: save.equipment.legs ? { ...save.equipment.legs } : null,
+      back: save.equipment.back ? { ...save.equipment.back } : null,
+      feet: save.equipment.feet ? { ...save.equipment.feet } : null,
+      accessory: save.equipment.accessory ? { ...save.equipment.accessory } : null,
+    };
+    p.selectedHotbar = clamp(Math.floor(save.selectedHotbar || 0), 0, CONTAINER_CONFIG.HOTBAR_SLOTS - 1);
+    p.input.selectedHotbar = p.selectedHotbar;
+    p.maxHp = Math.max(50, Number(save.maxHp) || SURVIVAL_CONFIG.PLAYER_MAX_HP);
+    p.downed = Boolean(save.downed);
+    p.hp = p.downed
+      ? 0
+      : clamp(Number(save.hp) || p.maxHp, 1, p.maxHp);
+    p.hunger = clamp(Number(save.hunger) || 0, 0, SURVIVAL_CONFIG.PLAYER_MAX_HUNGER);
+    p.bonusHunger = clamp(Number(save.bonusHunger) || 0, 0, 100);
+    p.thirst = clamp(Number(save.thirst) || 0, 0, SURVIVAL_CONFIG.PLAYER_MAX_THIRST);
+    p.bonusThirst = clamp(Number(save.bonusThirst) || 0, 0, 100);
+    p.maxOxygen = Math.max(SURVIVAL_CONFIG.BASE_MAX_OXYGEN, Number(save.maxOxygen) || SURVIVAL_CONFIG.BASE_MAX_OXYGEN);
+    p.oxygen = clamp(Number(save.oxygen) || p.maxOxygen, 25, p.maxOxygen);
+    p.caughtCount = Math.max(0, Math.floor(Number(save.caughtCount) || 0));
+    p.sharkHits = Math.max(0, Math.floor(Number(save.sharkHits) || 0));
+
+    // Safe position recovery: preserve exact raft/island position when valid, else fallback to nearest safe 1F tile
+    const sx = Number(save.x);
+    const sz = Number(save.z);
+    const desiredFloor: FloorLevel = save.floor === 1 ? 1 : 0;
+    let restoredSafe = false;
+
+    if (Number.isFinite(sx) && Number.isFinite(sz)) {
+      const { gx, gz } = worldToTile(sx, sz);
+      if (desiredFloor === 1 && this.tiles.has(tileKey(gx, gz, 1))) {
+        p.x = sx;
+        p.z = sz;
+        p.floor = 1;
+        p.inWater = false;
+        p.diving = false;
+        p.onIslandId = null;
+        p.surface = 'deck';
+        restoredSafe = true;
+      } else if (this.tiles.has(tileKey(gx, gz, 0))) {
+        p.x = sx;
+        p.z = sz;
+        p.floor = 0;
+        p.inWater = false;
+        p.diving = false;
+        p.onIslandId = null;
+        p.surface = 'deck';
+        restoredSafe = true;
+      } else if (
+        save.onIslandId &&
+        Number.isFinite(save.worldX) &&
+        Number.isFinite(save.worldZ)
+      ) {
+        const isl = this.islands.find((i) => i.id === save.onIslandId);
+        if (isl) {
+          const dIsl = Math.hypot((save.worldX as number) - isl.wx, (save.worldZ as number) - isl.wz);
+          const raftToIsl = Math.hypot(isl.wx - this.nav.raftX, isl.wz - this.nav.raftZ);
+          if (dIsl <= isl.radius + 1.5 && raftToIsl <= 80) {
+            const loc = oceanWorldToLocal(
+              save.worldX as number,
+              save.worldZ as number,
+              this.nav.raftX,
+              this.nav.raftZ,
+              this.nav.raftHeading
+            );
+            p.x = loc.lx;
+            p.z = loc.lz;
+            p.worldX = save.worldX;
+            p.worldZ = save.worldZ;
+            p.floor = 0;
+            p.inWater = false;
+            p.diving = false;
+            p.onIslandId = isl.id;
+            p.surface = 'island';
+            restoredSafe = true;
+          }
+        }
+      }
+    }
+
+    if (!restoredSafe) {
+      const safe = this.findSafeRaftSpawnNear(Number.isFinite(sx) ? sx : 0, Number.isFinite(sz) ? sz : 0);
+      p.x = safe.x;
+      p.z = safe.z;
+      p.floor = safe.floor;
+      p.inWater = false;
+      p.diving = false;
+      p.onIslandId = null;
+      p.surface = 'deck';
+    }
+
+    if (!p.onIslandId) {
+      const wp = localToOceanWorld(p.x, p.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+      p.worldX = wp.wx;
+      p.worldZ = wp.wz;
+    }
+    p.vx = 0;
+    p.vz = 0;
+    p.hook = this.createIdleHook(p.x, p.z);
+    this.lastPlayerInvSigs.delete(playerId);
+    return true;
+  }
+
   exportSave(): SaveFilePayload {
     const playerInventories: SaveFilePayload['playerInventories'] = {};
     for (const p of this.players.values()) {
@@ -761,6 +941,24 @@ export class RaftSimulation {
         bonusThirst: p.bonusThirst,
       };
     }
+
+    const islandStates = this.islands
+      .filter(
+        (isl) =>
+          isl.visited ||
+          isl.completed ||
+          isl.puzzleProgress > 0 ||
+          (isl.sinkProgress ?? 0) > 0 ||
+          isl.nodes.some((n) => n.harvested)
+      )
+      .map((isl) => ({
+        id: isl.id,
+        visited: isl.visited,
+        completed: isl.completed,
+        puzzleProgress: isl.puzzleProgress,
+        harvestedNodeIds: isl.nodes.filter((n) => n.harvested).map((n) => n.id),
+        sinkProgress: isl.sinkProgress,
+      }));
 
     return {
       version: 2,
@@ -798,6 +996,7 @@ export class RaftSimulation {
       animals: this.animals.map((a) => ({ ...a })),
       visitedIslands: this.islands.filter((i) => i.visited).map((i) => i.id),
       completedIslands: [...this.story.completedIslands],
+      islandStates,
       playerInventories,
       stats: {
         elapsed: this.elapsed,
@@ -871,19 +1070,42 @@ export class RaftSimulation {
     };
     this.animals = (data.animals || []).map((a) => ({ ...a }));
     this.islands = createStoryIslands();
+    this.generatedChunks.clear();
+    this.ensureNearbyChunks(true);
+
+    const islandStateMap = new Map(
+      (data.islandStates || []).map((st) => [st.id, st])
+    );
     for (const isl of this.islands) {
       if (data.visitedIslands?.includes(isl.id)) isl.visited = true;
       if (isl.storyId && data.completedIslands?.includes(isl.storyId)) isl.completed = true;
+      const savedIsl = islandStateMap.get(isl.id);
+      if (savedIsl) {
+        isl.visited = savedIsl.visited || isl.visited;
+        isl.completed = savedIsl.completed || isl.completed;
+        isl.puzzleProgress = Math.max(isl.puzzleProgress, savedIsl.puzzleProgress || 0);
+        if (typeof savedIsl.sinkProgress === 'number') {
+          isl.sinkProgress = savedIsl.sinkProgress;
+        }
+        if (Array.isArray(savedIsl.harvestedNodeIds) && savedIsl.harvestedNodeIds.length > 0) {
+          const hSet = new Set(savedIsl.harvestedNodeIds);
+          for (const node of isl.nodes) {
+            if (hSet.has(node.id)) {
+              node.harvested = true;
+              node.hp = 0;
+            }
+          }
+        }
+      }
     }
-    this.generatedChunks.clear();
-    this.ensureNearbyChunks(true);
+
     this.maxTiles = Math.max(data.stats?.maxTiles ?? 0, this.tiles.size);
     this.totalCaught = data.stats?.totalCaught ?? 0;
     this.sharksKilled = data.stats?.sharksKilled ?? 0;
     this.enemiesKilled = data.stats?.enemiesKilled ?? 0;
     this.distanceSailed = data.stats?.distanceSailed ?? 0;
 
-    // Restore player inventories if matching by name
+    // Restore player inventories if matching by name (fallback for legacy saveData payloads)
     for (const p of this.players.values()) {
       const saved = data.playerInventories?.[p.name];
       if (!saved) continue;

@@ -1,33 +1,84 @@
-import { CONTAINER_CONFIG, DT_FIXED, tileToWorld } from '../shared/constants';
+import { CONTAINER_CONFIG, DT_FIXED, sanitizeRoomCode, tileToWorld } from '../shared/constants';
 import { HOTBAR_ACTION_IDS, keybindings, normalizeKeyToken } from '../shared/keybindings';
-import type { BuildMode, GameSnapshot, SurfaceZone } from '../shared/types';
+import { RaftSimulation } from '../shared/simulation';
+import type {
+  BuildMode,
+  CloudSaveStatus,
+  CloudWorldSummary,
+  GameSnapshot,
+  RoomPublicSummary,
+  SurfaceZone,
+} from '../shared/types';
 import { GameNetwork } from './network';
 import { LocalPlayerPredictor, type PredictedLocalState } from './prediction';
 import { GameRenderer, type HoverInfo } from './render';
+import { userSettings, type UserSettings } from './settings';
 import { sound } from './sound';
 import './styles.css';
 import { NetTelemetryRecorder } from './telemetry';
-import { DebugModifierPanel, ExtendedUIPanels, GameUI, RoomChatUI } from './ui';
+import {
+  ConnectionOverlayUI,
+  DebugModifierPanel,
+  ExtendedUIPanels,
+  GameUI,
+  PauseMenuUI,
+  RoomChatUI,
+  ServerBrowserUI,
+  TitleScreenUI,
+  UnifiedSettingsUI,
+  type AppViewState,
+} from './ui';
 
-function readOrCreateRoomCode(): string {
-  const params = new URLSearchParams(window.location.search);
-  const existing = (params.get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
-  if (existing) return existing;
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let code = '';
-  for (let i = 0; i < 4; i++) {
-    code += alphabet[Math.floor(Math.random() * alphabet.length)];
+const PROFILE_STORAGE_KEY = 'raft2d_player_profile_v1';
+
+function loadSavedProfile(): { name?: string; charIndex?: number } {
+  try {
+    const raw = window.localStorage.getItem(PROFILE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as { name?: unknown; charIndex?: unknown };
+    return {
+      name:
+        typeof parsed.name === 'string' && parsed.name.trim()
+          ? parsed.name.trim().slice(0, 10)
+          : undefined,
+      charIndex:
+        typeof parsed.charIndex === 'number' && Number.isInteger(parsed.charIndex)
+          ? parsed.charIndex
+          : undefined,
+    };
+  } catch {
+    return {};
   }
-  const url = new URL(window.location.href);
-  url.searchParams.set('room', code);
-  window.history.replaceState({}, '', url.toString());
-  return code;
+}
+
+function saveProfile(name: string, charIndex: number): void {
+  try {
+    window.localStorage.setItem(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({ name: name.slice(0, 10), charIndex })
+    );
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+}
+
+function readUrlRoomCode(): string {
+  const params = new URLSearchParams(window.location.search);
+  return sanitizeRoomCode(params.get('room') || '');
 }
 
 function setUrlRoomCode(code: string): void {
   const url = new URL(window.location.href);
   url.searchParams.set('room', code);
   window.history.replaceState({}, '', url.toString());
+}
+
+function clearUrlRoomCode(): void {
+  const url = new URL(window.location.href);
+  if (url.searchParams.has('room')) {
+    url.searchParams.delete('room');
+    window.history.replaceState({}, '', url.toString());
+  }
 }
 
 const urlParams = new URLSearchParams(window.location.search);
@@ -44,21 +95,47 @@ const grainCanvas = document.getElementById('grain-overlay') as HTMLCanvasElemen
 const worldLabels = document.getElementById('world-labels') as HTMLDivElement;
 const uiRoot = document.getElementById('ui-root') as HTMLDivElement;
 
-const initialRoom = readOrCreateRoomCode();
-const telemetry = new NetTelemetryRecorder(urlTelemetryRequested);
+const initialUrlRoom = readUrlRoomCode();
+const telemetry = new NetTelemetryRecorder(urlTelemetryRequested || userSettings.get().telemetryEnabled);
 const renderer = new GameRenderer(sceneCanvas, grainCanvas, worldLabels);
 const predictor = new LocalPlayerPredictor(telemetry);
-if (urlLowSpecRequested) {
-  renderer.setLowSpecMode(true);
-}
 
+// Lightweight local procedural raft simulation used solely for the animated 2.5D Title/Lobby sea backdrop
+const titleDemoSim = new RaftSimulation('TITLE', 202604, 'peaceful');
+titleDemoSim.startGame('peaceful');
+titleDemoSim.clock.timeOfDay = 0.36;
+{
+  const demoTile = titleDemoSim.tiles.get('0,0');
+  if (demoTile) {
+    demoTile.station = 'sail';
+    demoTile.stationToggle = true;
+  }
+  const lanternTile = titleDemoSim.tiles.get('-1,-1');
+  if (lanternTile) {
+    lanternTile.station = 'lantern';
+    lanternTile.stationToggle = true;
+  }
+}
+let titleDemoAccum = 0;
+
+let appView: AppViewState = initialUrlRoom ? 'playing' : 'title';
 let latestSnapshot: GameSnapshot | null = null;
 let latestPredicted: PredictedLocalState | undefined;
 let lastTrackedSurface: SurfaceZone | null = null;
 let lastTrackedInWater: boolean | null = null;
 let lastMoveMx = 0;
 let lastMoveMz = 0;
-let inLobbyModal = true;
+let inLobbyModal = Boolean(initialUrlRoom);
+let cloudSaveStatus: CloudSaveStatus = 'idle';
+let cloudLastSavedAt: number | null = null;
+let cachedCloudWorlds: CloudWorldSummary[] = [];
+let pendingJoin: {
+  roomId: string;
+  enterPlayOnWelcome: boolean;
+  startIfLobby?: boolean;
+  roomPreview?: RoomPublicSummary;
+  password?: string;
+} | null = null;
 let selectedHotbar = 0;
 let buildMode: BuildMode = 'none';
 let buildRotation = 0;
@@ -71,9 +148,9 @@ const keys = new Set<string>();
 
 const debugPanel = new DebugModifierPanel({
   onSendDebug: (cmd) => network.sendDebug(cmd),
-  onToggleLowSpec: (enabled) => renderer.setLowSpecMode(enabled),
+  onToggleLowSpec: (enabled) => userSettings.update({ lowSpecMode: enabled }),
   isLowSpec: () => renderer.isLowSpecMode(),
-  onToggleTelemetry: (enabled) => telemetry.setEnabled(enabled),
+  onToggleTelemetry: (enabled) => userSettings.update({ telemetryEnabled: enabled }),
   isTelemetryEnabled: () => telemetry.isEnabled(),
 });
 if (import.meta.env.DEV || urlDebugRequested) {
@@ -82,13 +159,13 @@ if (import.meta.env.DEV || urlDebugRequested) {
 
 const roomChat = new RoomChatUI({
   onSend: (text) => {
-    // Allow host / client command `/debug` to toggle debug panel when server permits
     if (text === '/debug' || text === '/debug on' || text === '/debug off') {
       if (!network.debugAllowed && !import.meta.env.DEV) {
         ui.showToast('服务端未开启调试工具（需 ENABLE_DEBUG_TOOLS=true）', 'error');
         return;
       }
-      const next = text === '/debug off' ? false : text === '/debug on' ? true : !debugPanel.isEnabled();
+      const next =
+        text === '/debug off' ? false : text === '/debug on' ? true : !debugPanel.isEnabled();
       debugPanel.setEnabled(next);
       ui.showToast(`Debug 面板已${next ? '显示（左上角）' : '隐藏'}`, 'info');
       return;
@@ -106,19 +183,74 @@ const roomChat = new RoomChatUI({
 });
 
 const network = new GameNetwork({
-  onWelcome: ({ playerId, roomCode, debugAllowed, chatHistory }) => {
+  onWelcome: ({ playerId, playerToken, roomCode, worldName, lastSavedAt, debugAllowed, chatHistory, roomInfo }) => {
     network.playerId = playerId;
+    if (playerToken) {
+      titleScreen.setIdentityReady(playerToken);
+    }
     predictor.reset();
+    lastTrackedSurface = null;
+    lastTrackedInWater = null;
+    selectedHotbar = 0;
+    buildMode = 'none';
+    cloudLastSavedAt = lastSavedAt ?? null;
+    cloudSaveStatus = lastSavedAt ? 'saved' : 'idle';
     setUrlRoomCode(roomCode);
+    ui.setRoomInfo(roomInfo ?? null);
+    extPanels.setCloudSaveStatus(cloudSaveStatus, cloudLastSavedAt, worldName ?? roomInfo?.worldName);
     if (debugAllowed && (import.meta.env.DEV || urlDebugRequested)) {
       debugPanel.setEnabled(true);
     } else if (!debugAllowed && !import.meta.env.DEV) {
       debugPanel.setEnabled(false);
     }
-    if (chatHistory.length > 0) {
-      roomChat.setHistory(chatHistory);
+    roomChat.setHistory(chatHistory);
+
+    const enterPlay = Boolean(pendingJoin?.enterPlayOnWelcome);
+    pendingJoin = null;
+    appView = 'playing';
+    titleScreen.close();
+    serverBrowser.close();
+    pauseMenu.close();
+    connOverlay.hide();
+    serverBrowser.setActiveRoomState(true, roomCode);
+
+    if (enterPlay) {
+      inLobbyModal = false;
+      ui.enterPlayMode();
+      roomChat.setVisible(true);
+    } else {
+      inLobbyModal = true;
+      ui.setLobbyHidden(false);
+      roomChat.setVisible(false);
     }
     uiDirty = true;
+  },
+  onRoomInfo: (roomInfo) => {
+    ui.setRoomInfo(roomInfo);
+    if (roomInfo.lastSavedAt) {
+      cloudLastSavedAt = roomInfo.lastSavedAt;
+      if (cloudSaveStatus === 'idle') cloudSaveStatus = 'saved';
+      extPanels.setCloudSaveStatus(cloudSaveStatus, cloudLastSavedAt, roomInfo.worldName);
+    }
+    if (pauseMenu.isOpen()) {
+      pauseMenu.updateRoomInfo(roomInfo);
+    }
+    serverBrowser.setActiveRoomState(true, roomInfo.roomId);
+    uiDirty = true;
+  },
+  onSaveStatus: (status, savedAt, message) => {
+    cloudSaveStatus = status;
+    if (savedAt) cloudLastSavedAt = savedAt;
+    extPanels.setCloudSaveStatus(status, cloudLastSavedAt, network.worldName);
+    if (pauseMenu.isOpen()) {
+      pauseMenu.updateSaveStatus(status, cloudLastSavedAt, message);
+    }
+    if (status === 'error' && message) {
+      ui.showToast(message, 'error');
+    }
+  },
+  onLeftRoom: () => {
+    clearLocalSessionState();
   },
   onState: (state) => {
     latestSnapshot = state;
@@ -129,7 +261,78 @@ const network = new GameNetwork({
   onPing: (pingMs) => {
     ui.updateNetTelemetry(renderer.getPerfStats().fps, pingMs);
   },
-  onError: (msg) => {
+  onReconnecting: ({ attempt, maxAttempts, roomCode }) => {
+    appView = 'reconnecting';
+    pauseMenu.close();
+    connOverlay.showReconnecting(roomCode, attempt, maxAttempts);
+  },
+  onReconnectExhausted: (roomCode) => {
+    appView = 'error';
+    pauseMenu.close();
+    connOverlay.showError({
+      title: `无法连接到房间 #${roomCode}`,
+      message: '已多次尝试重连均未成功。房间可能已关闭或网络异常，你的云存档已在服务端安全保留。',
+      allowRetry: false,
+    });
+  },
+  onError: (msg, code, roomId) => {
+    const failedJoin = pendingJoin;
+    if (code === 'INVALID_PASSWORD' || code === 'PASSWORD_REQUIRED') {
+      if (serverBrowser.isPasswordModalOpen()) {
+        serverBrowser.showPasswordError(msg);
+      } else {
+        const preview = failedJoin?.roomPreview ?? {
+          roomId: roomId || failedJoin?.roomId || '',
+          title: `房间 #${roomId || failedJoin?.roomId || ''}`,
+          description: '',
+          hasPassword: true,
+          maxPlayers: 4,
+          currentPlayers: 0,
+          day: 1,
+          difficulty: 'normal',
+          status: 'waiting',
+          hostName: '船长',
+          updatedAt: Date.now(),
+        };
+        if (!serverBrowser.isOpen()) {
+          openLobbyView();
+        }
+        serverBrowser.openPasswordPrompt(preview, msg);
+      }
+      return;
+    }
+
+    if (code === 'REPLACED_BY_NEW_SESSION') {
+      clearLocalSessionState();
+      clearUrlRoomCode();
+      appView = 'error';
+      connOverlay.showError({
+        title: '已在另一窗口连接该房间',
+        message: '你在另一浏览器标签页重新加入了同一房间，当前页面已安全断开以避免重复角色。',
+        allowRetry: false,
+      });
+      return;
+    }
+
+    if (code === 'ROOM_FULL' || code === 'ROOM_NOT_FOUND') {
+      pendingJoin = null;
+      serverBrowser.closePasswordModal(false);
+      const hasActiveRoom = Boolean(network.roomCode && latestSnapshot);
+      if (!hasActiveRoom) {
+        clearLocalSessionState();
+        appView = 'error';
+        connOverlay.showError({
+          title: code === 'ROOM_FULL' ? '房间人数已满' : '房间不存在或已关闭',
+          message: msg,
+          allowRetry: false,
+        });
+      } else {
+        openLobbyView(msg);
+      }
+      ui.showToast(msg, 'error');
+      return;
+    }
+
     ui.showError(msg);
     ui.showToast(msg, 'error');
   },
@@ -137,6 +340,118 @@ const network = new GameNetwork({
     ui.setConnectionStatus(connected);
   },
 });
+
+function clearLocalSessionState(): void {
+  pendingJoin = null;
+  inLobbyModal = false;
+  latestSnapshot = null;
+  latestPredicted = undefined;
+  lastTrackedSurface = null;
+  lastTrackedInWater = null;
+  lastUiTick = -1;
+  selectedHotbar = 0;
+  buildMode = 'none';
+  cloudSaveStatus = 'idle';
+  cloudLastSavedAt = null;
+  keys.clear();
+  leftHeld = false;
+  lastMoveMx = 0;
+  lastMoveMz = 0;
+  predictor.reset();
+  ui.closeAllModals();
+  ui.setRoomInfo(null);
+  ui.setLobbyHidden(true);
+  ui.setHudHidden(true);
+  extPanels.hideAll();
+  extPanels.setCloudSaveStatus('idle', null, null);
+  roomChat.setVisible(false);
+  roomChat.setHistory([]);
+  pauseMenu.close();
+  serverBrowser.setActiveRoomState(false, null);
+  uiDirty = true;
+}
+
+function stopPlayerMovement(): void {
+  keys.clear();
+  leftHeld = false;
+  lastMoveMx = 0;
+  lastMoveMz = 0;
+  predictor.lockStop();
+  sendCurrentInput(true, 0);
+}
+
+async function refreshCloudWorldsForUI(): Promise<CloudWorldSummary[]> {
+  const res = await network.fetchWorlds();
+  if (res.ok) {
+    cachedCloudWorlds = res.worlds;
+    titleScreen.setCloudWorlds(res.worlds);
+    return res.worlds;
+  }
+  return cachedCloudWorlds;
+}
+
+function openTitleView(): void {
+  appView = 'title';
+  connOverlay.hide();
+  pauseMenu.close();
+  serverBrowser.close();
+  ui.closeAllModals();
+  ui.setLobbyHidden(true);
+  ui.setHudHidden(true);
+  extPanels.hideAll();
+  roomChat.setVisible(false);
+  titleScreen.open();
+  void refreshCloudWorldsForUI();
+  uiDirty = true;
+}
+
+function openLobbyView(
+  bannerError?: string,
+  extra?: { openCreateMode?: 'new' | 'continue'; returnToTitleOnCreateClose?: boolean }
+): void {
+  stopPlayerMovement();
+  ui.closeAllModals();
+  extPanels.closeAll();
+  pauseMenu.close();
+  connOverlay.hide();
+  titleScreen.close();
+  if (inLobbyModal) {
+    ui.setLobbyHidden(true);
+  }
+  appView = 'lobby';
+  const hasActiveRoom = Boolean(network.roomCode && latestSnapshot);
+  serverBrowser.open({
+    inActiveRoom: hasActiveRoom,
+    activeRoomId: hasActiveRoom ? network.roomCode : null,
+    bannerError,
+    openCreateMode: extra?.openCreateMode,
+    returnToTitleOnCreateClose: extra?.returnToTitleOnCreateClose,
+  });
+  uiDirty = true;
+}
+
+async function safeExitCurrentRoom(dest: 'lobby' | 'title'): Promise<void> {
+  stopPlayerMovement();
+  await network.saveAndLeave();
+  clearLocalSessionState();
+  clearUrlRoomCode();
+  void refreshCloudWorldsForUI();
+  if (dest === 'title') {
+    openTitleView();
+  } else {
+    openLobbyView();
+    serverBrowser.showBanner('已自动保存云存档并安全退出房间', 'info');
+  }
+}
+
+function openPauseMenuOverlay(): void {
+  if (inLobbyModal || !latestSnapshot || appView !== 'playing') return;
+  stopPlayerMovement();
+  ui.closeAllModals();
+  extPanels.closeAll();
+  pauseMenu.open(network.roomInfo, cloudSaveStatus, cloudLastSavedAt);
+  uiDirty = true;
+}
 
 function selectHotbar(idx: number): void {
   selectedHotbar = Math.max(0, Math.min(CONTAINER_CONFIG.HOTBAR_SLOTS - 1, idx));
@@ -161,16 +476,47 @@ const extPanels = new ExtendedUIPanels(network, {
   onToast: (msg, kind) => {
     ui.showToast(msg, kind);
   },
-  onSaveImported: (roomCode) => {
-    if (inLobbyModal) {
-      inLobbyModal = false;
-      ui.enterPlayMode();
-      roomChat.setVisible(true);
-    }
-    uiDirty = true;
-    setUrlRoomCode(roomCode);
-  },
 });
+
+function joinRoomFromBrowser(room: RoomPublicSummary, password?: string, startIfLobby = false): void {
+  sound.unlock();
+  const prof = serverBrowser.getProfile();
+  saveProfile(prof.name, prof.charIndex);
+  ui.setProfile(prof.name, prof.charIndex);
+  titleScreen.syncProfile(prof.name, prof.charIndex);
+  pendingJoin = {
+    roomId: room.roomId,
+    enterPlayOnWelcome: startIfLobby || room.status !== 'waiting',
+    startIfLobby,
+    roomPreview: room,
+    password,
+  };
+  network.connectAndJoin(room.roomId, prof.name, prof.charIndex, startIfLobby, room.difficulty, {
+    password,
+    createIfMissing: false,
+  });
+}
+
+async function handleQuickJoinByCode(code: string): Promise<void> {
+  const res = await network.fetchRoom(code);
+  if (!res.ok) {
+    serverBrowser.showBanner(res.error || `房间 ${code} 不存在或已关闭`, 'error');
+    return;
+  }
+  const room = res.room;
+  if (room.currentPlayers >= room.maxPlayers && room.roomId !== network.roomCode) {
+    serverBrowser.showBanner(
+      `房间 ${room.title} (#${room.roomId}) 已满 (${room.currentPlayers}/${room.maxPlayers})`,
+      'error'
+    );
+    return;
+  }
+  if (room.hasPassword) {
+    serverBrowser.openPasswordPrompt(room);
+    return;
+  }
+  joinRoomFromBrowser(room);
+}
 
 const ui = new GameUI(
   uiRoot,
@@ -178,16 +524,35 @@ const ui = new GameUI(
   {
     onJoinOrStart: (roomCode, name, charIndex) => {
       sound.unlock();
-      const code = roomCode || initialRoom;
-      setUrlRoomCode(code);
-      inLobbyModal = false;
-      uiDirty = true;
-      ui.enterPlayMode();
-      roomChat.setVisible(true);
-      network.connectAndJoin(code, name, charIndex, true, extPanels.getSelectedDifficulty());
+      saveProfile(name, charIndex);
+      serverBrowser.syncProfile(name, charIndex);
+      titleScreen.syncProfile(name, charIndex);
+      const code = sanitizeRoomCode(roomCode) || network.roomCode || initialUrlRoom || 'RAFT';
+      if (network.roomCode && code === network.roomCode) {
+        setUrlRoomCode(code);
+        inLobbyModal = false;
+        appView = 'playing';
+        uiDirty = true;
+        ui.enterPlayMode();
+        roomChat.setVisible(true);
+        network.send({ type: 'startGame' });
+        return;
+      }
+      pendingJoin = {
+        roomId: code,
+        enterPlayOnWelcome: true,
+        startIfLobby: true,
+      };
+      network.connectAndJoin(code, name, charIndex, true, extPanels.getSelectedDifficulty(), {
+        createIfMissing: true,
+      });
     },
     onProfileChange: (name, charIndex) => {
-      if (network.connected) {
+      saveProfile(name, charIndex);
+      serverBrowser.syncProfile(name, charIndex);
+      titleScreen.syncProfile(name, charIndex);
+      void network.ensureIdentity(name, charIndex);
+      if (network.connected && network.roomCode) {
         network.updateProfile(name, charIndex);
       }
     },
@@ -222,6 +587,19 @@ const ui = new GameUI(
       extPanels.toggleBuildDrawer();
       uiDirty = true;
     },
+    onOpenServerBrowser: () => {
+      openLobbyView();
+    },
+    onOpenPauseMenu: () => {
+      openPauseMenuOverlay();
+    },
+    onOpenSettings: () => {
+      stopPlayerMovement();
+      ui.closeAllModals();
+      extPanels.closeAll();
+      unifiedSettings.open('controls');
+      uiDirty = true;
+    },
     onRestart: () => {
       sound.unlock();
       selectedHotbar = 0;
@@ -231,19 +609,274 @@ const ui = new GameUI(
       network.restartGame();
     },
     onCopyInvite: (roomCode) => {
-      const code = roomCode || initialRoom;
-      setUrlRoomCode(code);
+      const code = sanitizeRoomCode(roomCode) || network.roomCode || initialUrlRoom;
+      if (code) setUrlRoomCode(code);
       const link = window.location.href;
       if (navigator.clipboard?.writeText) {
         navigator.clipboard.writeText(link).catch(() => {});
       }
     },
   },
-  initialRoom
+  initialUrlRoom || 'RAFT'
 );
 
-const initProf = ui.getProfile();
-network.connectAndJoin(initialRoom, initProf.name, initProf.charIndex, false);
+const savedProf = loadSavedProfile();
+const baseProf = ui.getProfile();
+const initialName = savedProf.name || baseProf.name;
+const initialChar = savedProf.charIndex !== undefined ? savedProf.charIndex : baseProf.charIndex;
+ui.setProfile(initialName, initialChar);
+
+const unifiedSettings = new UnifiedSettingsUI({
+  onToast: (msg, kind) => ui.showToast(msg, kind),
+  isDebugAvailable: () => Boolean(network.debugAllowed || import.meta.env.DEV || urlDebugRequested),
+  isDebugPanelEnabled: () => debugPanel.isEnabled(),
+  onToggleDebugPanel: (enabled) => debugPanel.setEnabled(enabled),
+});
+
+const pauseMenu = new PauseMenuUI({
+  onResume: () => {
+    uiDirty = true;
+  },
+  onCopyInvite: () => {
+    const code = network.roomCode || initialUrlRoom;
+    if (code) setUrlRoomCode(code);
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(window.location.href).catch(() => {});
+    }
+  },
+  onSaveNow: () => {
+    network.saveNow();
+  },
+  onOpenSettings: () => {
+    unifiedSettings.open('controls');
+  },
+  onExitToLobby: async () => {
+    await safeExitCurrentRoom('lobby');
+  },
+  onExitToTitle: async () => {
+    await safeExitCurrentRoom('title');
+  },
+});
+
+const connOverlay = new ConnectionOverlayUI({
+  onRetry: () => {
+    if (pendingJoin) {
+      network.retryNow();
+      return;
+    }
+    network.retryNow();
+  },
+  onGoLobby: () => {
+    network.cancelReconnect();
+    clearLocalSessionState();
+    clearUrlRoomCode();
+    openLobbyView();
+  },
+  onGoTitle: () => {
+    network.cancelReconnect();
+    clearLocalSessionState();
+    clearUrlRoomCode();
+    openTitleView();
+  },
+});
+
+const titleScreen = new TitleScreenUI(
+  renderer.getSprites(),
+  {
+    onOpenLobby: () => {
+      sound.unlock();
+      openLobbyView();
+    },
+    onContinueLatestWorld: async (world) => {
+      sound.unlock();
+      if (!world) {
+        openLobbyView(undefined, { openCreateMode: 'new', returnToTitleOnCreateClose: true });
+        return;
+      }
+      if (world.activeRoomId && world.activePlayers > 0) {
+        const res = await network.fetchRoom(world.activeRoomId);
+        if (res.ok) {
+          if (res.room.hasPassword) {
+            openLobbyView();
+            serverBrowser.openPasswordPrompt(res.room);
+            return;
+          }
+          joinRoomFromBrowser(res.room, undefined, true);
+          return;
+        }
+      }
+      const prof = serverBrowser.getProfile();
+      const created = await network.createRoom({
+        worldId: world.worldId,
+        title: world.name,
+        maxPlayers: 4,
+        difficulty: world.difficulty,
+        hostName: prof.name,
+        startImmediately: true,
+      });
+      if (created.ok) {
+        joinRoomFromBrowser(created.room, undefined, true);
+      } else if (created.code === 'WORLD_ALREADY_HOSTED' && created.activeRoomId) {
+        openLobbyView();
+        void handleQuickJoinByCode(created.activeRoomId);
+      } else {
+        openLobbyView(created.error, { openCreateMode: 'continue' });
+      }
+    },
+    onOpenCloudWorlds: () => {
+      sound.unlock();
+      openLobbyView(undefined, { openCreateMode: 'continue', returnToTitleOnCreateClose: true });
+    },
+    onOpenSettings: () => {
+      sound.unlock();
+      unifiedSettings.open('controls');
+    },
+    onProfileChange: (name, charIndex) => {
+      saveProfile(name, charIndex);
+      ui.setProfile(name, charIndex);
+      serverBrowser.syncProfile(name, charIndex);
+      void network.ensureIdentity(name, charIndex);
+    },
+  },
+  initialName,
+  initialChar
+);
+
+const serverBrowser = new ServerBrowserUI(
+  renderer.getSprites(),
+  {
+    onRefreshRooms: () => network.fetchRooms(),
+    onRefreshWorlds: async () => {
+      const res = await network.fetchWorlds();
+      if (res.ok) {
+        cachedCloudWorlds = res.worlds;
+        titleScreen.setCloudWorlds(res.worlds);
+      }
+      return res;
+    },
+    onRenameWorld: (worldId, name) => network.renameWorld(worldId, name),
+    onDeleteWorld: (worldId) => network.deleteWorld(worldId),
+    onCreateRoom: (req) => network.createRoom(req),
+    onJoinRoom: (room, password) => {
+      joinRoomFromBrowser(room, password, room.status !== 'waiting');
+    },
+    onQuickJoinCode: (code) => {
+      void handleQuickJoinByCode(code);
+    },
+    onProfileChange: (name, charIndex) => {
+      saveProfile(name, charIndex);
+      ui.setProfile(name, charIndex);
+      titleScreen.syncProfile(name, charIndex);
+      void network.ensureIdentity(name, charIndex);
+      if (network.connected && network.roomCode) {
+        network.updateProfile(name, charIndex);
+      }
+    },
+    onReturnToCurrentRoom: () => {
+      serverBrowser.close();
+      appView = 'playing';
+      if (inLobbyModal && latestSnapshot) {
+        ui.setLobbyHidden(false);
+      }
+      uiDirty = true;
+    },
+    onLeaveCurrentRoom: () => {
+      void safeExitCurrentRoom('lobby');
+    },
+    onBackToTitle: () => {
+      openTitleView();
+    },
+    onOpenSettings: () => {
+      unifiedSettings.open('controls');
+    },
+    onCancelPasswordPrompt: () => {
+      pendingJoin = null;
+      if (!network.roomCode) {
+        clearUrlRoomCode();
+      }
+    },
+  },
+  initialName,
+  initialChar
+);
+
+function applyUserSettings(s: UserSettings): void {
+  sound.setVolume(s.masterVolume / 100);
+  sound.setMuted(s.muted);
+  renderer.setLowSpecMode(urlLowSpecRequested || s.lowSpecMode);
+  ui.setNetMetricsVisible(s.showNetMetrics);
+  telemetry.setEnabled(urlTelemetryRequested || s.telemetryEnabled);
+  document.documentElement.style.setProperty('--raft-ui-scale', String(s.uiScale));
+}
+applyUserSettings(userSettings.get());
+const unsubUserSettings = userSettings.subscribe(applyUserSettings);
+
+async function bootstrapEntry(): Promise<void> {
+  network.ensureConnected();
+  const idRes = await network.ensureIdentity(initialName, initialChar);
+  if (idRes.ok) {
+    titleScreen.setIdentityReady(idRes.identity.token);
+  }
+  void refreshCloudWorldsForUI();
+
+  if (!initialUrlRoom) {
+    openTitleView();
+    return;
+  }
+
+  // Direct ?room=XXXX compatibility: inspect room before connecting
+  const lookup = await network.fetchRoom(initialUrlRoom);
+  if (lookup.ok) {
+    const room = lookup.room;
+    if (room.currentPlayers >= room.maxPlayers) {
+      clearLocalSessionState();
+      appView = 'error';
+      connOverlay.showError({
+        title: `房间 #${room.roomId} 已满`,
+        message: `房间「${room.title}」当前人数已满 (${room.currentPlayers}/${room.maxPlayers})，请选择其他房间或稍后重试。`,
+        allowRetry: false,
+      });
+      return;
+    }
+    if (room.hasPassword) {
+      clearLocalSessionState();
+      openLobbyView();
+      serverBrowser.openPasswordPrompt(room);
+      return;
+    }
+    // Public active room -> join into room lobby card (preserving #lobby-start-btn)
+    appView = 'playing';
+    inLobbyModal = true;
+    ui.setRoomInfo(room);
+    ui.setLobbyHidden(false);
+    const prof = ui.getProfile();
+    pendingJoin = {
+      roomId: room.roomId,
+      enterPlayOnWelcome: false,
+      roomPreview: room,
+    };
+    network.connectAndJoin(room.roomId, prof.name, prof.charIndex, false, undefined, {
+      createIfMissing: false,
+    });
+    return;
+  }
+
+  // Direct ?room=XXXX not active yet -> preserve legacy direct-link create/join compatibility
+  appView = 'playing';
+  inLobbyModal = true;
+  ui.setRoomCode(initialUrlRoom);
+  ui.setLobbyHidden(false);
+  const prof = ui.getProfile();
+  pendingJoin = {
+    roomId: initialUrlRoom,
+    enterPlayOnWelcome: false,
+  };
+  network.connectAndJoin(initialUrlRoom, prof.name, prof.charIndex, false, undefined, {
+    createIfMissing: true,
+  });
+}
+
+void bootstrapEntry();
 
 function getHeldHookId(): 'hookPlastic' | 'hookScrap' | 'hookTitanium' | null {
   if (buildMode !== 'none' || !latestSnapshot || !network.playerId) return null;
@@ -282,6 +915,11 @@ function isHoldingHook(): boolean {
 
 function isAnyModalOpen(): boolean {
   return (
+    titleScreen.isOpen() ||
+    serverBrowser.isOpen() ||
+    pauseMenu.isOpen() ||
+    unifiedSettings.isOpen() ||
+    connOverlay.isOpen() ||
     roomChat.isOpen() ||
     ui.isModalOpen(latestSnapshot, network.playerId) ||
     extPanels.isAnyOpen(latestSnapshot, network.playerId)
@@ -289,7 +927,7 @@ function isAnyModalOpen(): boolean {
 }
 
 function getLocalMoveIntent(): { mx: number; mz: number; blocking: boolean } {
-  const blocking = inLobbyModal || isAnyModalOpen();
+  const blocking = appView !== 'playing' || inLobbyModal || isAnyModalOpen();
   let mx = 0;
   let mz = 0;
   if (!blocking) {
@@ -306,7 +944,9 @@ function sendCurrentInput(
   recordDt = DT_FIXED,
   overrideMove?: { mx: number; mz: number }
 ): void {
-  if (inLobbyModal || !latestSnapshot || latestSnapshot.phase !== 'playing') return;
+  if (appView !== 'playing' || inLobbyModal || !latestSnapshot || latestSnapshot.phase !== 'playing') {
+    return;
+  }
   const intent = getLocalMoveIntent();
   const mx = overrideMove ? overrideMove.mx : intent.mx;
   const mz = overrideMove ? overrideMove.mz : intent.mz;
@@ -338,6 +978,7 @@ function sendCurrentInput(
 
 function flushMoveSegmentBeforeIntentChange(): void {
   if (
+    appView === 'playing' &&
     !inLobbyModal &&
     latestSnapshot?.phase === 'playing' &&
     inputAccum > 0.002 &&
@@ -351,17 +992,52 @@ function flushMoveSegmentBeforeIntentChange(): void {
   }
 }
 
-// Keyboard input routed exclusively through keybindings SSOT + Enter room chat
+// Keyboard input routed exclusively through keybindings SSOT + layered Escape navigation
 window.addEventListener('keydown', (e) => {
-  if (ui.handleKeyCapture(e)) {
+  if (unifiedSettings.handleKeyCapture(e) || ui.handleKeyCapture(e)) {
     keys.clear();
+    return;
+  }
+
+  if (unifiedSettings.isOpen()) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      unifiedSettings.close();
+      uiDirty = true;
+    }
+    return;
+  }
+
+  if (connOverlay.isOpen()) {
+    return;
+  }
+
+  if (serverBrowser.isOpen()) {
+    if (e.key === 'Escape') {
+      if (serverBrowser.handleEscape()) {
+        e.preventDefault();
+        uiDirty = true;
+      }
+    }
+    return;
+  }
+
+  if (titleScreen.isOpen()) {
+    return;
+  }
+
+  if (pauseMenu.isOpen()) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      pauseMenu.close();
+      uiDirty = true;
+    }
     return;
   }
 
   const tag = (e.target as HTMLElement | null)?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-  // Enter opens multiplayer room chat input when in gameplay!
   if (e.key === 'Enter' && !inLobbyModal && !roomChat.isOpen()) {
     const anyModal =
       ui.isModalOpen(latestSnapshot, network.playerId) ||
@@ -383,7 +1059,6 @@ window.addEventListener('keydown', (e) => {
 
   if (inLobbyModal) return;
 
-  // Flush exact partial movement dt on movement keydown so client/server dt stay 100% phase-locked!
   if (
     !wasPressed &&
     (k === keybindings.get('moveUp') ||
@@ -400,6 +1075,7 @@ window.addEventListener('keydown', (e) => {
 
   const cancelKey = keybindings.get('cancel');
   if (k === cancelKey || k === 'escape') {
+    e.preventDefault();
     if (extPanels.isAnyOpen(latestSnapshot, network.playerId)) {
       extPanels.closeAll();
       uiDirty = true;
@@ -412,11 +1088,12 @@ window.addEventListener('keydown', (e) => {
       uiDirty = true;
     } else if (buildMode !== 'none') {
       setBuildMode('none');
+    } else if (latestSnapshot && latestSnapshot.phase === 'playing') {
+      openPauseMenuOverlay();
     }
     return;
   }
 
-  // Hotbar 1-0
   const hbIdx = HOTBAR_ACTION_IDS.findIndex((id) => keybindings.get(id) === k);
   if (hbIdx !== -1) {
     if (!isAnyModalOpen()) {
@@ -461,15 +1138,23 @@ window.addEventListener('keydown', (e) => {
     }
   } else if (k === keybindings.get('settings')) {
     e.preventDefault();
+    stopPlayerMovement();
     if (extPanels.isAnyOpen(latestSnapshot, network.playerId)) extPanels.closeAll();
-    ui.toggleSettings();
+    ui.closeAllModals();
+    unifiedSettings.open('controls');
     uiDirty = true;
   } else if (k === keybindings.get('help')) {
     e.preventDefault();
     ui.toggleHelp();
     uiDirty = true;
   } else if (k === keybindings.get('rotateBuild')) {
-    if (!e.repeat && !isAnyModalOpen() && buildMode !== 'none' && buildMode !== 'demolish' && buildMode !== 'paint') {
+    if (
+      !e.repeat &&
+      !isAnyModalOpen() &&
+      buildMode !== 'none' &&
+      buildMode !== 'demolish' &&
+      buildMode !== 'paint'
+    ) {
       buildRotation = (buildRotation + Math.PI / 2) % (Math.PI * 2);
       ui.showToast(`已旋转角度 ${Math.round((buildRotation * 180) / Math.PI)}°`, 'info');
     }
@@ -570,6 +1255,7 @@ sceneCanvas.addEventListener('pointermove', (e) => {
 sceneCanvas.addEventListener('pointerdown', (e) => {
   sound.unlock();
   if (
+    appView !== 'playing' ||
     inLobbyModal ||
     isAnyModalOpen() ||
     !latestSnapshot ||
@@ -648,7 +1334,7 @@ sceneCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
 sceneCanvas.addEventListener(
   'wheel',
   (e) => {
-    if (inLobbyModal || isAnyModalOpen()) return;
+    if (appView !== 'playing' || inLobbyModal || isAnyModalOpen()) return;
     if (e.ctrlKey || e.shiftKey) {
       const next =
         (selectedHotbar + (e.deltaY > 0 ? 1 : CONTAINER_CONFIG.HOTBAR_SLOTS - 1)) %
@@ -679,12 +1365,20 @@ function frame(now: number): void {
       lastMoveMz = moveIntent.mz;
     }
 
+    const overlayBlocking =
+      titleScreen.isOpen() ||
+      serverBrowser.isOpen() ||
+      pauseMenu.isOpen() ||
+      unifiedSettings.isOpen() ||
+      connOverlay.isOpen();
     const modalOpen =
+      overlayBlocking ||
       roomChat.isOpen() ||
       ui.isModalOpen(latestSnapshot, network.playerId) ||
       extPanels.isAnyOpen(latestSnapshot, network.playerId);
     let hover: HoverInfo | null = null;
     if (
+      appView === 'playing' &&
       !inLobbyModal &&
       latestSnapshot.phase === 'playing' &&
       !modalOpen &&
@@ -693,11 +1387,10 @@ function frame(now: number): void {
       hover = renderer.computeHover(latestSnapshot, me, pointerX, pointerY, buildMode);
     }
 
-    // Advance prediction & reconciliation BEFORE flushing 20Hz uplink so pending + unsentMoveDt stay 100% phase-locked!
     const aimWorld = renderer.screenToWorld(pointerX, pointerY);
     const smoothNav = renderer.getSmoothNav(latestSnapshot.nav.raftHeading);
     const predictedLocal =
-      !inLobbyModal && latestSnapshot.phase === 'playing' && me
+      appView === 'playing' && !inLobbyModal && latestSnapshot.phase === 'playing' && me
         ? predictor.stepAndReconcile(
             latestSnapshot,
             me,
@@ -718,15 +1411,19 @@ function frame(now: number): void {
     latestPredicted = predictedLocal;
 
     inputAccum += dt;
-    while (inputAccum >= DT_FIXED && !inLobbyModal && latestSnapshot.phase === 'playing') {
+    while (
+      inputAccum >= DT_FIXED &&
+      appView === 'playing' &&
+      !inLobbyModal &&
+      latestSnapshot.phase === 'playing'
+    ) {
       inputAccum -= DT_FIXED;
       sendCurrentInput(false, DT_FIXED);
     }
-    if (inLobbyModal || latestSnapshot.phase !== 'playing') {
+    if (appView !== 'playing' || inLobbyModal || latestSnapshot.phase !== 'playing') {
       inputAccum = 0;
     }
 
-    // Immediately clear transient HUD toast & overhead hints on terrain switch or leaving water!
     if (predictedLocal) {
       const surfaceChanged =
         lastTrackedSurface !== null && lastTrackedSurface !== predictedLocal.surface;
@@ -757,7 +1454,6 @@ function frame(now: number): void {
       buildRotation
     );
 
-    // Step live runtime invariant assertions when telemetry is enabled
     if (telemetry.isEnabled() && predictedLocal && latestSnapshot.phase === 'playing') {
       const activeHints = renderer.getActiveTransientHints(now);
       const toastHint = ui.getActiveToastHint(now);
@@ -781,16 +1477,21 @@ function frame(now: number): void {
       );
     }
 
-    // Throttle DOM UI updates to snapshot changes or local UI interaction (saves ~80% DOM CPU!)
     if (latestSnapshot.tick !== lastUiTick || uiDirty) {
       lastUiTick = latestSnapshot.tick;
       uiDirty = false;
-      extPanels.update(latestSnapshot, network.playerId, inLobbyModal);
-      ui.update(latestSnapshot, network.playerId, selectedHotbar, buildMode, inLobbyModal);
+      extPanels.update(latestSnapshot, network.playerId, inLobbyModal, overlayBlocking);
+      ui.update(
+        latestSnapshot,
+        network.playerId,
+        selectedHotbar,
+        buildMode,
+        inLobbyModal,
+        overlayBlocking
+      );
     }
 
-    // Smooth ~15fps 2D radar sweep canvas update (only active when receiver is built & online)
-    extPanels.tickRadar(latestSnapshot, inLobbyModal);
+    extPanels.tickRadar(latestSnapshot, inLobbyModal || overlayBlocking);
 
     hudNetAccum += dt;
     if (hudNetAccum >= 0.45) {
@@ -801,7 +1502,7 @@ function frame(now: number): void {
         latestSnapshot,
         perf,
         network.pingMs,
-        inLobbyModal,
+        inLobbyModal || overlayBlocking,
         telemetry.isEnabled() ? telemetry.getReport() : null
       );
     }
@@ -811,21 +1512,56 @@ function frame(now: number): void {
       perfAccum = 0;
       sceneCanvas.dataset.raftPerf = JSON.stringify(renderer.getPerfStats());
     }
+  } else {
+    // Render live procedural 2.5D ocean & drifting raft backdrop on Title / Lobby / Error views!
+    titleDemoAccum += dt;
+    while (titleDemoAccum >= DT_FIXED) {
+      titleDemoAccum -= DT_FIXED;
+      titleDemoSim.step(DT_FIXED);
+    }
+    renderer.render(
+      titleDemoSim.snapshot(),
+      null,
+      'none',
+      null,
+      dt,
+      true,
+      { mx: 0, mz: 0 },
+      undefined,
+      undefined,
+      0
+    );
   }
 
   requestAnimationFrame(frame);
 }
 
-// Expose lightweight diagnostics hooks for telemetry, automated smoke scripts & perf checks
+// Expose lightweight diagnostics & view-state hooks for automated smoke/E2E verification
 (window as unknown as { __raftPerf?: () => ReturnType<GameRenderer['getPerfStats']> }).__raftPerf =
   () => renderer.getPerfStats();
 (window as unknown as { __raftTelemetry?: NetTelemetryRecorder }).__raftTelemetry = telemetry;
+(window as unknown as { __raftViewState?: () => unknown }).__raftViewState = () => ({
+  view: appView,
+  inLobbyModal,
+  roomCode: network.roomCode || null,
+  worldId: network.worldId,
+  worldName: network.worldName,
+  playerTokenPresent: Boolean(network.playerToken),
+  cloudSaveStatus,
+  cloudLastSavedAt,
+  pauseMenuOpen: pauseMenu.isOpen(),
+  settingsOpen: unifiedSettings.isOpen(),
+  titleOpen: titleScreen.isOpen(),
+  lobbyOpen: serverBrowser.isOpen(),
+  connOverlayOpen: connOverlay.isOpen(),
+});
 (window as unknown as { __raftDiagnostics?: () => unknown }).__raftDiagnostics = () => {
   const me = latestSnapshot?.players.find((p) => p.id === network.playerId) ?? null;
   const activeHints = renderer.getActiveTransientHints();
   const toastHint = ui.getActiveToastHint();
   if (toastHint) activeHints.push(toastHint);
   return {
+    view: appView,
     phase: latestSnapshot?.phase ?? null,
     tick: latestSnapshot?.tick ?? 0,
     pingMs: network.pingMs,
@@ -884,6 +1620,12 @@ function frame(now: number): void {
 };
 
 window.addEventListener('pagehide', () => {
+  unsubUserSettings();
+  titleScreen.dispose();
+  pauseMenu.dispose();
+  unifiedSettings.dispose();
+  connOverlay.dispose();
+  serverBrowser.dispose();
   debugPanel.dispose();
   roomChat.dispose();
   extPanels.dispose();

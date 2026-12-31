@@ -1,4 +1,4 @@
-import { tileKey } from '../shared/constants';
+import { sanitizePlayerToken, tileKey } from '../shared/constants';
 import type {
   BuildMode,
   ChatMessage,
@@ -6,13 +6,19 @@ import type {
   ClientActionType,
   ClientInput,
   ClientMessage,
+  CloudSaveStatus,
+  CloudWorldSummary,
   ContainerRef,
   CraftRecipeId,
+  CreateRoomRequest,
   DebugCommand,
   DifficultyId,
   GameSnapshot,
+  PlayerIdentityProfile,
   PlayerState,
   ResearchMaterial,
+  RoomErrorCode,
+  RoomPublicSummary,
   ServerMessage,
   SmelterRecipeId,
   StateDelta,
@@ -22,22 +28,70 @@ import type {
 export interface NetworkCallbacks {
   onWelcome: (info: {
     playerId: string;
+    playerToken?: string;
     roomCode: string;
+    worldId?: string;
+    worldName?: string;
+    lastSavedAt?: number;
+    maxPlayers: number;
     isHost: boolean;
     debugAllowed: boolean;
     chatHistory: ChatMessage[];
+    roomInfo?: RoomPublicSummary;
   }) => void;
+  onRoomInfo?: (room: RoomPublicSummary) => void;
+  onSaveStatus?: (status: Exclude<CloudSaveStatus, 'idle'>, savedAt?: number, message?: string) => void;
+  onLeftRoom?: (savedAt?: number) => void;
   onState: (state: GameSnapshot) => void;
   onChat?: (msg: ChatMessage) => void;
   onPing?: (pingMs: number) => void;
-  onError: (message: string) => void;
+  onError: (message: string, code?: RoomErrorCode, roomId?: string, activeRoomId?: string) => void;
   onStatusChange: (connected: boolean) => void;
+  onReconnecting?: (info: { attempt: number; maxAttempts: number; roomCode: string }) => void;
+  onReconnectExhausted?: (roomCode: string) => void;
+}
+
+export interface JoinOptions {
+  password?: string;
+  createIfMissing?: boolean;
+}
+
+const TOKEN_STORAGE_KEY = 'raft2d_player_token_v1';
+const MAX_RECONNECT_ATTEMPTS = 5;
+
+const JOIN_REJECT_CODES = new Set<RoomErrorCode>([
+  'ROOM_NOT_FOUND',
+  'ROOM_FULL',
+  'PASSWORD_REQUIRED',
+  'INVALID_PASSWORD',
+  'REPLACED_BY_NEW_SESSION',
+]);
+
+function readStoredToken(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return sanitizePlayerToken(window.localStorage.getItem(TOKEN_STORAGE_KEY) || '');
+  } catch {
+    return '';
+  }
+}
+
+function writeStoredToken(token: string): void {
+  if (typeof window === 'undefined') return;
+  const clean = sanitizePlayerToken(token);
+  if (!clean) return;
+  try {
+    window.localStorage.setItem(TOKEN_STORAGE_KEY, clean);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export class GameNetwork {
   private ws: WebSocket | null = null;
   private cb: NetworkCallbacks;
   private reconnectTimer: number | null = null;
+  private reconnectAttempts = 0;
   private pingTimer: number | null = null;
   private lastJoinPayload: Extract<ClientMessage, { type: 'join' }> | null = null;
   private manualClose = false;
@@ -50,10 +104,17 @@ export class GameNetwork {
   private simHalfRttMs = 0;
   private simJitterMs = 0;
   private simLossRate = 0;
+  private pendingLeaveResolvers: Array<(res: { savedAt?: number }) => void> = [];
 
   connected = false;
   playerId: string | null = null;
+  playerToken: string = readStoredToken();
   roomCode = '';
+  worldId: string | null = null;
+  worldName: string | null = null;
+  lastSavedAt: number | null = null;
+  maxPlayers = 4;
+  roomInfo: RoomPublicSummary | null = null;
   isHost = false;
   debugAllowed = false;
   pingMs: number | null = null;
@@ -87,14 +148,145 @@ export class GameNetwork {
     return `${proto}//${window.location.host}/ws`;
   }
 
+  private authHeaders(extra?: Record<string, string>): Record<string, string> {
+    const headers: Record<string, string> = { ...extra };
+    if (this.playerToken) {
+      headers['X-Player-Token'] = this.playerToken;
+    }
+    return headers;
+  }
+
+  async ensureIdentity(
+    name?: string,
+    charIndex?: number
+  ): Promise<{ ok: true; identity: PlayerIdentityProfile } | { ok: false; error: string }> {
+    try {
+      const resp = await fetch('/api/identity', {
+        method: 'POST',
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          token: this.playerToken || undefined,
+          name,
+          charIndex,
+        }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        identity?: PlayerIdentityProfile;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok || !data.identity) {
+        return { ok: false, error: data.error || '无法初始化玩家云身份' };
+      }
+      this.playerToken = data.identity.token;
+      writeStoredToken(data.identity.token);
+      return { ok: true, identity: data.identity };
+    } catch {
+      return { ok: false, error: '连接服务器初始化云身份失败' };
+    }
+  }
+
+  async fetchWorlds(): Promise<
+    { ok: true; worlds: CloudWorldSummary[] } | { ok: false; error: string }
+  > {
+    if (!this.playerToken) {
+      const idRes = await this.ensureIdentity();
+      if (!idRes.ok) return { ok: false, error: idRes.error };
+    }
+    try {
+      const resp = await fetch('/api/worlds', {
+        cache: 'no-store',
+        headers: this.authHeaders(),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        worlds?: CloudWorldSummary[];
+        error?: string;
+      };
+      if (!resp.ok || !data.ok || !Array.isArray(data.worlds)) {
+        return { ok: false, error: data.error || '无法获取云存档世界列表' };
+      }
+      return { ok: true, worlds: data.worlds };
+    } catch {
+      return { ok: false, error: '获取云存档列表失败，请检查网络连接' };
+    }
+  }
+
+  async renameWorld(
+    worldId: string,
+    name: string
+  ): Promise<{ ok: true; world?: CloudWorldSummary } | { ok: false; error: string }> {
+    try {
+      const resp = await fetch(`/api/worlds/${encodeURIComponent(worldId)}`, {
+        method: 'PATCH',
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ name }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        world?: CloudWorldSummary;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok) {
+        return { ok: false, error: data.error || '重命名世界失败' };
+      }
+      return { ok: true, world: data.world };
+    } catch {
+      return { ok: false, error: '无法连接服务器重命名世界' };
+    }
+  }
+
+  async deleteWorld(
+    worldId: string
+  ): Promise<{ ok: true; worldId: string } | { ok: false; code?: RoomErrorCode; error: string }> {
+    try {
+      const resp = await fetch(`/api/worlds/${encodeURIComponent(worldId)}`, {
+        method: 'DELETE',
+        headers: this.authHeaders(),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        worldId?: string;
+        code?: RoomErrorCode;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok) {
+        return { ok: false, code: data.code, error: data.error || '删除世界失败' };
+      }
+      return { ok: true, worldId: data.worldId || worldId };
+    } catch {
+      return { ok: false, error: '无法连接服务器删除世界' };
+    }
+  }
+
+  ensureConnected(): void {
+    this.manualClose = false;
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    this.openSocket();
+  }
+
   connectAndJoin(
     roomCode: string,
     name: string,
     charIndex: number,
     startIfLobby = false,
-    difficulty?: DifficultyId
+    difficulty?: DifficultyId,
+    options?: JoinOptions
   ): void {
-    this.lastJoinPayload = { type: 'join', roomCode, name, charIndex, startIfLobby, difficulty };
+    this.reconnectAttempts = 0;
+    this.lastJoinPayload = {
+      type: 'join',
+      roomCode,
+      name,
+      charIndex,
+      playerToken: this.playerToken || undefined,
+      startIfLobby,
+      difficulty,
+      password: options?.password,
+      createIfMissing: options?.createIfMissing ?? false,
+    };
     this.manualClose = false;
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -106,6 +298,184 @@ export class GameNetwork {
     }
 
     this.openSocket();
+  }
+
+  cancelReconnect(): void {
+    this.lastJoinPayload = null;
+    this.reconnectAttempts = 0;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.clearRoomStateLocal();
+  }
+
+  retryNow(): void {
+    if (!this.lastJoinPayload) return;
+    this.reconnectAttempts = 0;
+    this.manualClose = false;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.send(this.lastJoinPayload);
+    } else {
+      this.openSocket();
+    }
+  }
+
+  private clearRoomStateLocal(): void {
+    this.cachedState = null;
+    this.roomCode = '';
+    this.worldId = null;
+    this.worldName = null;
+    this.lastSavedAt = null;
+    this.roomInfo = null;
+    this.isHost = false;
+    this.maxPlayers = 4;
+  }
+
+  saveNow(): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.roomCode) {
+      this.send({ type: 'saveNow' });
+    }
+  }
+
+  saveAndLeave(timeoutMs = 2800): Promise<{ savedAt?: number }> {
+    this.lastJoinPayload = null;
+    this.reconnectAttempts = 0;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.roomCode) {
+      this.clearRoomStateLocal();
+      return Promise.resolve({});
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (res: { savedAt?: number }) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        this.clearRoomStateLocal();
+        resolve(res);
+      };
+      const timer = window.setTimeout(() => {
+        const idx = this.pendingLeaveResolvers.indexOf(finish);
+        if (idx >= 0) this.pendingLeaveResolvers.splice(idx, 1);
+        finish({});
+      }, timeoutMs);
+
+      this.pendingLeaveResolvers.push(finish);
+      this.send({ type: 'saveAndLeave' });
+    });
+  }
+
+  leaveRoom(): void {
+    this.lastJoinPayload = null;
+    this.reconnectAttempts = 0;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.clearRoomStateLocal();
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.send({ type: 'leaveRoom' });
+    }
+  }
+
+  async fetchRooms(filter?: {
+    q?: string;
+    hideFull?: boolean;
+    publicOnly?: boolean;
+  }): Promise<{ ok: true; rooms: RoomPublicSummary[]; latencyMs: number } | { ok: false; error: string }> {
+    const params = new URLSearchParams();
+    if (filter?.q) params.set('q', filter.q);
+    if (filter?.hideFull) params.set('hideFull', '1');
+    if (filter?.publicOnly) params.set('publicOnly', '1');
+    const qs = params.toString();
+    const url = qs ? `/api/rooms?${qs}` : '/api/rooms';
+    const t0 = performance.now();
+    try {
+      const resp = await fetch(url, { cache: 'no-store' });
+      const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+      const data = (await resp.json()) as { ok?: boolean; rooms?: RoomPublicSummary[]; error?: string };
+      if (!resp.ok || !data.ok || !Array.isArray(data.rooms)) {
+        return { ok: false, error: data.error || '无法获取房间列表' };
+      }
+      return { ok: true, rooms: data.rooms, latencyMs };
+    } catch {
+      return { ok: false, error: '连接服务器失败，请检查网络或重试' };
+    }
+  }
+
+  async fetchRoom(
+    roomId: string
+  ): Promise<
+    | { ok: true; room: RoomPublicSummary; latencyMs: number }
+    | { ok: false; code?: RoomErrorCode; error: string }
+  > {
+    const code = roomId.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    if (!code) {
+      return { ok: false, code: 'ROOM_NOT_FOUND', error: '请输入有效的房间号' };
+    }
+    const res = await this.fetchRooms({ q: code });
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+    const exact = res.rooms.find((r) => r.roomId === code);
+    if (!exact) {
+      return { ok: false, code: 'ROOM_NOT_FOUND', error: `房间 ${code} 不存在或已关闭` };
+    }
+    return { ok: true, room: exact, latencyMs: res.latencyMs };
+  }
+
+  async createRoom(
+    req: CreateRoomRequest
+  ): Promise<
+    | { ok: true; room: RoomPublicSummary; recoveredFromBackup?: boolean }
+    | { ok: false; code?: RoomErrorCode; error: string; activeRoomId?: string }
+  > {
+    if (!this.playerToken) {
+      await this.ensureIdentity(req.hostName);
+    }
+    try {
+      const resp = await fetch('/api/rooms', {
+        method: 'POST',
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          ...req,
+          playerToken: this.playerToken || req.playerToken || undefined,
+        }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        room?: RoomPublicSummary;
+        recoveredFromBackup?: boolean;
+        code?: RoomErrorCode;
+        error?: string;
+        activeRoomId?: string;
+      };
+      if (!resp.ok || !data.ok || !data.room) {
+        return {
+          ok: false,
+          code: data.code,
+          error: data.error || '创建房间失败',
+          activeRoomId: data.activeRoomId,
+        };
+      }
+      return {
+        ok: true,
+        room: data.room,
+        recoveredFromBackup: data.recoveredFromBackup,
+      };
+    } catch {
+      return { ok: false, error: '无法连接服务器创建房间，请重试' };
+    }
   }
 
   private startPingLoop(): void {
@@ -174,7 +544,6 @@ export class GameNetwork {
       };
     });
 
-    // Apply full tiles replacement OR incremental per-tile patches
     let mergedTiles: TileState[] = prev.tiles;
     if (delta.tiles) {
       mergedTiles = delta.tiles;
@@ -248,9 +617,13 @@ export class GameNetwork {
 
     ws.addEventListener('open', () => {
       this.connected = true;
+      this.reconnectAttempts = 0;
       this.cb.onStatusChange(true);
       this.startPingLoop();
       if (this.lastJoinPayload) {
+        if (this.playerToken && !this.lastJoinPayload.playerToken) {
+          this.lastJoinPayload.playerToken = this.playerToken;
+        }
         this.send(this.lastJoinPayload);
       }
     });
@@ -273,16 +646,48 @@ export class GameNetwork {
         }
         if (msg.type === 'welcome') {
           this.playerId = msg.playerId;
+          if (msg.playerToken) {
+            this.playerToken = msg.playerToken;
+            writeStoredToken(msg.playerToken);
+          }
           this.roomCode = msg.roomCode;
+          this.worldId = msg.worldId ?? msg.roomInfo?.worldId ?? null;
+          this.worldName = msg.worldName ?? msg.roomInfo?.worldName ?? null;
+          this.lastSavedAt = msg.lastSavedAt ?? msg.roomInfo?.lastSavedAt ?? null;
+          this.maxPlayers = msg.maxPlayers || 4;
+          this.roomInfo = msg.roomInfo ?? null;
           this.isHost = Boolean(msg.isHost);
           this.debugAllowed = Boolean(msg.debugAllowed);
           this.cb.onWelcome({
             playerId: msg.playerId,
+            playerToken: msg.playerToken,
             roomCode: msg.roomCode,
+            worldId: this.worldId ?? undefined,
+            worldName: this.worldName ?? undefined,
+            lastSavedAt: this.lastSavedAt ?? undefined,
+            maxPlayers: this.maxPlayers,
             isHost: this.isHost,
             debugAllowed: this.debugAllowed,
             chatHistory: msg.chatHistory ?? [],
+            roomInfo: msg.roomInfo,
           });
+        } else if (msg.type === 'roomInfo') {
+          this.roomInfo = msg.room;
+          this.maxPlayers = msg.room.maxPlayers;
+          if (msg.room.worldId) this.worldId = msg.room.worldId;
+          if (msg.room.worldName) this.worldName = msg.room.worldName;
+          if (msg.room.lastSavedAt) this.lastSavedAt = msg.room.lastSavedAt;
+          this.cb.onRoomInfo?.(msg.room);
+        } else if (msg.type === 'saveStatus') {
+          if (msg.savedAt) this.lastSavedAt = msg.savedAt;
+          this.cb.onSaveStatus?.(msg.status, msg.savedAt, msg.message);
+        } else if (msg.type === 'leftRoom') {
+          const resolvers = this.pendingLeaveResolvers.splice(0);
+          this.clearRoomStateLocal();
+          for (const resolve of resolvers) {
+            resolve({ savedAt: msg.savedAt });
+          }
+          this.cb.onLeftRoom?.(msg.savedAt);
         } else if (msg.type === 'state') {
           this.cachedState = msg.state;
           this.cb.onState(msg.state);
@@ -292,7 +697,11 @@ export class GameNetwork {
         } else if (msg.type === 'chat') {
           this.cb.onChat?.(msg.message);
         } else if (msg.type === 'error') {
-          this.cb.onError(msg.message);
+          if (msg.code && JOIN_REJECT_CODES.has(msg.code)) {
+            this.lastJoinPayload = null;
+            this.reconnectAttempts = 0;
+          }
+          this.cb.onError(msg.message, msg.code, msg.roomId, msg.activeRoomId);
         }
       };
 
@@ -305,12 +714,37 @@ export class GameNetwork {
     });
 
     ws.addEventListener('close', () => {
+      if (this.ws !== ws) return;
       this.connected = false;
       this.pingMs = null;
       this.stopPingLoop();
       this.cb.onStatusChange(false);
-      if (!this.manualClose) {
-        this.reconnectTimer = window.setTimeout(() => this.openSocket(), 1500);
+
+      // Settle any pending saveAndLeave promises so exit never hangs
+      const resolvers = this.pendingLeaveResolvers.splice(0);
+      for (const resolve of resolvers) {
+        resolve({});
+      }
+
+      if (this.manualClose) return;
+
+      // Only auto-reconnect when actively in or joining a room, with bounded attempts (no infinite loop!)
+      if (this.lastJoinPayload) {
+        this.reconnectAttempts += 1;
+        if (this.reconnectAttempts <= MAX_RECONNECT_ATTEMPTS) {
+          const targetRoom = this.lastJoinPayload.roomCode;
+          this.cb.onReconnecting?.({
+            attempt: this.reconnectAttempts,
+            maxAttempts: MAX_RECONNECT_ATTEMPTS,
+            roomCode: targetRoom,
+          });
+          const backoffMs = Math.min(4000, 1000 + this.reconnectAttempts * 500);
+          this.reconnectTimer = window.setTimeout(() => this.openSocket(), backoffMs);
+        } else {
+          const targetRoom = this.lastJoinPayload.roomCode;
+          this.lastJoinPayload = null;
+          this.cb.onReconnectExhausted?.(targetRoom);
+        }
       }
     });
 
@@ -321,7 +755,6 @@ export class GameNetwork {
 
   send(msg: ClientMessage): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      // Optional simulated packet loss applies only to volatile input frames during jitter testing
       if (this.simLossRate > 0 && msg.type === 'input' && Math.random() < this.simLossRate) {
         return;
       }
@@ -338,12 +771,6 @@ export class GameNetwork {
     }
   }
 
-  /**
-   * Deduplicates unchanged idle inputs to save uplink bandwidth & server message parsing.
-   * Always transmits movement transitions + 1 redundant stop confirmation frame so a dropped
-   * keyup packet can never leave the server moving.
-   * Returns the assigned monotonic `seq` (or null if skipped due to idle dedup).
-   */
   sendInput(input: ClientInput, force = false): number | null {
     const qx = Math.round(input.aimX * 10);
     const qz = Math.round(input.aimZ * 10);
