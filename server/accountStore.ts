@@ -34,6 +34,24 @@ export interface RoomMemberInput {
   now: number;
 }
 
+export interface StoredRoom {
+  code: string;
+  worldId: string;
+  worldName: string;
+  title: string;
+  description: string;
+  passwordHash: string | null;
+  maxPlayers: number;
+  difficulty: string;
+  hostUserId: number;
+  status: string;
+  day: number;
+  createdAt: number;
+  updatedAt: number;
+  closedAt: number | null;
+  version: number;
+}
+
 export interface StoredRoomMember {
   roomCode: string;
   userId: number;
@@ -340,6 +358,48 @@ export class AccountStore {
           record.updatedAt
         );
     });
+  }
+
+  getRoom(code: string): StoredRoom | null {
+    const row = this.db
+      .prepare('SELECT * FROM rooms WHERE code = ?')
+      .get(code) as
+      | {
+          code: string;
+          world_id: string;
+          world_name: string;
+          title: string;
+          description: string;
+          password_hash: string | null;
+          max_players: number;
+          difficulty: string;
+          host_user_id: number;
+          status: string;
+          day: number;
+          created_at: number;
+          updated_at: number;
+          closed_at: number | null;
+          version: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      code: row.code,
+      worldId: row.world_id,
+      worldName: row.world_name,
+      title: row.title,
+      description: row.description,
+      passwordHash: row.password_hash,
+      maxPlayers: Number(row.max_players),
+      difficulty: row.difficulty,
+      hostUserId: Number(row.host_user_id),
+      status: row.status,
+      day: Number(row.day),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+      closedAt: row.closed_at === null ? null : Number(row.closed_at),
+      version: Number(row.version),
+    };
   }
 
   updateRoomState(

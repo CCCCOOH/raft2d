@@ -157,8 +157,72 @@ export interface Migration {
   sql: string;
 }
 
+export const FRIENDS_SCHEMA_SQL = `-- Raft2D relational schema (migration 2: friends, requests, blocks, direct messages, room invites)
+CREATE TABLE IF NOT EXISTS friend_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  to_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  message TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_friend_requests_to
+  ON friend_requests (to_user_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_friend_requests_from
+  ON friend_requests (from_user_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS friendships (
+  user_a INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  user_b INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_a, user_b)
+);
+
+CREATE INDEX IF NOT EXISTS idx_friendships_b ON friendships (user_b);
+
+CREATE TABLE IF NOT EXISTS user_blocks (
+  blocker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  blocked_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (blocker_id, blocked_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_blocks_blocked ON user_blocks (blocked_id);
+
+CREATE TABLE IF NOT EXISTS direct_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  to_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  content TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  read_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_direct_messages_pair
+  ON direct_messages (from_user_id, to_user_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_direct_messages_unread
+  ON direct_messages (to_user_id, read_at);
+
+CREATE TABLE IF NOT EXISTS room_invites (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  to_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  room_code TEXT NOT NULL,
+  room_title TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_room_invites_to
+  ON room_invites (to_user_id, status, expires_at DESC);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: 'account_rooms_matches', sql: INITIAL_SCHEMA_SQL },
+  { version: 2, name: 'friends_dm_invites', sql: FRIENDS_SCHEMA_SQL },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

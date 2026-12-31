@@ -654,6 +654,8 @@ export interface SharkState {
   retreatDirZ?: number;
   phaseTimer: number;
   biteCooldown: number;
+  /** Dedicated recovery cooldown after biting or being interrupted while chasing a swimmer. */
+  playerAggroCooldown?: number;
   biteResolved: boolean;
   aggroSuppressed: boolean;
   biteTimer: number;
@@ -1433,6 +1435,7 @@ export type ClientMessage =
   | { type: 'input'; input: ClientInput }
   | ClientActionMessage
   | { type: 'chat'; text: string }
+  | { type: 'friendAuth'; token: string }
   | { type: 'debug'; command: DebugCommand }
   | { type: 'ping'; ts: number };
 
@@ -1457,6 +1460,11 @@ export type ServerMessage =
       protocolVersion?: number;
     }
   | { type: 'profileSync'; profile: AccountProfile }
+  | {
+      type: 'friendEvent';
+      event: 'presence' | 'request' | 'requestUpdated' | 'message' | 'invite' | 'inviteUpdated' | 'refresh';
+      data?: Record<string, unknown>;
+    }
   | { type: 'roomInfo'; room: RoomPublicSummary }
   | { type: 'roomList'; rooms: RoomPublicSummary[]; serverTime: number }
   | { type: 'leftRoom'; savedAt?: number }

@@ -32,6 +32,7 @@ import {
   DebugModifierPanel,
   DebugOverlay,
   ExtendedUIPanels,
+  FriendsPanel,
   GameUI,
   PauseMenuUI,
   RoomChatUI,
@@ -50,6 +51,7 @@ let profileSyncTimer: number | null = null;
 
 // Server build / announcements / blocking update-modal state
 let announcementsUI: AnnouncementsUI | null = null;
+let friendsPanel: FriendsPanel | null = null;
 let serverUpdateModal: ServerUpdateModal | null = null;
 let latestMeta: ServerMeta | null = null;
 let knownServerBuildId = '';
@@ -331,6 +333,9 @@ const network = new GameNetwork({
   onProfileSync: (profile: AccountProfile) => {
     handleProfileSyncFromServer(profile);
   },
+  onFriendEvent: (event, data) => {
+    friendsPanel?.handleServerEvent(event, data);
+  },
   onAuthRequired: (code: string, message: string) => {
     void handleAuthLost(code, message);
   },
@@ -418,6 +423,12 @@ const network = new GameNetwork({
   },
   onStatusChange: (connected) => {
     ui.setConnectionStatus(connected);
+    if (connected) {
+      const token = accountClient.getToken();
+      if (token) {
+        network.sendFriendAuth(token);
+      }
+    }
   },
 });
 
@@ -694,6 +705,14 @@ const ui = new GameUI(
       announcementsUI?.open();
       uiDirty = true;
     },
+    onOpenFriends: () => {
+      if (serverUpdateModal?.isOpen()) return;
+      stopPlayerMovement();
+      ui.closeAllModals();
+      extPanels.closeAll();
+      void friendsPanel?.show();
+      uiDirty = true;
+    },
     onOpenSettings: () => {
       stopPlayerMovement();
       ui.closeAllModals();
@@ -914,6 +933,39 @@ announcementsUI = new AnnouncementsUI({
   onReadChange: (unread) => {
     ui.setAnnouncementsUnread(unread);
     titleScreen.setAnnouncementsUnread(unread);
+  },
+});
+friendsPanel = new FriendsPanel({
+  root: uiRoot,
+  getToken: () => accountClient.getToken(),
+  getCurrentUserId: () => accountClient.getActiveUserId(),
+  getCurrentRoomCode: () => network.roomCode || null,
+  onBadgeChange: (count) => {
+    ui.setFriendsBadge(count);
+  },
+  onNotify: (text) => {
+    ui.showToast(text, 'info', 3200);
+  },
+  onJoinInvitedRoom: (roomCode, _roomTitle, hasPassword) => {
+    void (async () => {
+      const lookup = await network.fetchRoom(roomCode);
+      if (!lookup.ok) {
+        ui.showToast(lookup.error || '房间不存在或已关闭', 'error');
+        return;
+      }
+      const room = lookup.room;
+      if (room.currentPlayers >= room.maxPlayers) {
+        ui.showToast('目标房间人数已满', 'error');
+        return;
+      }
+      let password: string | undefined;
+      if (hasPassword || room.hasPassword) {
+        const entered = window.prompt(`房间 ${room.roomId} 已加密，请输入密码：`);
+        if (entered === null) return;
+        password = entered;
+      }
+      joinRoomFromBrowser(room, password, room.status !== 'waiting');
+    })();
   },
 });
 serverUpdateModal = new ServerUpdateModal({
@@ -1163,6 +1215,11 @@ async function handleAuthenticated(
 
 async function continueAfterAuth(): Promise<void> {
   network.ensureConnected();
+  const tok = accountClient.getToken();
+  if (tok) {
+    network.sendFriendAuth(tok);
+    void friendsPanel?.refresh();
+  }
   await hydrateProfileFromServer();
   void refreshCloudWorldsForUI();
 
@@ -1293,6 +1350,7 @@ function isAnyModalOpen(): boolean {
     connOverlay.isOpen() ||
     roomChat.isOpen() ||
     Boolean(announcementsUI?.isOpen()) ||
+    Boolean(friendsPanel?.isOpen()) ||
     Boolean(serverUpdateModal?.isOpen()) ||
     ui.isModalOpen(latestSnapshot, network.playerId) ||
     extPanels.isAnyOpen(latestSnapshot, network.playerId)
@@ -1375,6 +1433,14 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       e.preventDefault();
       announcementsUI.close();
+      uiDirty = true;
+    }
+    return;
+  }
+  if (friendsPanel?.isOpen()) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      friendsPanel.hide();
       uiDirty = true;
     }
     return;

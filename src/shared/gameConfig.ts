@@ -327,8 +327,10 @@ export const SHARK_CONFIG = {
   BITE_COOLDOWN_MIN: 22,
   BITE_COOLDOWN_MAX: 36,
   /** Separate cooldown after biting a swimming player (prevents rapid combo deaths) */
-  PLAYER_BITE_COOLDOWN_MIN: 4.2,
-  PLAYER_BITE_COOLDOWN_MAX: 5.5,
+  PLAYER_BITE_COOLDOWN_MIN: 4.0,
+  PLAYER_BITE_COOLDOWN_MAX: 5.0,
+  /** Close-range threshold where a swimming player triggers immediate high-priority chase */
+  PLAYER_HIGH_PRIORITY_DIST: 14.0,
   /** Slower cooldown tick rate when raft is anchored or docked near an island */
   ANCHORED_COOLDOWN_RATE: 0.6,
   /** Distance from island boundary considered docked near island */
@@ -338,14 +340,23 @@ export const SHARK_CONFIG = {
   RESPAWN_MIN: 40,
   RESPAWN_MAX: 55,
   APPROACH_SPEED: 5.3,
+  /** Faster lunge pursuit speed when actively hunting a swimmer in water */
+  SWIMMER_APPROACH_SPEED: 6.4,
   /** Clear telegraph windup before single-settlement bite (seconds) */
   TELEGRAPH_DURATION: 1.65,
-  /** Shorter dash telegraph when chasing a swimmer in open water */
-  SWIMMER_TELEGRAPH_DURATION: 1.25,
+  /** Crisp lunge telegraph when chasing a swimmer in open water (counterable with spear) */
+  SWIMMER_TELEGRAPH_DURATION: 0.95,
   /** Single-bite animation window; strictly 1 damage settlement per bite cycle */
   BITE_ANIM_DURATION: 0.42,
   BITE_DAMAGE: 34,
-  PLAYER_BITE_DAMAGE: 20,
+  /** Raft-faithful substantial underwater bite damage (3 hits kill an unarmored 100HP player) */
+  PLAYER_BITE_DAMAGE: 35,
+  /** Effective underwater bite hit reach during single-settlement strike */
+  PLAYER_BITE_RANGE: 3.8,
+  /** Knockback distance pushed onto the bitten swimmer away from the shark */
+  PLAYER_BITE_KNOCKBACK: 2.2,
+  /** Brief post-bite hitstun/invulnerability window preventing same-frame multi-hits */
+  PLAYER_BITE_INVULN_DURATION: 1.15,
   HIT_FLASH_TIME: 0.18,
   /** Explicit retreat/knockback duration after biting or being interrupted */
   RETREAT_DURATION: 1.25,

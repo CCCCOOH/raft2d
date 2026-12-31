@@ -315,6 +315,7 @@ export class RaftSimulation {
       targetPlayerId: null,
       phaseTimer: initialCd,
       biteCooldown: initialCd,
+      playerAggroCooldown: 0,
       biteResolved: false,
       aggroSuppressed: false,
       biteTimer: 0,
@@ -5576,9 +5577,16 @@ export class RaftSimulation {
 
     s.phase = 'retreat';
     s.phaseTimer = SHARK_CONFIG.RETREAT_DURATION;
-    s.biteCooldown = wasPlayerTarget
-      ? randRange(SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MIN, SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MAX)
-      : randRange(SHARK_CONFIG.BITE_COOLDOWN_MIN, SHARK_CONFIG.BITE_COOLDOWN_MAX);
+    if (wasPlayerTarget) {
+      const playerCd = randRange(
+        SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MIN,
+        SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MAX
+      );
+      s.playerAggroCooldown = playerCd;
+      s.biteCooldown = Math.max(s.biteCooldown, playerCd);
+    } else {
+      s.biteCooldown = randRange(SHARK_CONFIG.BITE_COOLDOWN_MIN, SHARK_CONFIG.BITE_COOLDOWN_MAX);
+    }
     s.retreatDirX = rx;
     s.retreatDirZ = rz;
     s.attackAnchorX = undefined;
@@ -5598,6 +5606,9 @@ export class RaftSimulation {
     const diff = DIFFICULTY_CONFIGS[this.difficulty];
     if (s.hitFlash > 0) s.hitFlash = Math.max(0, s.hitFlash - dt);
     if (s.biteAnim > 0) s.biteAnim = Math.max(0, s.biteAnim - dt * 2.6);
+    if ((s.playerAggroCooldown ?? 0) > 0) {
+      s.playerAggroCooldown = Math.max(0, (s.playerAggroCooldown ?? 0) - dt);
+    }
 
     if (s.phase === 'dead') {
       s.phaseTimer -= dt;
@@ -5813,8 +5824,13 @@ export class RaftSimulation {
       }
 
       const swimmer = findValidSwimmer();
-      if (swimmer && s.biteCooldown <= Math.max(0, SHARK_CONFIG.BITE_COOLDOWN_MIN - 6)) {
-        const playerReady = s.phase === 'patrol' || s.biteCooldown <= 0;
+      if (swimmer && (s.playerAggroCooldown ?? 0) <= 0) {
+        const distToShark = Math.hypot(swimmer.x - s.x, swimmer.z - s.z);
+        const closeThreat = distToShark <= SHARK_CONFIG.PLAYER_HIGH_PRIORITY_DIST;
+        const playerReady =
+          closeThreat ||
+          s.phase === 'patrol' ||
+          s.biteCooldown <= Math.max(0, SHARK_CONFIG.BITE_COOLDOWN_MIN - 6);
         if (playerReady) {
           s.targetPlayerId = swimmer.id;
           s.targetTileKey = null;
@@ -5905,7 +5921,7 @@ export class RaftSimulation {
         tx = tp.x;
         tz = tp.z;
         faceAngle = Math.atan2(tz - s.z, tx - s.x);
-        stopDist = 1.65;
+        stopDist = 1.9;
       } else if (s.targetTileKey) {
         if (allPlayersAwayFromRaft) {
           s.targetTileKey = null;
@@ -5954,12 +5970,13 @@ export class RaftSimulation {
           angle: s.angle,
           targetX: tx,
           targetZ: tz,
-          speed: SHARK_CONFIG.APPROACH_SPEED,
+          speed: s.targetPlayerId ? SHARK_CONFIG.SWIMMER_APPROACH_SPEED : SHARK_CONFIG.APPROACH_SPEED,
           dt,
           preferDir: s.orbitDir,
           tiles: this.tiles.values(),
           islands: this.islands,
           nav: this.nav,
+          turnRate: s.targetPlayerId ? 10.5 : 8.0,
         });
         s.x = steered.x;
         s.z = steered.z;
@@ -5990,10 +6007,11 @@ export class RaftSimulation {
     if (s.phase === 'telegraph') {
       if (s.targetPlayerId) {
         const tp = this.players.get(s.targetPlayerId);
-        if (!tp || !tp.inWater || tp.downed || Math.hypot(tp.x - s.x, tp.z - s.z) > 4.2) {
+        if (!tp || !tp.inWater || tp.downed || Math.hypot(tp.x - s.x, tp.z - s.z) > 4.8) {
           s.targetPlayerId = null;
           s.phase = 'patrol';
           s.windupProgress = 0;
+          s.playerAggroCooldown = Math.max(s.playerAggroCooldown ?? 0, 2.2);
           s.biteCooldown = Math.max(s.biteCooldown, 4);
           return;
         }
@@ -6037,19 +6055,52 @@ export class RaftSimulation {
             tp.inWater &&
             !this.debugFlags.godMode &&
             (tp.invulnTimer ?? 0) <= 0 &&
-            Math.hypot(tp.x - s.x, tp.z - s.z) <= 3.6
+            Math.hypot(tp.x - s.x, tp.z - s.z) <= SHARK_CONFIG.PLAYER_BITE_RANGE
           ) {
             const dmg =
               SHARK_CONFIG.PLAYER_BITE_DAMAGE *
               diff.enemyDamageMult *
               (1 - getPlayerArmorReduction(tp.equipment));
             tp.hp = Math.max(0, tp.hp - dmg);
-            tp.hitFlash = 0.28;
+            tp.hitFlash = 0.35;
+            tp.invulnTimer = Math.max(tp.invulnTimer ?? 0, SHARK_CONFIG.PLAYER_BITE_INVULN_DURATION);
+            // Apply underwater knockback away from the shark lunge (clamped out of solid island cores)
+            const kdx = tp.x - s.x;
+            const kdz = tp.z - s.z;
+            const kLen = Math.hypot(kdx, kdz) || 1;
+            const nx = kdx / kLen;
+            const nz = kdz / kLen;
+            const targetPx = tp.x + nx * SHARK_CONFIG.PLAYER_BITE_KNOCKBACK;
+            const targetPz = tp.z + nz * SHARK_CONFIG.PLAYER_BITE_KNOCKBACK;
+            const targetWp = localToOceanWorld(
+              targetPx,
+              targetPz,
+              this.nav.raftX,
+              this.nav.raftZ,
+              this.nav.raftHeading
+            );
+            if (!isPointInsideIslandCore(targetWp.wx, targetWp.wz, this.islands, 0.35)) {
+              tp.x = targetPx;
+              tp.z = targetPz;
+            }
+            tp.vx = nx * 4.2;
+            tp.vz = nz * 4.2;
+            // Lock swimmer aggro cooldown immediately at bite settlement so a single bite
+            // can never chain into an instant second lunge during the bite/retreat window.
+            const playerCd = randRange(
+              SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MIN,
+              SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MAX
+            );
+            s.playerAggroCooldown = Math.max(s.playerAggroCooldown ?? 0, playerCd);
+            s.biteCooldown = Math.max(s.biteCooldown, playerCd);
+            // Set retreat direction opposite player so shark peels back naturally after biting
+            s.retreatDirX = -nx;
+            s.retreatDirZ = -nz;
             this.emitEvent({
               kind: 'playerHurt',
               x: tp.x,
               z: tp.z,
-              text: `鲨鱼咬伤 -${Math.round(dmg)}`,
+              text: tp.hp <= 0 ? `致命撕咬 -${Math.round(dmg)}` : `鲨鱼撕咬 -${Math.round(dmg)}`,
               color: '#e05a4c',
               playerId: tp.id,
             });

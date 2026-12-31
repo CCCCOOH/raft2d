@@ -6,10 +6,12 @@
 export type ProceduralIconName =
   | 'anchor'
   | 'bell'
+  | 'block'
   | 'arrowLeft'
   | 'arrowRight'
   | 'book'
   | 'check'
+  | 'chat'
   | 'cloud'
   | 'close'
   | 'compass'
@@ -32,6 +34,7 @@ export type ProceduralIconName =
   | 'radar'
   | 'refresh'
   | 'save'
+  | 'send'
   | 'settings'
   | 'shark'
   | 'shield'
@@ -42,6 +45,7 @@ export type ProceduralIconName =
   | 'switch'
   | 'unlock'
   | 'user'
+  | 'users'
   | 'warning'
   | 'wind';
 
@@ -80,6 +84,13 @@ const ICONS: Record<ProceduralIconName, ProceduralIconSpec> = {
       { tag: 'line', attrs: stroke({ x1: 12, y1: 3.6, x2: 12, y2: 5.6 }) },
     ],
   },
+  block: {
+    viewBox: '0 0 24 24',
+    shapes: [
+      { tag: 'circle', attrs: stroke({ cx: 12, cy: 12, r: 8.5 }) },
+      { tag: 'line', attrs: stroke({ x1: 6.2, y1: 6.2, x2: 17.8, y2: 17.8 }) },
+    ],
+  },
   arrowLeft: {
     viewBox: '0 0 24 24',
     shapes: [
@@ -104,6 +115,14 @@ const ICONS: Record<ProceduralIconName, ProceduralIconSpec> = {
   check: {
     viewBox: '0 0 24 24',
     shapes: [{ tag: 'polyline', attrs: stroke({ points: '4.5,12.5 9.5,17.5 19.5,6.5' }) }],
+  },
+  chat: {
+    viewBox: '0 0 24 24',
+    shapes: [
+      { tag: 'path', attrs: stroke({ d: 'M4.5 6.5h15v10H10l-4.5 3.5v-3.5h-1z' }) },
+      { tag: 'line', attrs: stroke({ x1: 8.5, y1: 10.2, x2: 15.5, y2: 10.2 }) },
+      { tag: 'line', attrs: stroke({ x1: 8.5, y1: 13.2, x2: 13, y2: 13.2 }) },
+    ],
   },
   cloud: {
     viewBox: '0 0 24 24',
@@ -270,6 +289,13 @@ const ICONS: Record<ProceduralIconName, ProceduralIconSpec> = {
       { tag: 'rect', attrs: stroke({ x: 8, y: 13, width: 8, height: 6.5 }) },
     ],
   },
+  send: {
+    viewBox: '0 0 24 24',
+    shapes: [
+      { tag: 'path', attrs: stroke({ d: 'M4 11.5L20 4.5l-6.5 15-2.8-6.2z' }) },
+      { tag: 'line', attrs: stroke({ x1: 20, y1: 4.5, x2: 10.7, y2: 13.3 }) },
+    ],
+  },
   settings: {
     viewBox: '0 0 24 24',
     shapes: [
@@ -335,6 +361,15 @@ const ICONS: Record<ProceduralIconName, ProceduralIconSpec> = {
     shapes: [
       { tag: 'circle', attrs: stroke({ cx: 12, cy: 8.5, r: 3.3 }) },
       { tag: 'path', attrs: stroke({ d: 'M5 19.5c1.2-3.6 3.7-5.2 7-5.2s5.8 1.6 7 5.2' }) },
+    ],
+  },
+  users: {
+    viewBox: '0 0 24 24',
+    shapes: [
+      { tag: 'circle', attrs: stroke({ cx: 9, cy: 8.5, r: 2.9 }) },
+      { tag: 'path', attrs: stroke({ d: 'M3.5 19c1-3.1 2.9-4.5 5.5-4.5s4.5 1.4 5.5 4.5' }) },
+      { tag: 'circle', attrs: stroke({ cx: 16.5, cy: 9.5, r: 2.3 }) },
+      { tag: 'path', attrs: stroke({ d: 'M15.8 14.8c2 .2 3.7 1.4 4.7 4.2' }) },
     ],
   },
   warning: {

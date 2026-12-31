@@ -5,6 +5,7 @@ export { DebugModifierPanel, type DebugPanelCallbacks } from './debugPanel';
 export { DebugOverlay } from './debugOverlay';
 export { drawRadarScope, RadarHudWidget } from './radarScope';
 export { ServerBrowserUI, type ServerBrowserCallbacks } from './serverBrowser';
+export { FriendsPanel, type FriendsPanelOptions, type FriendsTabId } from './friendsPanel';
 export {
   ConnectionOverlayUI,
   PauseMenuUI,

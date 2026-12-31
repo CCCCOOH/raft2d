@@ -28,7 +28,13 @@ import { RoomRegistry, type ManagedRoom } from './roomRegistry.js';
 import { openDatabase, type Db } from './db/database.js';
 import { AccountService, profilePatchFromInput } from './auth/accountService.js';
 import { AccountStore } from './accountStore.js';
+import { FriendStore } from './friendStore.js';
 import { resolveMailerFromEnv, type Mailer } from './mailer.js';
+import type {
+  FriendPresenceState,
+  FriendsSnapshot,
+  RoomInviteEntry,
+} from '../src/shared/friends.js';
 import {
   accountStorageKey,
   normalizeEmail,
@@ -96,6 +102,7 @@ export interface RaftServerInstance {
   db: Db;
   accounts: AccountService;
   accountStore: AccountStore;
+  friendStore: FriendStore;
   start: () => Promise<{ port: number }>;
   /** Try to snapshot every active room before a graceful shutdown. */
   flushActiveRooms: () => Promise<void>;
@@ -305,6 +312,7 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     sessionTtlMs: opts.sessionTtlMs,
   });
   const accountStore = new AccountStore(db);
+  const friendStore = new FriendStore(db);
   const userConnections = new Map<number, Set<ClientConn>>();
 
   // Server-side OP debug permission: configured accounts (global) + current room host (room-scoped).
@@ -342,6 +350,127 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     });
   }
 
+  function getUserPresence(userId: number): {
+    online: boolean;
+    presence: FriendPresenceState;
+    roomCode: string | null;
+    roomTitle: string | null;
+  } {
+    const set = userConnections.get(userId);
+    if (!set || set.size === 0) {
+      return { online: false, presence: 'offline', roomCode: null, roomTitle: null };
+    }
+    let hasOpen = false;
+    for (const conn of set) {
+      if (conn.ws.readyState !== WebSocket.OPEN) continue;
+      hasOpen = true;
+      if (conn.roomCode) {
+        const room = registry.rooms.get(conn.roomCode);
+        if (room) {
+          return {
+            online: true,
+            presence: room.sim.phase === 'playing' ? 'playing' : 'lobby',
+            roomCode: room.code,
+            roomTitle: room.title,
+          };
+        }
+      }
+    }
+    return hasOpen
+      ? { online: true, presence: 'lobby', roomCode: null, roomTitle: null }
+      : { online: false, presence: 'offline', roomCode: null, roomTitle: null };
+  }
+
+  function notifyFriendEvent(
+    userId: number,
+    event: 'presence' | 'request' | 'requestUpdated' | 'message' | 'invite' | 'inviteUpdated' | 'refresh',
+    data?: Record<string, unknown>
+  ): void {
+    const set = userConnections.get(userId);
+    if (!set) return;
+    const payload = JSON.stringify({ type: 'friendEvent', event, data } satisfies ServerMessage);
+    for (const conn of set) {
+      if (conn.ws.readyState === WebSocket.OPEN) {
+        conn.ws.send(payload);
+      }
+    }
+  }
+
+  function notifyFriendsPresence(userId: number): void {
+    const presence = getUserPresence(userId);
+    const friendIds = friendStore.listFriendIds(userId);
+    for (const fid of friendIds) {
+      notifyFriendEvent(fid, 'presence', {
+        userId: String(userId),
+        ...presence,
+      });
+    }
+  }
+
+  function enrichRoomInviteMeta(
+    roomCode: string
+  ): Pick<RoomInviteEntry, 'roomStatus' | 'playerCount' | 'maxPlayers' | 'hasPassword' | 'roomTitle'> {
+    const live = registry.rooms.get(roomCode);
+    if (live) {
+      return {
+        roomStatus: live.sim.phase === 'playing' ? 'playing' : 'lobby',
+        playerCount: live.clients.size,
+        maxPlayers: live.maxPlayers,
+        hasPassword: Boolean(live.passwordHash),
+        roomTitle: live.title,
+      };
+    }
+    const stored = accountStore.getRoom(roomCode);
+    if (!stored) {
+      return {
+        roomStatus: 'missing',
+        playerCount: 0,
+        maxPlayers: 4,
+        hasPassword: false,
+        roomTitle: '',
+      };
+    }
+    return {
+      roomStatus: stored.closedAt !== null ? 'closed' : 'lobby',
+      playerCount: 0,
+      maxPlayers: stored.maxPlayers,
+      hasPassword: Boolean(stored.passwordHash),
+      roomTitle: stored.title,
+    };
+  }
+
+  function buildFriendsSnapshot(userId: number): FriendsSnapshot {
+    const rawFriends = friendStore.listFriends(userId);
+    const friends = rawFriends.map((f) => {
+      const p = getUserPresence(Number(f.userId));
+      return {
+        ...f,
+        online: p.online,
+        presence: p.presence,
+        roomCode: p.roomCode,
+        roomTitle: p.roomTitle,
+      };
+    });
+    // Sort: online first, then unread desc, then displayName
+    friends.sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      if (a.unreadCount !== b.unreadCount) return b.unreadCount - a.unreadCount;
+      return a.displayName.localeCompare(b.displayName, 'zh-CN');
+    });
+    const reqs = friendStore.listRequests(userId);
+    const blocked = friendStore.listBlocked(userId);
+    const pendingInvites = friendStore.listPendingInvites(userId, Date.now(), enrichRoomInviteMeta);
+    const totalUnread = friends.reduce((sum, f) => sum + f.unreadCount, 0);
+    return {
+      friends,
+      incomingRequests: reqs.incoming,
+      outgoingRequests: reqs.outgoing,
+      blocked,
+      pendingInvites,
+      totalUnread,
+    };
+  }
+
   function registerUserConnection(conn: ClientConn): void {
     if (conn.userId === null) return;
     let set = userConnections.get(conn.userId);
@@ -350,6 +479,7 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       userConnections.set(conn.userId, set);
     }
     set.add(conn);
+    notifyFriendsPresence(conn.userId);
   }
 
   function unregisterUserConnection(conn: ClientConn): void {
@@ -358,6 +488,7 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     if (!set) return;
     set.delete(conn);
     if (set.size === 0) userConnections.delete(conn.userId);
+    notifyFriendsPresence(conn.userId);
   }
 
   function notifyProfileSync(userId: number, profile: AccountProfile): void {
@@ -1032,6 +1163,283 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       return;
     }
 
+    // Friends, requests, blocks, direct messages & room invites REST API (account-bound)
+    if (reqUrl.pathname === '/api/friends' && method === 'GET') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      sendJson(res, 200, { ok: true, ...buildFriendsSnapshot(auth.userId) });
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/friends/search' && method === 'GET') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      const q = String(reqUrl.searchParams.get('q') ?? '').trim();
+      const results = friendStore.searchUsers(auth.userId, q).map((u) => {
+        const p = getUserPresence(Number(u.userId));
+        return { ...u, online: p.online, presence: p.presence };
+      });
+      sendJson(res, 200, { ok: true, results });
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/friends/requests' && method === 'POST') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      try {
+        const body = (await readJsonBody(req)) as { targetUserId?: string | number; message?: string };
+        const targetId = Number(body?.targetUserId);
+        if (!Number.isInteger(targetId) || targetId <= 0) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST', error: '目标玩家 ID 无效' });
+          return;
+        }
+        const result = friendStore.sendFriendRequest(auth.userId, targetId, body?.message ?? '', Date.now());
+        if (!result.ok) {
+          sendJson(res, 400, result);
+          return;
+        }
+        if (result.autoAccepted) {
+          notifyFriendEvent(auth.userId, 'refresh', { reason: 'autoAccepted' });
+          notifyFriendEvent(targetId, 'requestUpdated', {
+            action: 'accepted',
+            fromUserId: String(auth.userId),
+            fromDisplayName: auth.profile.displayName,
+          });
+        } else {
+          notifyFriendEvent(targetId, 'request', {
+            requestId: result.requestId,
+            fromUserId: String(auth.userId),
+            fromDisplayName: auth.profile.displayName,
+          });
+        }
+        sendJson(res, 200, result);
+      } catch {
+        sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST', error: '请求格式无效' });
+      }
+      return;
+    }
+
+    const reqRespondMatch = /^\/api\/friends\/requests\/(\d+)\/respond$/.exec(reqUrl.pathname);
+    if (reqRespondMatch && method === 'POST') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      try {
+        const reqId = Number(reqRespondMatch[1]);
+        const body = (await readJsonBody(req)) as { action?: string };
+        const action = body?.action;
+        if (action !== 'accept' && action !== 'reject' && action !== 'cancel') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST', error: '操作类型无效' });
+          return;
+        }
+        const result = friendStore.respondFriendRequest(auth.userId, reqId, action, Date.now());
+        if (!result.ok) {
+          sendJson(res, 400, result);
+          return;
+        }
+        const peerId = result.fromUserId === auth.userId ? result.toUserId : result.fromUserId;
+        notifyFriendEvent(peerId, 'requestUpdated', {
+          requestId: reqId,
+          status: result.status,
+          byUserId: String(auth.userId),
+          byDisplayName: auth.profile.displayName,
+        });
+        notifyFriendEvent(auth.userId, 'refresh', { reason: 'requestResponded' });
+        sendJson(res, 200, { ok: true, status: result.status });
+      } catch {
+        sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST', error: '请求格式无效' });
+      }
+      return;
+    }
+
+    const friendBlockMatch = /^\/api\/friends\/(\d+)\/block$/.exec(reqUrl.pathname);
+    if (friendBlockMatch && method === 'POST') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      const targetId = Number(friendBlockMatch[1]);
+      const result = friendStore.blockUser(auth.userId, targetId, Date.now());
+      if (!result.ok) {
+        sendJson(res, 400, { ok: false, error: result.error });
+        return;
+      }
+      notifyFriendEvent(targetId, 'refresh', { reason: 'blocked' });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    if (friendBlockMatch && method === 'DELETE') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      const targetId = Number(friendBlockMatch[1]);
+      friendStore.unblockUser(auth.userId, targetId);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    const friendMsgsMatch = /^\/api\/friends\/(\d+)\/messages$/.exec(reqUrl.pathname);
+    if (friendMsgsMatch && method === 'GET') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      const peerId = Number(friendMsgsMatch[1]);
+      if (!friendStore.areFriends(auth.userId, peerId)) {
+        sendJson(res, 403, { ok: false, code: 'NOT_FRIENDS', error: '只能查看好友私聊记录' });
+        return;
+      }
+      const limit = Number(reqUrl.searchParams.get('limit') ?? 60);
+      const beforeIdRaw = reqUrl.searchParams.get('beforeId');
+      const beforeId = beforeIdRaw ? Number(beforeIdRaw) : undefined;
+      const messages = friendStore.listDirectMessages(auth.userId, peerId, limit, beforeId);
+      friendStore.markDirectMessagesRead(auth.userId, peerId, Date.now());
+      sendJson(res, 200, { ok: true, messages });
+      return;
+    }
+    if (friendMsgsMatch && method === 'POST') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      try {
+        const peerId = Number(friendMsgsMatch[1]);
+        const body = (await readJsonBody(req)) as { content?: string };
+        const result = friendStore.sendDirectMessage(auth.userId, peerId, body?.content ?? '', Date.now());
+        if (!result.ok) {
+          sendJson(res, 400, result);
+          return;
+        }
+        notifyFriendEvent(peerId, 'message', {
+          message: result.message,
+          fromDisplayName: auth.profile.displayName,
+        });
+        sendJson(res, 200, result);
+      } catch {
+        sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST', error: '消息发送请求无效' });
+      }
+      return;
+    }
+
+    const friendInviteMatch = /^\/api\/friends\/(\d+)\/invite$/.exec(reqUrl.pathname);
+    if (friendInviteMatch && method === 'POST') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      try {
+        const targetId = Number(friendInviteMatch[1]);
+        const body = (await readJsonBody(req)) as { roomCode?: string };
+        const roomCode = sanitizeRoomCode(body?.roomCode ?? '');
+        if (!roomCode) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_ROOM', error: '请先进入一个房间后再邀请好友' });
+          return;
+        }
+        const room = registry.rooms.get(roomCode);
+        if (!room) {
+          sendJson(res, 404, { ok: false, code: 'ROOM_NOT_FOUND', error: '房间不存在或已关闭' });
+          return;
+        }
+        if (room.clients.size >= room.maxPlayers) {
+          sendJson(res, 409, { ok: false, code: 'ROOM_FULL', error: '当前房间人数已满' });
+          return;
+        }
+        const senderInRoom = Array.from(room.clients.values()).some((c) => c.userId === auth.userId);
+        if (!senderInRoom) {
+          sendJson(res, 403, { ok: false, code: 'NOT_IN_ROOM', error: '你当前不在此房间中，无法发送邀请' });
+          return;
+        }
+        const result = friendStore.createRoomInvite(
+          auth.userId,
+          targetId,
+          room.code,
+          room.title,
+          Date.now()
+        );
+        if (!result.ok) {
+          sendJson(res, 400, result);
+          return;
+        }
+        notifyFriendEvent(targetId, 'invite', {
+          inviteId: result.inviteId,
+          fromUserId: String(auth.userId),
+          fromDisplayName: auth.profile.displayName,
+          roomCode: room.code,
+          roomTitle: room.title,
+          playerCount: room.clients.size,
+          maxPlayers: room.maxPlayers,
+          hasPassword: Boolean(room.passwordHash),
+        });
+        sendJson(res, 200, { ok: true, inviteId: result.inviteId, roomCode: room.code });
+      } catch {
+        sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST', error: '邀请请求格式无效' });
+      }
+      return;
+    }
+
+    const inviteRespondMatch = /^\/api\/friends\/invites\/(\d+)\/respond$/.exec(reqUrl.pathname);
+    if (inviteRespondMatch && method === 'POST') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      try {
+        const inviteId = Number(inviteRespondMatch[1]);
+        const body = (await readJsonBody(req)) as { action?: string };
+        const action = body?.action;
+        if (action !== 'accept' && action !== 'decline') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST', error: '操作类型无效' });
+          return;
+        }
+        const invite = friendStore.getRoomInvite(inviteId);
+        if (!invite || invite.toUserId !== auth.userId) {
+          sendJson(res, 404, { ok: false, code: 'INVITE_NOT_FOUND', error: '房间邀请不存在' });
+          return;
+        }
+        if (invite.status !== 'pending' || invite.expiresAt <= Date.now()) {
+          if (invite.status === 'pending') friendStore.updateRoomInviteStatus(inviteId, 'expired');
+          sendJson(res, 410, { ok: false, code: 'INVITE_EXPIRED', error: '该房间邀请已过期或已处理' });
+          return;
+        }
+        if (action === 'decline') {
+          friendStore.updateRoomInviteStatus(inviteId, 'declined');
+          notifyFriendEvent(invite.fromUserId, 'inviteUpdated', {
+            inviteId,
+            status: 'declined',
+            byDisplayName: auth.profile.displayName,
+          });
+          sendJson(res, 200, { ok: true, status: 'declined' });
+          return;
+        }
+        // Validate room state before allowing one-click accept!
+        const meta = enrichRoomInviteMeta(invite.roomCode);
+        if (meta.roomStatus === 'missing' || meta.roomStatus === 'closed') {
+          friendStore.updateRoomInviteStatus(inviteId, 'expired');
+          sendJson(res, 410, { ok: false, code: 'ROOM_CLOSED', error: '目标房间已关闭或不存在' });
+          return;
+        }
+        if (meta.playerCount >= meta.maxPlayers) {
+          sendJson(res, 409, { ok: false, code: 'ROOM_FULL', error: '目标房间人数已满' });
+          return;
+        }
+        friendStore.updateRoomInviteStatus(inviteId, 'accepted');
+        notifyFriendEvent(invite.fromUserId, 'inviteUpdated', {
+          inviteId,
+          status: 'accepted',
+          byDisplayName: auth.profile.displayName,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          status: 'accepted',
+          roomCode: invite.roomCode,
+          roomTitle: meta.roomTitle || invite.roomTitle,
+          hasPassword: meta.hasPassword,
+        });
+      } catch {
+        sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST', error: '邀请处理请求无效' });
+      }
+      return;
+    }
+
+    const friendRemoveMatch = /^\/api\/friends\/(\d+)$/.exec(reqUrl.pathname);
+    if (friendRemoveMatch && method === 'DELETE') {
+      const auth = requireVerifiedRequest(req, reqUrl, res);
+      if (!auth) return;
+      const friendId = Number(friendRemoveMatch[1]);
+      friendStore.removeFriend(auth.userId, friendId);
+      notifyFriendEvent(friendId, 'refresh', { reason: 'removed' });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     // Cloud World Slots REST API (account-bound)
     if (reqUrl.pathname === '/api/worlds' && method === 'GET') {
       const auth = requireVerifiedRequest(req, reqUrl, res);
@@ -1400,6 +1808,20 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
         return;
       }
 
+      if (msg.type === 'friendAuth') {
+        const token = String(msg.token ?? '').trim();
+        if (token) {
+          const resolved = accounts.resolveToken(token);
+          if (resolved.state === 'ok') {
+            conn.userId = Number(resolved.userId);
+            conn.accountKey = accountStorageKey(resolved.userId);
+            conn.authToken = token;
+            registerUserConnection(conn);
+          }
+        }
+        return;
+      }
+
       if (msg.type === 'listRooms') {
         send(ws, {
           type: 'roomList',
@@ -1412,6 +1834,7 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       if (msg.type === 'leaveRoom') {
         void removeClientFromRoom(conn, { awaitSave: false }).then(({ savedAt }) => {
           send(ws, { type: 'leftRoom', savedAt });
+          if (conn.userId !== null) notifyFriendsPresence(conn.userId);
         });
         return;
       }
@@ -1419,6 +1842,7 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       if (msg.type === 'saveAndLeave') {
         void removeClientFromRoom(conn, { awaitSave: true }).then(({ savedAt }) => {
           send(ws, { type: 'leftRoom', savedAt });
+          if (conn.userId !== null) notifyFriendsPresence(conn.userId);
         });
         return;
       }
@@ -1959,5 +2383,5 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     }
   };
 
-  return { server, wss, registry, cloudStore, db, accounts, accountStore, start, flushActiveRooms, close };
+  return { server, wss, registry, cloudStore, db, accounts, accountStore, friendStore, start, flushActiveRooms, close };
 }

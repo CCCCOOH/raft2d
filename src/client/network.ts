@@ -54,6 +54,7 @@ export interface NetworkCallbacks {
   onReconnecting?: (info: { attempt: number; maxAttempts: number; roomCode: string }) => void;
   onReconnectExhausted?: (roomCode: string) => void;
   onProfileSync?: (profile: AccountProfile) => void;
+  onFriendEvent?: (event: string, data?: Record<string, unknown>) => void;
   onAuthRequired?: (code: string, message: string) => void;
   onServerBuild?: (buildId: string) => void;
   onBuildMismatch?: (info: { reason: 'meta' | 'http426' | 'ws'; serverBuildId?: string; message?: string }) => void;
@@ -106,6 +107,7 @@ export class GameNetwork {
   private pendingLeaveResolvers: Array<(res: { savedAt?: number }) => void> = [];
   private updateFrozen = false;
   private mismatchNotified = false;
+  private pendingFriendAuthToken = '';
 
   connected = false;
   playerId: string | null = null;
@@ -448,6 +450,23 @@ export class GameNetwork {
     this.clearRoomStateLocal();
   }
 
+  sendFriendAuth(token: string): void {
+    if (!token) return;
+    this.pendingFriendAuthToken = token;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      if (!this.ws || this.ws.readyState !== WebSocket.CONNECTING) {
+        this.openSocket();
+      }
+      return;
+    }
+    this.sendRaw({ type: 'friendAuth', token });
+  }
+
+  private sendRaw(msg: ClientMessage): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify(msg));
+  }
+
   retryNow(): void {
     if (!this.lastJoinPayload) return;
     this.reconnectAttempts = 0;
@@ -784,6 +803,9 @@ export class GameNetwork {
       if (this.lastJoinPayload) {
         this.send(this.lastJoinPayload);
       }
+      if (this.pendingFriendAuthToken) {
+        this.sendRaw({ type: 'friendAuth', token: this.pendingFriendAuthToken });
+      }
     });
 
     ws.addEventListener('message', (ev) => {
@@ -864,6 +886,8 @@ export class GameNetwork {
           this.cb.onChat?.(msg.message);
         } else if (msg.type === 'profileSync') {
           this.cb.onProfileSync?.(msg.profile);
+        } else if (msg.type === 'friendEvent') {
+          this.cb.onFriendEvent?.(msg.event, msg.data);
         } else if (msg.type === 'error') {
           if (msg.code === 'BUILD_MISMATCH') {
             this.notifyBuildMismatch('ws', msg.message || '服务已更新，请刷新页面');

@@ -124,6 +124,7 @@ export interface UIActions {
   onOpenServerBrowser: () => void;
   onOpenPauseMenu: () => void;
   onOpenAnnouncements: () => void;
+  onOpenFriends?: () => void;
   onOpenSettings: () => void;
   onRestart: () => void;
   onCopyInvite: (roomCode: string) => void;
@@ -258,6 +259,8 @@ export class GameUI {
   private topNoteBtn!: HTMLButtonElement;
   private topAnnBtn!: HTMLButtonElement;
   private topAnnDot!: HTMLSpanElement;
+  private topFriendsBtn!: HTMLButtonElement;
+  private topFriendsDot!: HTMLSpanElement;
   private helpPopover!: HTMLDivElement;
   private helpBody!: HTMLDivElement;
   private invCloseBtn!: HTMLButtonElement;
@@ -674,6 +677,19 @@ export class GameUI {
     this.topAnnDot.className = 'top-icon-dot hidden';
     this.topAnnBtn.appendChild(this.topAnnDot);
 
+    this.topFriendsBtn = this.makeTopIconButton(
+      'users',
+      '好友',
+      '好友列表 / 私聊 / 房间邀请',
+      () => {
+        this.actions.onOpenFriends?.();
+      },
+      'hud-friends-btn'
+    );
+    this.topFriendsDot = document.createElement('span');
+    this.topFriendsDot.className = 'top-icon-dot hidden';
+    this.topFriendsBtn.appendChild(this.topFriendsDot);
+
     this.topBookBtn = this.makeTopIconButton('book', '图鉴', '图鉴 / 教程 · 建造 / 配方', () => {
       this.actions.onOpenFullBuildDrawer();
     });
@@ -700,6 +716,7 @@ export class GameUI {
 
     topActions.append(
       this.copyMiniBtn,
+      this.topFriendsBtn,
       this.topAnnBtn,
       this.topBookBtn,
       this.topNoteBtn,
@@ -1486,6 +1503,18 @@ export class GameUI {
       this.topAnnDot.classList.toggle('hidden', n <= 0);
     }
     this.updateAnnouncementButtonTitle(n);
+  }
+
+  setFriendsBadge(count: number): void {
+    const n = Math.max(0, Math.floor(count));
+    if (this.topFriendsDot) {
+      this.topFriendsDot.textContent = n > 9 ? '9+' : String(n);
+      this.topFriendsDot.classList.toggle('hidden', n <= 0);
+    }
+    if (this.topFriendsBtn) {
+      this.topFriendsBtn.title = n > 0 ? `好友 / 私聊 / 邀请（${n} 条未读或待处理）` : '好友列表 / 私聊 / 房间邀请';
+      this.topFriendsBtn.setAttribute('aria-label', n > 0 ? `好友，${n} 条待处理` : '好友');
+    }
   }
 
   private updateAnnouncementButtonTitle(count?: number): void {

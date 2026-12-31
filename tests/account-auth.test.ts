@@ -10,7 +10,7 @@ import { loadEnvFile } from '../server/envFile.js';
 import { openDatabase } from '../server/db/database.js';
 import { AccountService } from '../server/auth/accountService.js';
 import { AccountStore } from '../server/accountStore.js';
-import { INITIAL_SCHEMA_SQL, LATEST_SCHEMA_VERSION } from '../server/db/migrations.js';
+import { INITIAL_SCHEMA_SQL, FRIENDS_SCHEMA_SQL, LATEST_SCHEMA_VERSION } from '../server/db/migrations.js';
 import type { AccountProfile, AuthSession } from '../src/shared/account.js';
 import type { ClientMessage, ServerMessage } from '../src/shared/types.js';
 import { registerAndVerifyAccount } from './helpers/accountTestHelper.js';
@@ -69,8 +69,15 @@ function sleep(ms: number): Promise<void> {
 
 test('Database schema deliverable matches migration SQL and creates all relational tables', () => {
   const schemaFile = fs.readFileSync(path.join(process.cwd(), 'server', 'db', 'schema.sql'), 'utf8');
-  assert.equal(INITIAL_SCHEMA_SQL.trim(), schemaFile.trim(), 'schema.sql must equal migration 1 SQL');
-  assert.equal(LATEST_SCHEMA_VERSION, 1);
+  assert.equal(
+    schemaFile.startsWith(INITIAL_SCHEMA_SQL.trim()),
+    true,
+    'schema.sql must contain migration 1 SQL verbatim'
+  );
+  const normalizedSchema = schemaFile.replace(/--[^\n]*\n/g, '').replace(/\s+/g, ' ').trim();
+  const normalizedLatest = `${INITIAL_SCHEMA_SQL}\n${FRIENDS_SCHEMA_SQL}`.replace(/--[^\n]*\n/g, '').replace(/\s+/g, ' ').trim();
+  assert.equal(normalizedSchema, normalizedLatest, 'schema.sql must cover every migration SQL');
+  assert.equal(LATEST_SCHEMA_VERSION, 2);
 
   const db = openDatabase({ path: ':memory:' });
   const tables = (
@@ -86,6 +93,11 @@ test('Database schema deliverable matches migration SQL and creates all relation
     'match_participants',
     'sessions',
     'schema_migrations',
+    'friend_requests',
+    'friendships',
+    'user_blocks',
+    'direct_messages',
+    'room_invites',
   ]) {
     assert.equal(tables.includes(required), true, `missing table ${required}`);
   }
