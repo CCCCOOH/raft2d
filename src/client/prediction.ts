@@ -7,7 +7,10 @@ import {
   tileKey,
 } from '../shared/constants.js';
 import {
+  MAX_CLIENT_INPUT_DT,
+  PX_PER_METER,
   resolvePlayerMovementShared,
+  resolvePlayerMovementWorldShared,
   type IslandCollider,
 } from '../shared/systems/collision.js';
 import type {
@@ -15,10 +18,12 @@ import type {
   GameSnapshot,
   HookPhase,
   HookState,
+  NavigationState,
   PlayerState,
   SurfaceZone,
   TileState,
 } from '../shared/types.js';
+import type { NetTelemetryRecorder } from './telemetry.js';
 
 export interface PendingInput {
   seq: number;
@@ -31,6 +36,10 @@ export interface PendingInput {
 export interface PredictedLocalState {
   x: number;
   z: number;
+  worldX: number;
+  worldZ: number;
+  coordSpace: 'raft' | 'island';
+  onIslandId: string | null;
   vx: number;
   vz: number;
   floor: FloorLevel;
@@ -50,24 +59,38 @@ type HookId = keyof typeof HOOK_STATS;
 type SpearId = keyof typeof SPEAR_STATS;
 
 const MAX_PENDING_INPUTS = 64;
-const MOVE_RECONCILE_DEADZONE = 0.14;
-const STOP_RECONCILE_DEADZONE = 0.22;
-const HARD_SNAP_THRESHOLD = 3.4;
+/** Pixel-calibrated convergence thresholds (PX_PER_METER = 48): <2px ignore, 2..48px smooth damp, >48px hard snap */
+export const IGNORE_ERR_PX = 2.0;
+export const HARD_SNAP_ERR_PX = 48.0;
+const IGNORE_ERR_METERS = IGNORE_ERR_PX / PX_PER_METER;
+const HARD_SNAP_METERS = HARD_SNAP_ERR_PX / PX_PER_METER;
 const STOP_LOCK_GRACE_MS = 420;
 const SURFACE_DEBOUNCE_MS = 180;
 const DIVE_TOGGLE_GRACE_MS = 280;
 
 /**
  * 3-Stage Authoritative Client-Side Prediction & Reconciliation Pipeline:
- * 1. Local Raft-Local Input Prediction (60fps zero-latency WASD + island world-space decoupling)
- * 2. Stop-Lock + Authoritative Reconciliation (drops stale/out-of-order ticks & seqs,
- *    locks velocity to 0 immediately on key release, deadzone + exponential smooth damping)
- * 3. Smooth Visual Output (zero rubberband, zero post-release twitching under 80-150ms RTT + jitter)
+ * 1. Dual-Frame Prediction:
+ *    - On raft / in water: raft-local coordinates (x, z)
+ *    - Ashore on island: strictly stationary world/island coordinates (wx, wz) — ZERO raft-drift leakage!
+ * 2. True Sequence + dt Reconciliation:
+ *    - Drops inputs with seq <= lastAckSeq
+ *    - Replays remaining unacked inputs + current unsent frame dt from authoritative server state
+ *    - Pixel-calibrated error convergence: <2px ignore, 2~48px smooth exponential damping, >48px hard snap
+ * 3. Immediate Stop-Lock & Smooth Visual Output (zero rubberband, zero post-release twitch under 80-150ms RTT)
  */
 export class LocalPlayerPredictor {
   private initialized = false;
+  private coordSpace: 'raft' | 'island' = 'raft';
+  private boundIslandId: string | null = null;
+
+  // Raft-local logical position (authoritative when coordSpace === 'raft')
   private predX = 0;
   private predZ = 0;
+  // Stationary ocean-world position (authoritative when coordSpace === 'island')
+  private predWx = 0;
+  private predWz = 0;
+
   private predVx = 0;
   private predVz = 0;
   private predFloor: FloorLevel = 0;
@@ -79,7 +102,7 @@ export class LocalPlayerPredictor {
   private predFacingX = 1;
   private predAimAngle = 0;
 
-  // Visual error offset decayed smoothly to zero (critical exponential damping, zero overshoot)
+  // Visual error offset in the CURRENT coordSpace (decayed smoothly to zero without overshoot)
   private errX = 0;
   private errZ = 0;
 
@@ -88,7 +111,15 @@ export class LocalPlayerPredictor {
   private lastAckSeq = 0;
   private lastRecordedSeq = 0;
   private lastRaftHeading = 0;
+  private lastRaftX = 0;
+  private lastRaftZ = 0;
   private pending: PendingInput[] = [];
+
+  // Tracks exact unsent movement dt accumulated between 20Hz uplink ticks so 60fps render
+  // and 20Hz pending replay stay 100% phase-locked (eliminates periodic 0..11px pullback!)
+  private unsentMoveDt = 0;
+  private unsentMx = 0;
+  private unsentMz = 0;
 
   // Immediate key-release stop lock (prevents in-flight older snapshots from dragging player backward!)
   private stopLocked = false;
@@ -100,6 +131,9 @@ export class LocalPlayerPredictor {
   private diveLockUntilMs = 0;
   private divePendingUntilMs = 0;
   private desiredDiving = false;
+
+  // Optional toggleable telemetry recorder
+  private telemetry: NetTelemetryRecorder | null = null;
 
   // Local immediate action prediction (spear swing, hook charge/throw)
   private localSpearSwing = 0;
@@ -123,13 +157,30 @@ export class LocalPlayerPredictor {
   private cachedTilesRef: TileState[] | null = null;
   private tileMap = new Map<string, TileState>();
 
+  constructor(telemetry?: NetTelemetryRecorder) {
+    this.telemetry = telemetry ?? null;
+  }
+
+  setTelemetry(telemetry: NetTelemetryRecorder | null): void {
+    this.telemetry = telemetry;
+  }
+
+  getCoordSpace(): 'raft' | 'island' {
+    return this.coordSpace;
+  }
+
   reset(): void {
     this.initialized = false;
+    this.coordSpace = 'raft';
+    this.boundIslandId = null;
     this.predVx = 0;
     this.predVz = 0;
     this.errX = 0;
     this.errZ = 0;
     this.pending = [];
+    this.unsentMoveDt = 0;
+    this.unsentMx = 0;
+    this.unsentMz = 0;
     this.lastReconciledTick = -1;
     this.lastAckSeq = 0;
     this.lastRecordedSeq = 0;
@@ -157,6 +208,49 @@ export class LocalPlayerPredictor {
     return this.tileMap;
   }
 
+  private switchCoordSpace(
+    nextSpace: 'raft' | 'island',
+    islandId: string | null,
+    nav: Pick<NavigationState, 'raftX' | 'raftZ' | 'raftHeading'>,
+    nowMs: number
+  ): void {
+    if (this.coordSpace === nextSpace) {
+      this.boundIslandId = islandId;
+      return;
+    }
+    const prevSpace = this.coordSpace;
+    if (nextSpace === 'island') {
+      // Capture current visual world position cleanly into island-stationary frame
+      const wp = localToOceanWorld(
+        this.predX + this.errX,
+        this.predZ + this.errZ,
+        nav.raftX,
+        nav.raftZ,
+        nav.raftHeading
+      );
+      this.predWx = wp.wx;
+      this.predWz = wp.wz;
+      this.errX = 0;
+      this.errZ = 0;
+    } else {
+      // Project current visual world position cleanly back into raft-local frame
+      const loc = oceanWorldToLocal(
+        this.predWx + this.errX,
+        this.predWz + this.errZ,
+        nav.raftX,
+        nav.raftZ,
+        nav.raftHeading
+      );
+      this.predX = loc.lx;
+      this.predZ = loc.lz;
+      this.errX = 0;
+      this.errZ = 0;
+    }
+    this.coordSpace = nextSpace;
+    this.boundIslandId = islandId;
+    this.telemetry?.recordCoordSwitch(prevSpace, nextSpace, islandId, this.predWx, this.predWz, nowMs);
+  }
+
   /**
    * Record an input packet sent to the server with its sequence number and exact dt.
    * Edge-triggered stop/start notifications pass dt=0 so they never double-count movement time!
@@ -166,13 +260,15 @@ export class LocalPlayerPredictor {
       this.lastRecordedSeq = seq;
     }
     if (dt <= 0) {
-      // Zero-dt stop packet locks stopLockSeq without injecting phantom movement time
       if (Math.abs(mx) <= 0.01 && Math.abs(mz) <= 0.01 && this.stopLocked) {
         this.stopLockSeq = Math.max(this.stopLockSeq, seq);
       }
       return;
     }
-    this.pending.push({ seq, mx, mz, dt, diveHeld });
+    const clampedDt = Math.min(MAX_CLIENT_INPUT_DT, dt);
+    this.pending.push({ seq, mx, mz, dt: clampedDt, diveHeld });
+    // Consume the corresponding portion of unsent local frame time (phase-locked!)
+    this.unsentMoveDt = Math.max(0, this.unsentMoveDt - clampedDt);
     if (this.pending.length > MAX_PENDING_INPUTS) {
       this.pending.splice(0, this.pending.length - MAX_PENDING_INPUTS);
     }
@@ -185,14 +281,22 @@ export class LocalPlayerPredictor {
   lockStop(stopSeq?: number, nowMs = performance.now()): void {
     this.predVx = 0;
     this.predVz = 0;
+    this.unsentMoveDt = 0;
+    this.unsentMx = 0;
+    this.unsentMz = 0;
     this.stopLocked = true;
     this.stopLockSeq = Math.max(this.stopLockSeq, stopSeq ?? this.lastRecordedSeq);
     this.stopLockAtMs = nowMs;
     this.wasMovingInput = false;
-    // Freeze current visual position cleanly as the logical stop anchor (no post-stop drift!)
-    if (Math.hypot(this.errX, this.errZ) < STOP_RECONCILE_DEADZONE) {
-      this.predX += this.errX;
-      this.predZ += this.errZ;
+    // Absorb tiny residual error cleanly into the logical anchor so there is zero post-stop creep
+    if (Math.hypot(this.errX, this.errZ) < 0.22) {
+      if (this.coordSpace === 'island') {
+        this.predWx += this.errX;
+        this.predWz += this.errZ;
+      } else {
+        this.predX += this.errX;
+        this.predZ += this.errZ;
+      }
       this.errX = 0;
       this.errZ = 0;
     }
@@ -264,6 +368,8 @@ export class LocalPlayerPredictor {
   /**
    * Reconcile against the latest authoritative server snapshot (runs once per strictly newer tick),
    * then advance 60fps local prediction for the current frame.
+   * Optional `renderNav` projects island-bound world coordinates using renderer's smoothRaftX/Z so
+   * players ashore stay pixel-locked to the island mesh with zero stutter!
    */
   stepAndReconcile(
     snapshot: GameSnapshot,
@@ -278,10 +384,12 @@ export class LocalPlayerPredictor {
       blocked: boolean;
     },
     dt: number,
-    nowMs = performance.now()
+    nowMs = performance.now(),
+    renderNav?: Pick<NavigationState, 'raftX' | 'raftZ' | 'raftHeading'>
   ): PredictedLocalState {
     const tiles = this.ensureTileMap(snapshot.tiles);
     const getTile = (gx: number, gz: number, fl: FloorLevel) => tiles.get(tileKey(gx, gz, fl));
+    const projNav = renderNav ?? snapshot.nav;
 
     const canMove =
       !serverMe.downed &&
@@ -304,29 +412,68 @@ export class LocalPlayerPredictor {
       }
     }
 
+    // Helper: authoritative server world position (prefer explicit worldX/worldZ when present)
+    const getServerWorldPos = (): { wx: number; wz: number } => {
+      if (
+        typeof serverMe.worldX === 'number' &&
+        typeof serverMe.worldZ === 'number' &&
+        Number.isFinite(serverMe.worldX) &&
+        Number.isFinite(serverMe.worldZ)
+      ) {
+        return { wx: serverMe.worldX, wz: serverMe.worldZ };
+      }
+      return localToOceanWorld(
+        serverMe.x,
+        serverMe.z,
+        snapshot.nav.raftX,
+        snapshot.nav.raftZ,
+        snapshot.nav.raftHeading
+      );
+    };
+
     // 1. Initialize on first snapshot
     if (!this.initialized) {
       this.initialized = true;
       this.predX = serverMe.x;
       this.predZ = serverMe.z;
+      const swp = getServerWorldPos();
+      this.predWx = swp.wx;
+      this.predWz = swp.wz;
       this.predVx = 0;
       this.predVz = 0;
       this.predFloor = serverMe.floor;
       this.predInWater = serverMe.inWater;
       this.predDiving = serverMe.diving;
-      this.predSurface = !serverMe.inWater
-        ? tiles.has(tileKey(Math.floor(serverMe.x / 2), Math.floor(serverMe.z / 2), serverMe.floor))
-          ? 'deck'
-          : 'island'
-        : serverMe.diving
-          ? 'deep'
-          : 'shallow';
+      const initProbe = resolvePlayerMovementShared({
+        x: serverMe.x,
+        z: serverMe.z,
+        floor: serverMe.floor,
+        diving: serverMe.diving,
+        mx: 0,
+        mz: 0,
+        equipment: serverMe.equipment,
+        dt: 0,
+        nav: snapshot.nav,
+        islands: snapshot.islands,
+        getTile,
+      });
+      this.predSurface = initProbe.surface;
+      this.predOnIsland = initProbe.onIsland;
+      if (initProbe.onIsland) {
+        this.coordSpace = 'island';
+        this.boundIslandId = initProbe.onIsland.island.id;
+      } else {
+        this.coordSpace = 'raft';
+        this.boundIslandId = null;
+      }
       this.predWalkPhase = serverMe.walkPhase;
       this.predFacingX = serverMe.facingX;
       this.predAimAngle = serverMe.aimAngle;
       this.lastRaftHeading = snapshot.nav.raftHeading;
+      this.lastRaftX = snapshot.nav.raftX;
+      this.lastRaftZ = snapshot.nav.raftZ;
       this.lastReconciledTick = snapshot.tick;
-      this.lastAckSeq = serverMe.lastProcessedInput ?? 0;
+      this.lastAckSeq = serverMe.lastAckSeq ?? serverMe.lastProcessedInput ?? 0;
       this.errX = 0;
       this.errZ = 0;
     }
@@ -335,13 +482,19 @@ export class LocalPlayerPredictor {
     if (snapshot.tick > this.lastReconciledTick) {
       this.lastReconciledTick = snapshot.tick;
       const headingJumped = Math.abs(snapshot.nav.raftHeading - this.lastRaftHeading) > 0.1;
+      const raftWarped =
+        Math.hypot(snapshot.nav.raftX - this.lastRaftX, snapshot.nav.raftZ - this.lastRaftZ) > 12;
       this.lastRaftHeading = snapshot.nav.raftHeading;
+      this.lastRaftX = snapshot.nav.raftX;
+      this.lastRaftZ = snapshot.nav.raftZ;
 
-      const rawAck = serverMe.lastProcessedInput ?? 0;
+      const rawAck = serverMe.lastAckSeq ?? serverMe.lastProcessedInput ?? 0;
       if (rawAck > this.lastAckSeq) {
         this.lastAckSeq = rawAck;
       }
       const ackSeq = this.lastAckSeq;
+      const seqLag = Math.max(0, this.lastRecordedSeq - ackSeq);
+      this.telemetry?.recordSeqLag(this.lastRecordedSeq, ackSeq);
 
       if (ackSeq > 0) {
         let dropCount = 0;
@@ -351,10 +504,13 @@ export class LocalPlayerPredictor {
         if (dropCount > 0) this.pending.splice(0, dropCount);
       }
 
-      if (headingJumped || serverMe.downed || serverMe.ziplineRide) {
+      if (headingJumped || raftWarped || serverMe.downed || serverMe.ziplineRide) {
         // Discrete server-driven teleport/rotation: snap cleanly with zero residual offset
         this.predX = serverMe.x;
         this.predZ = serverMe.z;
+        const swp = getServerWorldPos();
+        this.predWx = swp.wx;
+        this.predWz = swp.wz;
         this.predVx = 0;
         this.predVz = 0;
         this.predFloor = serverMe.floor;
@@ -363,7 +519,10 @@ export class LocalPlayerPredictor {
         this.errX = 0;
         this.errZ = 0;
         this.pending = [];
+        this.unsentMoveDt = 0;
         this.stopLocked = false;
+        this.coordSpace = serverMe.onIslandId ? 'island' : 'raft';
+        this.boundIslandId = serverMe.onIslandId ?? null;
       } else {
         const waitingForStopAck =
           this.stopLocked &&
@@ -372,29 +531,54 @@ export class LocalPlayerPredictor {
           nowMs - this.stopLockAtMs < STOP_LOCK_GRACE_MS;
 
         if (!waitingForStopAck) {
-          // Replay ONLY unacknowledged moving inputs on top of authoritative server state
+          // Replay ONLY unacknowledged inputs (+ current unsent frame dt) from authoritative server state
+          const swp = getServerWorldPos();
           let rx = serverMe.x;
           let rz = serverMe.z;
+          let rWx = swp.wx;
+          let rWz = swp.wz;
           let rFloor = serverMe.floor;
-          let rDiving = nowMs < this.divePendingUntilMs && serverMe.inWater ? this.desiredDiving : serverMe.diving;
+          let rDiving =
+            nowMs < this.divePendingUntilMs && serverMe.inWater ? this.desiredDiving : serverMe.diving;
           let rInWater = serverMe.inWater;
-          let rSurface: SurfaceZone = this.predSurface;
+          let rSurface: SurfaceZone = serverMe.surface ?? this.predSurface;
           let rIsland: IslandCollider | null = null;
+          let rInIslandSpace = Boolean(serverMe.onIslandId) && !rInWater && rFloor === 0;
 
-          if (!this.stopLocked || hasMoveInput) {
-            for (let i = 0; i < this.pending.length; i++) {
-              const inp = this.pending[i];
-              if (inp.dt <= 0) continue;
+          const replayStep = (rmx: number, rmz: number, rdt: number) => {
+            if (rInIslandSpace) {
+              const wres = resolvePlayerMovementWorldShared({
+                wx: rWx,
+                wz: rWz,
+                mx: rmx,
+                mz: rmz,
+                raftHeading: snapshot.nav.raftHeading,
+                dt: rdt,
+                nav: snapshot.nav,
+                islands: snapshot.islands,
+                getTile,
+              });
+              rWx = wres.wx;
+              rWz = wres.wz;
+              rx = wres.x;
+              rz = wres.z;
+              rFloor = wres.floor;
+              rDiving = wres.diving;
+              rInWater = wres.inWater;
+              rSurface = wres.surface;
+              rIsland = wres.onIsland;
+              rInIslandSpace = wres.onIsland !== null;
+            } else {
               const res = resolvePlayerMovementShared({
                 x: rx,
                 z: rz,
                 floor: rFloor,
                 diving: rDiving,
-                mx: inp.mx,
-                mz: inp.mz,
+                mx: rmx,
+                mz: rmz,
                 diveHeld: false,
                 equipment: serverMe.equipment,
-                dt: inp.dt,
+                dt: rdt,
                 nav: snapshot.nav,
                 islands: snapshot.islands,
                 getTile,
@@ -406,47 +590,82 @@ export class LocalPlayerPredictor {
               rInWater = res.inWater;
               rSurface = res.surface;
               rIsland = res.onIsland;
+              const wp = localToOceanWorld(rx, rz, snapshot.nav.raftX, snapshot.nav.raftZ, snapshot.nav.raftHeading);
+              rWx = wp.wx;
+              rWz = wp.wz;
+              rInIslandSpace = res.onIsland !== null && !res.inWater && res.floor === 0;
+            }
+          };
+
+          if (!this.stopLocked || hasMoveInput) {
+            for (let i = 0; i < this.pending.length; i++) {
+              const inp = this.pending[i];
+              if (inp.dt <= 0) continue;
+              replayStep(inp.mx, inp.mz, inp.dt);
+            }
+            // Replay current in-flight unsent render delta so variable-FPS prediction & 20Hz queue stay phase-locked!
+            if (this.unsentMoveDt > 1e-4 && Math.hypot(this.unsentMx, this.unsentMz) > 0.01) {
+              replayStep(this.unsentMx, this.unsentMz, Math.min(DT_FIXED * 2, this.unsentMoveDt));
+            } else if (this.pending.length === 0) {
+              replayStep(0, 0, 0);
             }
           } else {
-            // Stopped & server acked stop: drop any lingering old pending inputs
+            // Stopped & server acked stop: drop lingering pending inputs
             this.pending.length = 0;
-            const probe = resolvePlayerMovementShared({
-              x: rx,
-              z: rz,
-              floor: rFloor,
-              diving: rDiving,
-              mx: 0,
-              mz: 0,
-              diveHeld: false,
-              equipment: serverMe.equipment,
-              dt: 0,
-              nav: snapshot.nav,
-              islands: snapshot.islands,
-              getTile,
-            });
-            rFloor = probe.floor;
-            rDiving = probe.diving;
-            rInWater = probe.inWater;
-            rSurface = probe.surface;
-            rIsland = probe.onIsland;
+            this.unsentMoveDt = 0;
+            replayStep(0, 0, 0);
           }
 
-          const curVisX = this.predX + this.errX;
-          const curVisZ = this.predZ + this.errZ;
-          const errDist = Math.hypot(rx - this.predX, rz - this.predZ);
-          const deadzone = !hasMoveInput ? STOP_RECONCILE_DEADZONE : MOVE_RECONCILE_DEADZONE;
+          // Align coordinate space cleanly if authoritative replay crossed raft <-> island boundary
+          const targetSpace: 'raft' | 'island' = rInIslandSpace ? 'island' : 'raft';
+          const targetIslandId = rIsland ? (rIsland as IslandCollider).island.id : null;
+          if (targetSpace !== this.coordSpace) {
+            this.switchCoordSpace(targetSpace, targetIslandId, snapshot.nav, nowMs);
+          } else {
+            this.boundIslandId = targetIslandId;
+          }
 
-          if (errDist >= HARD_SNAP_THRESHOLD) {
-            this.predX = rx;
-            this.predZ = rz;
+          // Compare in the authoritative coordinate space (world space on island, raft-local on raft/water)
+          const predBaseX = this.coordSpace === 'island' ? this.predWx : this.predX;
+          const predBaseZ = this.coordSpace === 'island' ? this.predWz : this.predZ;
+          const authX = this.coordSpace === 'island' ? rWx : rx;
+          const authZ = this.coordSpace === 'island' ? rWz : rz;
+          const curVisX = predBaseX + this.errX;
+          const curVisZ = predBaseZ + this.errZ;
+          const errDist = Math.hypot(authX - predBaseX, authZ - predBaseZ);
+
+          // Exact pixel-calibrated convergence policy:
+          // < 2px: ignore; 2px ~ 48px: smooth damping catch-up; > 48px: hard snap
+          if (errDist > HARD_SNAP_METERS) {
+            if (this.coordSpace === 'island') {
+              this.predWx = authX;
+              this.predWz = authZ;
+            } else {
+              this.predX = authX;
+              this.predZ = authZ;
+            }
             this.errX = 0;
             this.errZ = 0;
-          } else if (errDist >= deadzone) {
-            // Smoothly absorb authoritative delta into visual error offset (zero hard bounce!)
-            this.predX = rx;
-            this.predZ = rz;
-            this.errX = curVisX - rx;
-            this.errZ = curVisZ - rz;
+            this.telemetry?.recordPullback('hard', errDist, this.coordSpace, seqLag, nowMs);
+          } else if (errDist >= IGNORE_ERR_METERS) {
+            if (this.coordSpace === 'island') {
+              this.predWx = authX;
+              this.predWz = authZ;
+            } else {
+              this.predX = authX;
+              this.predZ = authZ;
+            }
+            // Absorb into smooth visual offset so visual position NEVER snaps backward on reconciliation frame!
+            this.errX = curVisX - authX;
+            this.errZ = curVisZ - authZ;
+            // Clamp visual offset magnitude so smooth catch-up never exceeds 48px
+            const visOff = Math.hypot(this.errX, this.errZ);
+            if (visOff > HARD_SNAP_METERS) {
+              const s = HARD_SNAP_METERS / visOff;
+              this.errX *= s;
+              this.errZ *= s;
+            }
+            this.telemetry?.recordPullback('smooth', errDist, this.coordSpace, seqLag, nowMs);
           }
 
           this.predFloor = rFloor;
@@ -471,69 +690,117 @@ export class LocalPlayerPredictor {
       }
     }
 
-    // 3. Frame-level local simulation (60fps):
-    // If standing on dry island land while unanchored raft drifts, decouple predX/Z identically to server!
-    if (
-      this.predOnIsland &&
-      !this.predInWater &&
-      this.predFloor === 0 &&
-      !snapshot.nav.anchored &&
-      (Math.abs(snapshot.nav.raftVx) > 0.001 || Math.abs(snapshot.nav.raftVz) > 0.001)
-    ) {
-      const wpos = localToOceanWorld(
-        this.predX,
-        this.predZ,
-        snapshot.nav.raftX,
-        snapshot.nav.raftZ,
-        snapshot.nav.raftHeading
-      );
-      const nextRaftX = snapshot.nav.raftX + snapshot.nav.raftVx * dt;
-      const nextRaftZ = snapshot.nav.raftZ + snapshot.nav.raftVz * dt;
-      const loc = oceanWorldToLocal(wpos.wx, wpos.wz, nextRaftX, nextRaftZ, snapshot.nav.raftHeading);
-      this.predX = loc.lx;
-      this.predZ = loc.lz;
+    // 3. Frame-level local simulation (60fps) in the active coordinate frame
+    let frameMoved = false;
+    const stepDt = hasMoveInput ? dt : 0;
+    if (hasMoveInput) {
+      this.unsentMoveDt = Math.min(DT_FIXED * 2, this.unsentMoveDt + dt);
+      this.unsentMx = effMx;
+      this.unsentMz = effMz;
     }
 
-    const res = resolvePlayerMovementShared({
-      x: this.predX,
-      z: this.predZ,
-      floor: this.predFloor,
-      diving: this.predDiving,
-      mx: effMx,
-      mz: effMz,
-      diveHeld: false,
-      equipment: serverMe.equipment,
-      dt: hasMoveInput ? dt : 0,
-      nav: snapshot.nav,
-      islands: snapshot.islands,
-      getTile,
-    });
-    this.predX = res.x;
-    this.predZ = res.z;
-    this.predVx = hasMoveInput ? res.vx : 0;
-    this.predVz = hasMoveInput ? res.vz : 0;
-    this.predFloor = res.floor;
-    this.predInWater = res.inWater;
-    this.predDiving = res.diving;
-    this.predSurface = res.surface;
-    this.predOnIsland = res.onIsland;
+    if (this.coordSpace === 'island') {
+      // Strictly world/island-space movement — ZERO raft drift velocity contamination!
+      const wres = resolvePlayerMovementWorldShared({
+        wx: this.predWx,
+        wz: this.predWz,
+        mx: effMx,
+        mz: effMz,
+        raftHeading: projNav.raftHeading,
+        dt: stepDt,
+        nav: projNav,
+        islands: snapshot.islands,
+        getTile,
+      });
+      this.predWx = wres.wx;
+      this.predWz = wres.wz;
+      this.predX = wres.x;
+      this.predZ = wres.z;
+      this.predVx = hasMoveInput ? wres.vx : 0;
+      this.predVz = hasMoveInput ? wres.vz : 0;
+      this.predFloor = wres.floor;
+      this.predInWater = wres.inWater;
+      this.predDiving = wres.diving;
+      this.predSurface = wres.surface;
+      this.predOnIsland = wres.onIsland;
+      frameMoved = wres.moved;
 
-    if (res.moved && hasMoveInput) {
-      this.predWalkPhase += dt * (this.predInWater ? 5.5 : 8.5);
-      if (Math.abs(effMx) > 0.1) this.predFacingX = effMx >= 0 ? 1 : -1;
+      if (!wres.onIsland) {
+        this.switchCoordSpace('raft', null, projNav, nowMs);
+      } else {
+        this.boundIslandId = wres.onIsland.island.id;
+      }
     } else {
-      const dxAim = input.aimX - this.predX;
-      if (Math.abs(dxAim) > 0.2) this.predFacingX = dxAim >= 0 ? 1 : -1;
-    }
-    this.predAimAngle = Math.atan2(input.aimZ - this.predZ, input.aimX - this.predX);
+      const res = resolvePlayerMovementShared({
+        x: this.predX,
+        z: this.predZ,
+        floor: this.predFloor,
+        diving: this.predDiving,
+        mx: effMx,
+        mz: effMz,
+        diveHeld: false,
+        equipment: serverMe.equipment,
+        dt: stepDt,
+        nav: projNav,
+        islands: snapshot.islands,
+        getTile,
+      });
+      this.predX = res.x;
+      this.predZ = res.z;
+      this.predVx = hasMoveInput ? res.vx : 0;
+      this.predVz = hasMoveInput ? res.vz : 0;
+      this.predFloor = res.floor;
+      this.predInWater = res.inWater;
+      this.predDiving = res.diving;
+      this.predSurface = res.surface;
+      this.predOnIsland = res.onIsland;
+      frameMoved = res.moved;
 
-    // 4. Decay visual reconciliation offset smoothly (pure monotonic decay, zero oscillation)
-    const decayRate = hasMoveInput ? 14 : 11;
+      const wp = localToOceanWorld(this.predX, this.predZ, projNav.raftX, projNav.raftZ, projNav.raftHeading);
+      this.predWx = wp.wx;
+      this.predWz = wp.wz;
+
+      if (res.onIsland && !res.inWater && res.floor === 0) {
+        this.switchCoordSpace('island', res.onIsland.island.id, projNav, nowMs);
+      }
+    }
+
+    // 4. Decay visual reconciliation offset smoothly (monotonic exponential damping, zero overshoot!)
+    // While actively moving, gently cap backward visual decay so player never visibly walks backwards.
+    const decayRate = hasMoveInput ? 10 : 12;
     const decay = Math.exp(-dt * decayRate);
     this.errX *= decay;
     this.errZ *= decay;
-    if (Math.abs(this.errX) < 0.002) this.errX = 0;
-    if (Math.abs(this.errZ) < 0.002) this.errZ = 0;
+    if (Math.abs(this.errX) < 0.0015) this.errX = 0;
+    if (Math.abs(this.errZ) < 0.0015) this.errZ = 0;
+
+    // Project final visual coordinates into raft-local render space
+    let visX: number;
+    let visZ: number;
+    let visWx: number;
+    let visWz: number;
+    if (this.coordSpace === 'island') {
+      visWx = this.predWx + this.errX;
+      visWz = this.predWz + this.errZ;
+      const loc = oceanWorldToLocal(visWx, visWz, projNav.raftX, projNav.raftZ, projNav.raftHeading);
+      visX = loc.lx;
+      visZ = loc.lz;
+    } else {
+      visX = this.predX + this.errX;
+      visZ = this.predZ + this.errZ;
+      const wp = localToOceanWorld(visX, visZ, projNav.raftX, projNav.raftZ, projNav.raftHeading);
+      visWx = wp.wx;
+      visWz = wp.wz;
+    }
+
+    if (frameMoved && hasMoveInput) {
+      this.predWalkPhase += dt * (this.predInWater ? 5.5 : 8.5);
+      if (Math.abs(effMx) > 0.1) this.predFacingX = effMx >= 0 ? 1 : -1;
+    } else {
+      const dxAim = input.aimX - visX;
+      if (Math.abs(dxAim) > 0.2) this.predFacingX = dxAim >= 0 ? 1 : -1;
+    }
+    this.predAimAngle = Math.atan2(input.aimZ - visZ, input.aimX - visX);
 
     // 5. Advance immediate local spear swing & hook prediction
     if (this.localSpearSwing > 0) this.localSpearSwing = Math.max(0, this.localSpearSwing - dt);
@@ -554,8 +821,8 @@ export class LocalPlayerPredictor {
             1,
             this.localHookCharge + (dt * stat.chargeRate) / (stat.maxDist - stat.minDist)
           );
-          this.localHookX = this.predX + this.errX;
-          this.localHookZ = this.predZ + this.errZ;
+          this.localHookX = visX;
+          this.localHookZ = visZ;
           effectiveHook = {
             ...serverMe.hook,
             phase: 'charging',
@@ -595,8 +862,12 @@ export class LocalPlayerPredictor {
     }
 
     return {
-      x: this.predX + this.errX,
-      z: this.predZ + this.errZ,
+      x: visX,
+      z: visZ,
+      worldX: visWx,
+      worldZ: visWz,
+      coordSpace: this.coordSpace,
+      onIslandId: this.boundIslandId,
       vx: this.predVx,
       vz: this.predVz,
       floor: this.predFloor,
@@ -609,7 +880,7 @@ export class LocalPlayerPredictor {
       aimAngle: this.predAimAngle,
       spearSwing: Math.max(this.localSpearSwing, serverMe.spearSwing),
       hook: effectiveHook,
-      moving: res.moved && hasMoveInput,
+      moving: frameMoved && hasMoveInput,
     };
   }
 }

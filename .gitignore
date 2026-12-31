@@ -5,6 +5,7 @@ node_modules/
 dist/
 dist-server/
 dist-tests/
+artifacts/
 
 # Local runtime saves & deploy config
 data/saves/

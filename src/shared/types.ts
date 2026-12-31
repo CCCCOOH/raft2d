@@ -608,6 +608,11 @@ export interface PlayerState {
   detectorBeepTimer: number;
   ziplineRide: { fromKey: string; toKey: string; t: number } | null;
   lastProcessedInput?: number;
+  lastAckSeq?: number;
+  onIslandId?: string | null;
+  worldX?: number;
+  worldZ?: number;
+  surface?: SurfaceZone;
 }
 
 export interface SharkState {
@@ -760,6 +765,16 @@ export interface EnemyEntity {
   targetX?: number;
   targetZ?: number;
   armorBroken?: boolean;
+  /** Bird/flying AI state machine & world-anchored stuck recovery metadata */
+  birdState?: 'cruise' | 'approach' | 'perch' | 'flyAway';
+  wx?: number;
+  wz?: number;
+  orbitAngle?: number;
+  perchTimer?: number;
+  stuckTimer?: number;
+  stuckAnchorX?: number;
+  stuckAnchorZ?: number;
+  stuckRecoveries?: number;
 }
 
 export interface NavigationState {
@@ -977,6 +992,11 @@ export interface PlayerDeltaState {
   detectorBeepTimer: number;
   ziplineRide: PlayerState['ziplineRide'];
   lastProcessedInput?: number;
+  lastAckSeq?: number;
+  onIslandId?: string | null;
+  worldX?: number;
+  worldZ?: number;
+  surface?: SurfaceZone;
   inventory?: ContainerSlot[];
   equipment?: PlayerEquipment;
 }
@@ -1091,6 +1111,7 @@ export interface SaveFilePayload {
 
 export interface ClientInput {
   seq?: number;
+  dt?: number; // seconds sampled by client for deterministic server replay (clamped server-side)
   mx: number; // -1..1
   mz: number; // -1..1
   aimX: number;

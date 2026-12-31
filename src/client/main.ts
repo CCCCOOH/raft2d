@@ -1,11 +1,12 @@
 import { CONTAINER_CONFIG, DT_FIXED, tileToWorld } from '../shared/constants';
 import { HOTBAR_ACTION_IDS, keybindings, normalizeKeyToken } from '../shared/keybindings';
-import type { BuildMode, GameSnapshot } from '../shared/types';
+import type { BuildMode, GameSnapshot, SurfaceZone } from '../shared/types';
 import { GameNetwork } from './network';
-import { LocalPlayerPredictor } from './prediction';
+import { LocalPlayerPredictor, type PredictedLocalState } from './prediction';
 import { GameRenderer, type HoverInfo } from './render';
 import { sound } from './sound';
 import './styles.css';
+import { NetTelemetryRecorder } from './telemetry';
 import { DebugModifierPanel, ExtendedUIPanels, GameUI, RoomChatUI } from './ui';
 
 function readOrCreateRoomCode(): string {
@@ -32,6 +33,11 @@ function setUrlRoomCode(code: string): void {
 const urlParams = new URLSearchParams(window.location.search);
 const urlDebugRequested = urlParams.get('debug') === '1' || urlParams.get('debug') === 'true';
 const urlLowSpecRequested = urlParams.get('lowspec') === '1' || urlParams.get('lowspec') === 'true';
+const urlTelemetryRequested =
+  urlParams.get('telemetry') === '1' ||
+  urlParams.get('telemetry') === 'true' ||
+  urlDebugRequested ||
+  import.meta.env.DEV;
 
 const sceneCanvas = document.getElementById('scene-canvas') as HTMLCanvasElement;
 const grainCanvas = document.getElementById('grain-overlay') as HTMLCanvasElement;
@@ -39,13 +45,19 @@ const worldLabels = document.getElementById('world-labels') as HTMLDivElement;
 const uiRoot = document.getElementById('ui-root') as HTMLDivElement;
 
 const initialRoom = readOrCreateRoomCode();
+const telemetry = new NetTelemetryRecorder(urlTelemetryRequested);
 const renderer = new GameRenderer(sceneCanvas, grainCanvas, worldLabels);
-const predictor = new LocalPlayerPredictor();
+const predictor = new LocalPlayerPredictor(telemetry);
 if (urlLowSpecRequested) {
   renderer.setLowSpecMode(true);
 }
 
 let latestSnapshot: GameSnapshot | null = null;
+let latestPredicted: PredictedLocalState | undefined;
+let lastTrackedSurface: SurfaceZone | null = null;
+let lastTrackedInWater: boolean | null = null;
+let lastMoveMx = 0;
+let lastMoveMz = 0;
 let inLobbyModal = true;
 let selectedHotbar = 0;
 let buildMode: BuildMode = 'none';
@@ -60,6 +72,8 @@ const debugPanel = new DebugModifierPanel({
   onSendDebug: (cmd) => network.sendDebug(cmd),
   onToggleLowSpec: (enabled) => renderer.setLowSpecMode(enabled),
   isLowSpec: () => renderer.isLowSpecMode(),
+  onToggleTelemetry: (enabled) => telemetry.setEnabled(enabled),
+  isTelemetryEnabled: () => telemetry.isEnabled(),
 });
 if (import.meta.env.DEV || urlDebugRequested) {
   debugPanel.setEnabled(true);
@@ -286,15 +300,23 @@ function getLocalMoveIntent(): { mx: number; mz: number; blocking: boolean } {
   return { mx, mz, blocking };
 }
 
-function sendCurrentInput(force = false, recordDt = DT_FIXED): void {
+function sendCurrentInput(
+  force = false,
+  recordDt = DT_FIXED,
+  overrideMove?: { mx: number; mz: number }
+): void {
   if (inLobbyModal || !latestSnapshot || latestSnapshot.phase !== 'playing') return;
-  const { mx, mz, blocking } = getLocalMoveIntent();
+  const intent = getLocalMoveIntent();
+  const mx = overrideMove ? overrideMove.mx : intent.mx;
+  const mz = overrideMove ? overrideMove.mz : intent.mz;
+  const blocking = intent.blocking;
   const aim = renderer.screenToWorld(pointerX, pointerY);
   const diveHeld = !blocking && keybindings.matches('dive', keys);
   const seq = network.sendInput(
     {
       mx,
       mz,
+      dt: recordDt,
       aimX: aim.x,
       aimZ: aim.z,
       selectedHotbar,
@@ -310,6 +332,21 @@ function sendCurrentInput(force = false, recordDt = DT_FIXED): void {
     if (Math.abs(mx) <= 0.01 && Math.abs(mz) <= 0.01 && recordDt === 0) {
       predictor.lockStop(seq);
     }
+  }
+}
+
+function flushMoveSegmentBeforeIntentChange(): void {
+  if (
+    !inLobbyModal &&
+    latestSnapshot?.phase === 'playing' &&
+    inputAccum > 0.002 &&
+    (Math.abs(lastMoveMx) > 0.01 || Math.abs(lastMoveMz) > 0.01)
+  ) {
+    const segDt = Math.min(DT_FIXED, inputAccum);
+    inputAccum = 0;
+    sendCurrentInput(true, segDt, { mx: lastMoveMx, mz: lastMoveMz });
+  } else {
+    inputAccum = 0;
   }
 }
 
@@ -345,7 +382,7 @@ window.addEventListener('keydown', (e) => {
 
   if (inLobbyModal) return;
 
-  // Flush immediate input packet on movement keydown (dt=0 edge notify so pending never overcounts!)
+  // Flush exact partial movement dt on movement keydown so client/server dt stay 100% phase-locked!
   if (
     !wasPressed &&
     (k === keybindings.get('moveUp') ||
@@ -353,6 +390,10 @@ window.addEventListener('keydown', (e) => {
       k === keybindings.get('moveLeft') ||
       k === keybindings.get('moveRight'))
   ) {
+    flushMoveSegmentBeforeIntentChange();
+    const nextIntent = getLocalMoveIntent();
+    lastMoveMx = nextIntent.mx;
+    lastMoveMz = nextIntent.mz;
     sendCurrentInput(true, 0);
   }
 
@@ -487,8 +528,18 @@ window.addEventListener('keydown', (e) => {
 
 window.addEventListener('keyup', (e) => {
   const k = normalizeKeyToken(e.key);
+  const isMoveKey =
+    k === keybindings.get('moveUp') ||
+    k === keybindings.get('moveDown') ||
+    k === keybindings.get('moveLeft') ||
+    k === keybindings.get('moveRight');
+  if (isMoveKey) {
+    flushMoveSegmentBeforeIntentChange();
+  }
   keys.delete(k);
   const { mx, mz } = getLocalMoveIntent();
+  lastMoveMx = mx;
+  lastMoveMz = mz;
   if (Math.abs(mx) <= 0.01 && Math.abs(mz) <= 0.01) {
     predictor.lockStop();
   }
@@ -496,8 +547,11 @@ window.addEventListener('keyup', (e) => {
 });
 
 window.addEventListener('blur', () => {
+  flushMoveSegmentBeforeIntentChange();
   keys.clear();
   leftHeld = false;
+  lastMoveMx = 0;
+  lastMoveMz = 0;
   predictor.lockStop();
   sendCurrentInput(true, 0);
 });
@@ -613,11 +667,10 @@ function frame(now: number): void {
   if (latestSnapshot) {
     const me = latestSnapshot.players.find((p) => p.id === network.playerId);
     const moveIntent = getLocalMoveIntent();
-
-    inputAccum += dt;
-    if (inputAccum >= 0.05 && !inLobbyModal && latestSnapshot.phase === 'playing') {
-      inputAccum = 0;
-      sendCurrentInput();
+    if (moveIntent.mx !== lastMoveMx || moveIntent.mz !== lastMoveMz) {
+      flushMoveSegmentBeforeIntentChange();
+      lastMoveMx = moveIntent.mx;
+      lastMoveMz = moveIntent.mz;
     }
 
     const modalOpen =
@@ -634,7 +687,9 @@ function frame(now: number): void {
       hover = renderer.computeHover(latestSnapshot, me, pointerX, pointerY, buildMode);
     }
 
+    // Advance prediction & reconciliation BEFORE flushing 20Hz uplink so pending + unsentMoveDt stay 100% phase-locked!
     const aimWorld = renderer.screenToWorld(pointerX, pointerY);
+    const smoothNav = renderer.getSmoothNav(latestSnapshot.nav.raftHeading);
     const predictedLocal =
       !inLobbyModal && latestSnapshot.phase === 'playing' && me
         ? predictor.stepAndReconcile(
@@ -649,9 +704,34 @@ function frame(now: number): void {
               diveHeld: !moveIntent.blocking && keybindings.matches('dive', keys),
               blocked: moveIntent.blocking,
             },
-            dt
+            dt,
+            now,
+            smoothNav
           )
         : undefined;
+    latestPredicted = predictedLocal;
+
+    inputAccum += dt;
+    while (inputAccum >= DT_FIXED && !inLobbyModal && latestSnapshot.phase === 'playing') {
+      inputAccum -= DT_FIXED;
+      sendCurrentInput(false, DT_FIXED);
+    }
+    if (inLobbyModal || latestSnapshot.phase !== 'playing') {
+      inputAccum = 0;
+    }
+
+    // Immediately clear transient HUD toast & overhead hints on terrain switch or leaving water!
+    if (predictedLocal) {
+      const surfaceChanged =
+        lastTrackedSurface !== null && lastTrackedSurface !== predictedLocal.surface;
+      const leftWater = lastTrackedInWater === true && !predictedLocal.inWater;
+      if (surfaceChanged || leftWater) {
+        ui.clearToast();
+        renderer.clearTransientFloatingTexts(network.playerId ?? undefined);
+      }
+      lastTrackedSurface = predictedLocal.surface;
+      lastTrackedInWater = predictedLocal.inWater;
+    }
 
     const pointerNdc = {
       x: (pointerX / Math.max(1, window.innerWidth)) * 2 - 1,
@@ -670,6 +750,30 @@ function frame(now: number): void {
       pointerNdc
     );
 
+    // Step live runtime invariant assertions when telemetry is enabled
+    if (telemetry.isEnabled() && predictedLocal && latestSnapshot.phase === 'playing') {
+      const activeHints = renderer.getActiveTransientHints(now);
+      const toastHint = ui.getActiveToastHint(now);
+      if (toastHint) activeHints.push(toastHint);
+      telemetry.stepInvariants(
+        {
+          enemies: latestSnapshot.enemies,
+          islands: latestSnapshot.islands,
+          nav: latestSnapshot.nav,
+          surface: predictedLocal.surface,
+          inWater: predictedLocal.inWater,
+          activeHints,
+          playerX: predictedLocal.coordSpace === 'island' ? predictedLocal.worldX : predictedLocal.x,
+          playerZ: predictedLocal.coordSpace === 'island' ? predictedLocal.worldZ : predictedLocal.z,
+          mx: moveIntent.mx,
+          mz: moveIntent.mz,
+          coordSpace: predictedLocal.coordSpace,
+        },
+        dt,
+        now
+      );
+    }
+
     // Throttle DOM UI updates to snapshot changes or local UI interaction (saves ~80% DOM CPU!)
     if (latestSnapshot.tick !== lastUiTick || uiDirty) {
       lastUiTick = latestSnapshot.tick;
@@ -686,7 +790,13 @@ function frame(now: number): void {
       hudNetAccum = 0;
       const perf = renderer.getPerfStats();
       ui.updateNetTelemetry(perf.fps, network.pingMs);
-      debugPanel.update(latestSnapshot, perf, network.pingMs, inLobbyModal);
+      debugPanel.update(
+        latestSnapshot,
+        perf,
+        network.pingMs,
+        inLobbyModal,
+        telemetry.isEnabled() ? telemetry.getReport() : null
+      );
     }
 
     perfAccum += dt;
@@ -699,9 +809,72 @@ function frame(now: number): void {
   requestAnimationFrame(frame);
 }
 
-// Expose lightweight diagnostics hook for long-run heap/drawcall/pool checks
+// Expose lightweight diagnostics hooks for telemetry, automated smoke scripts & perf checks
 (window as unknown as { __raftPerf?: () => ReturnType<GameRenderer['getPerfStats']> }).__raftPerf =
   () => renderer.getPerfStats();
+(window as unknown as { __raftTelemetry?: NetTelemetryRecorder }).__raftTelemetry = telemetry;
+(window as unknown as { __raftDiagnostics?: () => unknown }).__raftDiagnostics = () => {
+  const me = latestSnapshot?.players.find((p) => p.id === network.playerId) ?? null;
+  const activeHints = renderer.getActiveTransientHints();
+  const toastHint = ui.getActiveToastHint();
+  if (toastHint) activeHints.push(toastHint);
+  return {
+    phase: latestSnapshot?.phase ?? null,
+    tick: latestSnapshot?.tick ?? 0,
+    pingMs: network.pingMs,
+    perf: renderer.getPerfStats(),
+    telemetry: telemetry.getReport(),
+    activeHints,
+    player: latestPredicted
+      ? {
+          x: latestPredicted.x,
+          z: latestPredicted.z,
+          worldX: latestPredicted.worldX,
+          worldZ: latestPredicted.worldZ,
+          coordSpace: latestPredicted.coordSpace,
+          onIslandId: latestPredicted.onIslandId,
+          surface: latestPredicted.surface,
+          inWater: latestPredicted.inWater,
+          diving: latestPredicted.diving,
+        }
+      : me
+        ? {
+            x: me.x,
+            z: me.z,
+            worldX: me.worldX ?? null,
+            worldZ: me.worldZ ?? null,
+            coordSpace: me.onIslandId ? 'island' : 'raft',
+            onIslandId: me.onIslandId ?? null,
+            surface: me.surface ?? null,
+            inWater: me.inWater,
+            diving: me.diving,
+          }
+        : null,
+    nav: latestSnapshot?.nav ?? null,
+    islands: (latestSnapshot?.islands ?? []).map((i) => ({
+      id: i.id,
+      name: i.name,
+      storyId: i.storyId ?? null,
+      wx: i.wx,
+      wz: i.wz,
+      radius: i.radius,
+    })),
+    birds: (latestSnapshot?.enemies ?? [])
+      .filter((e) => e.kind === 'seagull' || e.kind === 'screecher')
+      .map((e) => ({
+        id: e.id,
+        kind: e.kind,
+        islandId: e.islandId,
+        phase: e.phase,
+        birdState: e.birdState ?? null,
+        x: e.x,
+        z: e.z,
+        wx: e.wx ?? null,
+        wz: e.wz ?? null,
+        stuckRecoveries: e.stuckRecoveries ?? 0,
+      })),
+  };
+};
 
 window.addEventListener('pagehide', () => {
   debugPanel.dispose();

@@ -1,5 +1,6 @@
 import {
   CHARACTER_NAMES,
+  DT_FIXED,
   HOOK_SWIM_PICKUP_RADIUS,
   MAX_RAFT_RADIUS,
   PLAYER_RADIUS,
@@ -63,6 +64,9 @@ import {
   isBlueprintUnlocked,
 } from './gameConfig.js';
 import {
+  BIRD_PERCH_MIN_CLEARANCE,
+  MAX_CLIENT_INPUT_DT,
+  MAX_TICK_INPUT_DT_BUDGET,
   SEED_TO_CROP,
   applyConsumableEffect,
   applyPaddleImpulse,
@@ -76,6 +80,7 @@ import {
   createStoryIslands,
   executeTradeBuy,
   executeTradeSell,
+  findSafeIslandPerchPoint,
   generateProceduralIsland,
   getDryIslandAtLocal,
   getEmptiedContainer,
@@ -89,6 +94,7 @@ import {
   resolveDebrisIslandCollision,
   resolveGiveUpRespawn,
   resolvePlayerMovementShared,
+  resolvePlayerMovementWorldShared,
   resolveRaftIslandCollisions,
   rotateRaftGrid90,
   spawnAnimalsForIsland,
@@ -99,6 +105,7 @@ import {
   stepPlayerOxygen,
   stepPowerAndAutomation,
   stepProjectiles,
+  stepSeagulls,
   stepWorldClock,
   validateBuildPlacement,
   validateRadarSetup,
@@ -148,8 +155,20 @@ import type {
   WorldNode,
 } from './types.js';
 
+interface QueuedPlayerInput {
+  seq: number;
+  mx: number;
+  mz: number;
+  dt: number;
+  diveHeld: boolean;
+}
+
 interface InternalPlayer extends PlayerState {
   input: ClientInput;
+  inputQueue: QueuedPlayerInput[];
+  usesInputSeq: boolean;
+  lastProcessedMx: number;
+  lastProcessedMz: number;
   lastReceivedSeq: number;
   diveToggleLockUntil: number;
   lastDeniedAt: number;
@@ -611,6 +630,15 @@ export class RaftSimulation {
       detectorBeepTimer: 0,
       ziplineRide: null,
       lastProcessedInput: 0,
+      lastAckSeq: 0,
+      onIslandId: null,
+      worldX: localToOceanWorld(pos.x, pos.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading).wx,
+      worldZ: localToOceanWorld(pos.x, pos.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading).wz,
+      surface: 'deck',
+      inputQueue: [],
+      usesInputSeq: false,
+      lastProcessedMx: 0,
+      lastProcessedMz: 0,
       lastReceivedSeq: 0,
       diveToggleLockUntil: 0,
       lastDeniedAt: 0,
@@ -655,19 +683,33 @@ export class RaftSimulation {
     if (seq !== undefined) {
       if (seq <= p.lastReceivedSeq) return;
       p.lastReceivedSeq = seq;
+      p.usesInputSeq = true;
     }
+    const mx = clamp(Number(input.mx) || 0, -1, 1);
+    const mz = clamp(Number(input.mz) || 0, -1, 1);
+    const rawDt = typeof input.dt === 'number' && Number.isFinite(input.dt) ? input.dt : DT_FIXED;
+    const clampedDt = clamp(rawDt, 0, MAX_CLIENT_INPUT_DT);
+    const diveHeld = Boolean(input.diveHeld);
+
     p.input = {
       seq,
-      mx: clamp(Number(input.mx) || 0, -1, 1),
-      mz: clamp(Number(input.mz) || 0, -1, 1),
+      dt: clampedDt,
+      mx,
+      mz,
       aimX: Number(input.aimX) || 0,
       aimZ: Number(input.aimZ) || 0,
       selectedHotbar: clamp(Math.floor(Number(input.selectedHotbar) || 0), 0, CONTAINER_CONFIG.HOTBAR_SLOTS - 1),
       buildMode: input.buildMode || 'none',
       hookHeld: Boolean(input.hookHeld),
       interactHeld: Boolean(input.interactHeld),
-      diveHeld: Boolean(input.diveHeld),
+      diveHeld,
     };
+    if (seq !== undefined) {
+      p.inputQueue.push({ seq, mx, mz, dt: clampedDt, diveHeld });
+      if (p.inputQueue.length > 20) {
+        p.inputQueue.splice(0, p.inputQueue.length - 20);
+      }
+    }
     p.selectedHotbar = p.input.selectedHotbar;
     p.buildMode = p.input.buildMode;
     p.aimAngle = Math.atan2(p.input.aimZ - p.z, p.input.aimX - p.x);
@@ -2290,13 +2332,24 @@ export class RaftSimulation {
     stepWorldClock(this.clock, dt);
 
     // 2. Snapshot world coordinates of players anchored on dry island land BEFORE raft moves
-    const islandPinned = new Map<string, { wx: number; wz: number }>();
+    const islandPinned = new Map<string, { wx: number; wz: number; islandId: string }>();
     for (const p of this.players.values()) {
-      if (p.floor === 0 && !this.getTileAtWorld(p.x, p.z, 0) && this.getDryIslandUnder(p.x, p.z)) {
-        islandPinned.set(
-          p.id,
-          localToOceanWorld(p.x, p.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading)
-        );
+      if (p.floor === 0 && !this.getTileAtWorld(p.x, p.z, 0)) {
+        const dryIsl = this.getDryIslandUnder(p.x, p.z);
+        if (dryIsl) {
+          let wp = localToOceanWorld(p.x, p.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+          if (
+            p.onIslandId === dryIsl.id &&
+            p.worldX !== undefined &&
+            p.worldZ !== undefined
+          ) {
+            const locCheck = oceanWorldToLocal(p.worldX, p.worldZ, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+            if (Math.hypot(locCheck.lx - p.x, locCheck.lz - p.z) < 0.25) {
+              wp = { wx: p.worldX, wz: p.worldZ };
+            }
+          }
+          islandPinned.set(p.id, { wx: wp.wx, wz: wp.wz, islandId: dryIsl.id });
+        }
       }
     }
 
@@ -2324,6 +2377,9 @@ export class RaftSimulation {
     for (const [pid, wpos] of islandPinned.entries()) {
       const p = this.players.get(pid);
       if (!p) continue;
+      p.onIslandId = wpos.islandId;
+      p.worldX = wpos.wx;
+      p.worldZ = wpos.wz;
       const loc = oceanWorldToLocal(wpos.wx, wpos.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
       p.x = loc.lx;
       p.z = loc.lz;
@@ -2460,7 +2516,12 @@ export class RaftSimulation {
     for (const isl of this.islands) {
       const { lx, lz } = oceanWorldToLocal(isl.wx, isl.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
       const dist = Math.hypot(lx, lz);
-      if (dist < isl.radius + 10) {
+      const anyPlayerNear = Array.from(this.players.values()).some((pl) => {
+        if (pl.downed) return false;
+        const pwp = localToOceanWorld(pl.x, pl.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+        return Math.hypot(pwp.wx - isl.wx, pwp.wz - isl.wz) < isl.radius + 14;
+      });
+      if (dist < isl.radius + 12 || anyPlayerNear) {
         if (!isl.visited) isl.visited = true;
         if (isl.sinking !== undefined) {
           // Abandoned raft only starts sinking once a player boards or loots it
@@ -2490,18 +2551,39 @@ export class RaftSimulation {
         if (isl.storyId && !isl.bossSpawned) {
           isl.bossSpawned = true;
           const ch = STORY_BY_ID[isl.storyId];
-          for (const ek of ch.enemies) {
+          for (let ei = 0; ei < ch.enemies.length; ei++) {
+            const ek = ch.enemies[ei];
             const ed = ENEMIES[ek];
+            const isBird = ek === 'seagull' || ek === 'screecher';
+            let ex = lx + randRange(-5, 5);
+            let ez = lz + randRange(-5, 5);
+            let ewx: number | undefined;
+            let ewz: number | undefined;
+            if (isBird) {
+              // Spawn flying birds on a clear outer orbit or validated clear perch — NEVER inside radar tower base!
+              const ang = (ei + 0.35) * 2.1;
+              const perch = findSafeIslandPerchPoint(isl, BIRD_PERCH_MIN_CLEARANCE, ang);
+              const orbitR = getIslandCollider(isl).coreRadius + 4.5;
+              ewx = perch ? perch.wx : isl.wx + Math.cos(ang) * orbitR;
+              ewz = perch ? perch.wz : isl.wz + Math.sin(ang) * orbitR;
+              const eloc = oceanWorldToLocal(ewx, ewz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+              ex = eloc.lx;
+              ez = eloc.lz;
+            }
             this.enemies.push({
               id: this.nextEnemyId++,
               kind: ek,
               islandId: isl.id,
-              x: lx + randRange(-5, 5),
-              z: lz + randRange(-5, 5),
+              x: ex,
+              z: ez,
+              wx: ewx,
+              wz: ewz,
+              birdState: isBird ? 'cruise' : undefined,
+              orbitAngle: isBird ? (ei + 0.35) * 2.1 : undefined,
               hp: ed.hp,
               maxHp: ed.hp,
               phase: 'patrol',
-              timer: 1,
+              timer: isBird ? 4.5 : 1,
               facingX: 1,
               hitFlash: 0,
               isBoss: Boolean(ed.isBoss),
@@ -2524,18 +2606,26 @@ export class RaftSimulation {
           for (let ei = 0; ei < biomeEnemies.length; ei++) {
             const ek = biomeEnemies[ei];
             const ed = ENEMIES[ek];
+            const isBird = ek === 'screecher';
             const ang = (ei / Math.max(1, biomeEnemies.length)) * Math.PI * 2 + 0.8;
-            const er = isl.radius * 0.48;
+            const er = isBird ? getIslandCollider(isl).coreRadius + 4.5 : isl.radius * 0.48;
+            const ewx = isl.wx + Math.cos(ang) * er;
+            const ewz = isl.wz + Math.sin(ang) * er;
+            const eloc = oceanWorldToLocal(ewx, ewz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
             this.enemies.push({
               id: this.nextEnemyId++,
               kind: ek,
               islandId: isl.id,
-              x: lx + Math.cos(ang) * er,
-              z: lz + Math.sin(ang) * er,
+              x: eloc.lx,
+              z: eloc.lz,
+              wx: isBird ? ewx : undefined,
+              wz: isBird ? ewz : undefined,
+              birdState: isBird ? 'cruise' : undefined,
+              orbitAngle: isBird ? ang : undefined,
               hp: ed.hp,
               maxHp: ed.hp,
               phase: 'patrol',
-              timer: 1.2,
+              timer: isBird ? 4.0 : 1.2,
               facingX: 1,
               hitFlash: 0,
               isBoss: false,
@@ -2861,35 +2951,164 @@ export class RaftSimulation {
       }
 
       // Unified shared movement + collision solver (identical to client-side prediction!)
+      // Players on dry islands move strictly in stationary ocean-world space so raft drift never leaks in.
       const blockedMove = Boolean(p.openChestKey || p.openPanel !== 'none' || p.ziplineRide);
-      const moveRes = resolvePlayerMovementShared({
-        x: p.x,
-        z: p.z,
-        floor: p.floor,
-        diving: p.diving,
-        mx: blockedMove ? 0 : p.input.mx,
-        mz: blockedMove ? 0 : p.input.mz,
-        diveHeld: !blockedMove && Boolean(p.input.diveHeld),
-        equipment: p.equipment,
-        dt,
-        nav: this.nav,
-        islands: this.islands,
-        getTile: (gx, gz, fl) => this.tiles.get(tileKey(gx, gz, fl)),
-      });
-      p.x = moveRes.x;
-      p.z = moveRes.z;
-      p.vx = moveRes.vx;
-      p.vz = moveRes.vz;
-      p.floor = moveRes.floor;
-      p.inWater = moveRes.inWater;
-      p.diving = moveRes.diving;
-      // Truthfully acknowledge the exact latest input seq ONLY after simulation step integrates it!
-      if (p.lastReceivedSeq > (p.lastProcessedInput ?? 0)) {
-        p.lastProcessedInput = p.lastReceivedSeq;
-      }
-      if (moveRes.moved) {
-        p.walkPhase += dt * (p.inWater ? 5.5 : 8.5);
-        if (Math.abs(p.input.mx) > 0.1) p.facingX = p.input.mx >= 0 ? 1 : -1;
+      const getTileFn = (gx: number, gz: number, fl: FloorLevel) => this.tiles.get(tileKey(gx, gz, fl));
+
+      const applySingleMoveStep = (mx: number, mz: number, stepDt: number): boolean => {
+        const curTile = this.getTileAtWorld(p.x, p.z, p.floor);
+        const dryIsl =
+          !curTile && p.floor === 0 && !p.diving
+            ? getDryIslandAtLocal(p.x, p.z, this.nav, this.islands)
+            : null;
+
+        if (dryIsl !== null) {
+          let curWx: number;
+          let curWz: number;
+          if (p.onIslandId === dryIsl.island.id && p.worldX !== undefined && p.worldZ !== undefined) {
+            const checkLoc = oceanWorldToLocal(p.worldX, p.worldZ, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+            if (Math.hypot(checkLoc.lx - p.x, checkLoc.lz - p.z) < 0.25) {
+              curWx = p.worldX;
+              curWz = p.worldZ;
+            } else {
+              const wp = localToOceanWorld(p.x, p.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+              curWx = wp.wx;
+              curWz = wp.wz;
+            }
+          } else {
+            const wp = localToOceanWorld(p.x, p.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+            curWx = wp.wx;
+            curWz = wp.wz;
+          }
+
+          const wres = resolvePlayerMovementWorldShared({
+            wx: curWx,
+            wz: curWz,
+            mx: blockedMove ? 0 : mx,
+            mz: blockedMove ? 0 : mz,
+            raftHeading: this.nav.raftHeading,
+            dt: stepDt,
+            nav: this.nav,
+            islands: this.islands,
+            getTile: getTileFn,
+          });
+          p.x = wres.x;
+          p.z = wres.z;
+          p.vx = wres.vx;
+          p.vz = wres.vz;
+          p.floor = wres.floor;
+          p.inWater = wres.inWater;
+          p.diving = wres.diving;
+          p.surface = wres.surface;
+          p.onIslandId = wres.onIsland ? wres.onIsland.island.id : null;
+          p.worldX = wres.wx;
+          p.worldZ = wres.wz;
+          return wres.moved;
+        }
+
+        const moveRes = resolvePlayerMovementShared({
+          x: p.x,
+          z: p.z,
+          floor: p.floor,
+          diving: p.diving,
+          mx: blockedMove ? 0 : mx,
+          mz: blockedMove ? 0 : mz,
+          diveHeld: false,
+          equipment: p.equipment,
+          dt: stepDt,
+          nav: this.nav,
+          islands: this.islands,
+          getTile: getTileFn,
+        });
+        p.x = moveRes.x;
+        p.z = moveRes.z;
+        p.vx = moveRes.vx;
+        p.vz = moveRes.vz;
+        p.floor = moveRes.floor;
+        p.inWater = moveRes.inWater;
+        p.diving = moveRes.diving;
+        p.surface = moveRes.surface;
+        p.onIslandId = moveRes.onIsland ? moveRes.onIsland.island.id : null;
+        const wp = localToOceanWorld(p.x, p.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+        p.worldX = wp.wx;
+        p.worldZ = wp.wz;
+        return moveRes.moved;
+      };
+
+      if (p.usesInputSeq) {
+        if (p.inputQueue.length > 0) {
+          let budgetLeft = MAX_TICK_INPUT_DT_BUDGET;
+          let processedAny = false;
+          while (p.inputQueue.length > 0) {
+            const next = p.inputQueue[0];
+            if (next.dt > 0 && processedAny && next.dt > budgetLeft + 1e-4) {
+              break;
+            }
+            p.inputQueue.shift();
+            processedAny = true;
+            const effDt = Math.min(next.dt, Math.max(0, budgetLeft));
+            const prevAck = p.lastProcessedInput ?? 0;
+            const seqGap = prevAck > 0 ? next.seq - prevAck - 1 : 0;
+            const wasMovingPrev = Math.hypot(p.lastProcessedMx, p.lastProcessedMz) > 0.01;
+            const isMovingNow = Math.hypot(next.mx, next.mz) > 0.01;
+
+            if (effDt > 0 && isMovingNow) {
+              // If a single moving packet was dropped in transit while holding identical direction,
+              // conceal up to 1 lost frame cleanly within the anti-cheat tick dt budget!
+              let simDt = effDt;
+              if (
+                seqGap >= 1 &&
+                Math.abs(next.mx - p.lastProcessedMx) < 0.05 &&
+                Math.abs(next.mz - p.lastProcessedMz) < 0.05
+              ) {
+                const concealDt = Math.min(next.dt, Math.max(0, budgetLeft - effDt));
+                simDt = effDt + concealDt;
+              }
+              budgetLeft -= simDt;
+              const moved = applySingleMoveStep(next.mx, next.mz, simDt);
+              if (moved) {
+                p.walkPhase += simDt * (p.inWater ? 5.5 : 8.5);
+                if (Math.abs(next.mx) > 0.1) p.facingX = next.mx >= 0 ? 1 : -1;
+              }
+              p.lastProcessedMx = next.mx;
+              p.lastProcessedMz = next.mz;
+            } else {
+              // Stop packet (mx=0, mz=0) or dt=0 edge notify:
+              // If jitter caused this packet to overtake the previous moving packet (seqGap >= 1),
+              // apply at most 1 final moving frame before applying the edge state so position matches client!
+              if (seqGap >= 1 && wasMovingPrev && budgetLeft >= DT_FIXED - 1e-4) {
+                const concealDt = Math.min(DT_FIXED, budgetLeft);
+                budgetLeft -= concealDt;
+                applySingleMoveStep(p.lastProcessedMx, p.lastProcessedMz, concealDt);
+              }
+              applySingleMoveStep(0, 0, 0);
+              if (!isMovingNow) {
+                p.vx = 0;
+                p.vz = 0;
+              }
+              p.lastProcessedMx = next.mx;
+              p.lastProcessedMz = next.mz;
+            }
+            // Truthfully acknowledge this exact seq ONLY after simulating it!
+            if (next.seq > (p.lastProcessedInput ?? 0)) {
+              p.lastProcessedInput = next.seq;
+              p.lastAckSeq = next.seq;
+            }
+          }
+        } else {
+          // No queued input arrived this tick: keep surface state fresh without fabricating phantom steps!
+          applySingleMoveStep(0, 0, 0);
+          if (Math.hypot(p.input.mx, p.input.mz) <= 0.01) {
+            p.vx = 0;
+            p.vz = 0;
+          }
+        }
+      } else {
+        const moved = applySingleMoveStep(p.input.mx, p.input.mz, dt);
+        if (moved) {
+          p.walkPhase += dt * (p.inWater ? 5.5 : 8.5);
+          if (Math.abs(p.input.mx) > 0.1) p.facingX = p.input.mx >= 0 ? 1 : -1;
+        }
       }
 
       // Diving oxygen
@@ -3592,12 +3811,9 @@ export class RaftSimulation {
   }
 
   private updateSeagulls(dt: number): void {
-    const diff = DIFFICULTY_CONFIGS[this.difficulty];
-    // Collect active crop plots & scarecrows
-    const cropTiles: TileState[] = [];
-    const scarecrows: TileState[] = [];
+    // Collect active crop plots on raft for periodic seagull raid spawns
+    let hasCrops = false;
     for (const t of this.tiles.values()) {
-      if (t.station === 'scarecrow') scarecrows.push(t);
       if (
         (t.station === 'plotSmall' ||
           t.station === 'plotMedium' ||
@@ -3605,24 +3821,34 @@ export class RaftSimulation {
           t.station === 'plotTree') &&
         t.crop
       ) {
-        cropTiles.push(t);
+        hasCrops = true;
+        break;
       }
     }
 
     // Spawn periodic seagull when crops exist on raft
-    const activeGulls = this.enemies.filter((e) => e.kind === 'seagull' && e.phase !== 'dead');
-    if (cropTiles.length > 0 && activeGulls.length < 2) {
+    const activeRaftGulls = this.enemies.filter(
+      (e) => e.kind === 'seagull' && e.phase !== 'dead' && e.islandId === null
+    );
+    if (hasCrops && activeRaftGulls.length < 2) {
       this.seagullSpawnTimer -= dt;
       if (this.seagullSpawnTimer <= 0) {
         this.seagullSpawnTimer = randRange(24, 38);
         const ang = Math.random() * Math.PI * 2;
         const ed = ENEMIES.seagull;
+        const sx = Math.cos(ang) * 16;
+        const sz = Math.sin(ang) * 16;
+        const swp = localToOceanWorld(sx, sz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
         this.enemies.push({
           id: this.nextEnemyId++,
           kind: 'seagull',
           islandId: null,
-          x: Math.cos(ang) * 16,
-          z: Math.sin(ang) * 16,
+          x: sx,
+          z: sz,
+          wx: swp.wx,
+          wz: swp.wz,
+          birdState: 'cruise',
+          orbitAngle: ang,
           hp: ed.hp,
           maxHp: ed.hp,
           phase: 'chase',
@@ -3643,72 +3869,25 @@ export class RaftSimulation {
       }
     }
 
-    // Drive seagull targeting: prefer scarecrow distraction over crops!
-    for (const g of activeGulls) {
-      if (!diff.hostileEnemies && cropTiles.length === 0) continue;
-      let targetTile: TileState | null = null;
-      let targetIsScarecrow = false;
-
-      if (cropTiles.length > 0) {
-        // Check if any scarecrow protects crops within 6 tiles
-        const activeScarecrow = scarecrows.find((sc) =>
-          cropTiles.some((ct) => Math.hypot(ct.gx - sc.gx, ct.gz - sc.gz) <= 6)
-        );
-        if (activeScarecrow) {
-          targetTile = activeScarecrow;
-          targetIsScarecrow = true;
-        } else {
-          // Pick closest unprotected crop
-          let bestD = Infinity;
-          for (const ct of cropTiles) {
-            const wc = tileToWorld(ct.gx, ct.gz);
-            const d = Math.hypot(wc.x - g.x, wc.z - g.z);
-            if (d < bestD) {
-              bestD = d;
-              targetTile = ct;
-            }
-          }
-        }
-      }
-
-      if (!targetTile) continue;
-      const wc = tileToWorld(targetTile.gx, targetTile.gz);
-      const dx = wc.x - g.x;
-      const dz = wc.z - g.z;
-      const dist = Math.hypot(dx, dz) || 1;
-      g.facingX = dx >= 0 ? 1 : -1;
-      if (dist > 1.0) {
-        g.x += (dx / dist) * ENEMIES.seagull.speed * dt;
-        g.z += (dz / dist) * ENEMIES.seagull.speed * dt;
-        g.phase = 'chase';
-      } else {
-        g.phase = 'attack';
-        g.timer -= dt;
-        if (g.timer <= 0) {
-          g.timer = 3.2;
-          if (targetIsScarecrow) {
-            this.emitEvent({
-              kind: 'seagullSquawk',
-              x: wc.x,
-              z: wc.z,
-              text: '稻草人成功吸引海鸥!',
-              color: '#a3d17d',
-            });
-          } else if (targetTile.crop) {
-            targetTile.crop.peckedByGull = true;
-            targetTile.crop.growth = Math.max(0, targetTile.crop.growth - 0.35);
-            if (targetTile.crop.growth <= 0.02) {
-              targetTile.crop = null;
-            }
-            this.emitEvent({
-              kind: 'seagullSquawk',
-              x: wc.x,
-              z: wc.z,
-              text: '海鸥正在啄食作物!',
-              color: '#e07a68',
-            });
-          }
-        }
+    // Unified seagull AI (cruising, minClearance perching, obstacle-free flight, 1.5s stuck recovery)
+    const gullEvents = stepSeagulls(
+      this.enemies,
+      this.tiles,
+      this.islands,
+      this.players,
+      this.nav,
+      this.difficulty,
+      dt
+    );
+    for (const ev of gullEvents) {
+      if (ev.kind === 'seagullSquawk') {
+        this.emitEvent({
+          kind: 'seagullSquawk',
+          x: ev.x,
+          z: ev.z,
+          text: ev.text,
+          color: ev.color,
+        });
       }
     }
   }
@@ -3961,6 +4140,13 @@ export class RaftSimulation {
         enemies: this.enemies,
         islandPlayerIds,
       });
+      for (const pl of this.players.values()) {
+        pl.inputQueue.length = 0;
+        const wp = localToOceanWorld(pl.x, pl.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+        pl.worldX = wp.wx;
+        pl.worldZ = wp.wz;
+        if (!islandPlayerIds.has(pl.id)) pl.onIslandId = null;
+      }
       // Immediately resolve any island intersection after rotating an asymmetric raft near shore
       resolveRaftIslandCollisions(this.nav, this.tiles, this.islands, 0.05);
       this.emitEvent({ kind: 'splash', x: p.x, z: p.z, text: '转动舵轮 · 整船转向 90°', color: '#e0c98a', playerId: p.id });
@@ -5005,7 +5191,13 @@ export class RaftSimulation {
           pl.floor = 0;
           pl.inWater = false;
           pl.diving = false;
+          pl.surface = 'deck';
+          pl.onIslandId = null;
+          pl.inputQueue.length = 0;
         }
+        const wp = localToOceanWorld(pl.x, pl.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+        pl.worldX = wp.wx;
+        pl.worldZ = wp.wz;
       }
 
       // Optional anchor or forward drift calibration
@@ -5243,6 +5435,11 @@ export class RaftSimulation {
         detectorBeepTimer: r2(p.detectorBeepTimer),
         ziplineRide: p.ziplineRide,
         lastProcessedInput: p.lastProcessedInput ?? 0,
+        lastAckSeq: p.lastProcessedInput ?? 0,
+        onIslandId: p.onIslandId ?? null,
+        worldX: p.worldX !== undefined ? Math.round(p.worldX * 1000) / 1000 : undefined,
+        worldZ: p.worldZ !== undefined ? Math.round(p.worldZ * 1000) / 1000 : undefined,
+        surface: p.surface,
       };
       if (sendHook) {
         pd.hook = {
@@ -5383,7 +5580,7 @@ export class RaftSimulation {
 
     const enemiesSig =
       this.enemies.length > 0
-        ? this.enemies.map((e) => `${e.id}:${Math.round(e.x * 10)},${Math.round(e.z * 10)},${e.hp},${e.phase}`).join(';')
+        ? this.enemies.map((e) => `${e.id}:${Math.round(e.x * 10)},${Math.round(e.z * 10)},${e.hp},${e.phase},${e.birdState ?? ''}`).join(';')
         : '0';
     if (forcePeriodicSync || enemiesSig !== this.lastEnemiesSig) {
       this.lastEnemiesSig = enemiesSig;
@@ -5391,6 +5588,8 @@ export class RaftSimulation {
         ...e,
         x: r2(e.x),
         z: r2(e.z),
+        wx: e.wx !== undefined ? r2(e.wx) : undefined,
+        wz: e.wz !== undefined ? r2(e.wz) : undefined,
         timer: r2(e.timer),
         hitFlash: r2(e.hitFlash),
       }));
@@ -5503,6 +5702,11 @@ export class RaftSimulation {
       detectorBeepTimer: p.detectorBeepTimer,
       ziplineRide: p.ziplineRide,
       lastProcessedInput: p.lastProcessedInput ?? 0,
+      lastAckSeq: p.lastProcessedInput ?? 0,
+      onIslandId: p.onIslandId ?? null,
+      worldX: p.worldX,
+      worldZ: p.worldZ,
+      surface: p.surface,
     }));
 
     return {

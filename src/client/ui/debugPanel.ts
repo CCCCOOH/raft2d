@@ -1,10 +1,13 @@
 import type { DebugCommand, GameSnapshot } from '../../shared/types';
 import type { PerfStats } from '../render';
+import type { NetTelemetryReport } from '../telemetry';
 
 export interface DebugPanelCallbacks {
   onSendDebug: (cmd: DebugCommand) => void;
   onToggleLowSpec: (enabled: boolean) => void;
   isLowSpec: () => boolean;
+  onToggleTelemetry?: (enabled: boolean) => void;
+  isTelemetryEnabled?: () => boolean;
 }
 
 const SHARK_PHASE_LABELS: Record<GameSnapshot['shark']['phase'], string> = {
@@ -35,6 +38,7 @@ export class DebugModifierPanel {
   private godBtn!: HTMLButtonElement;
   private lockBtn!: HTMLButtonElement;
   private lowSpecBtn!: HTMLButtonElement;
+  private telemetryBtn!: HTMLButtonElement;
   private anchorBtn!: HTMLButtonElement;
   private metricsEl!: HTMLDivElement;
 
@@ -187,6 +191,12 @@ export class DebugModifierPanel {
       this.lowSpecBtn.textContent = `📉 低配降载: ${next ? '开' : '关'}`;
       this.lowSpecBtn.classList.toggle('is-on', next);
     });
+    this.telemetryBtn = mkBtn('📡 遥测: 关', () => {
+      const next = !(this.cb.isTelemetryEnabled?.() ?? false);
+      this.cb.onToggleTelemetry?.(next);
+      this.telemetryBtn.textContent = `📡 遥测: ${next ? '开' : '关'}`;
+      this.telemetryBtn.classList.toggle('is-on', next);
+    });
 
     grid.append(
       this.anchorBtn,
@@ -196,7 +206,8 @@ export class DebugModifierPanel {
       debrisBtn,
       this.godBtn,
       this.lockBtn,
-      this.lowSpecBtn
+      this.lowSpecBtn,
+      this.telemetryBtn
     );
     sec2.append(h2, grid);
 
@@ -213,7 +224,13 @@ export class DebugModifierPanel {
     this.body.append(sec1, sec2, sec3);
   }
 
-  update(snap: GameSnapshot | null, perf: PerfStats, pingMs: number | null, inLobby: boolean): void {
+  update(
+    snap: GameSnapshot | null,
+    perf: PerfStats,
+    pingMs: number | null,
+    inLobby: boolean,
+    telemetry?: NetTelemetryReport | null
+  ): void {
     if (!this.enabled) return;
     this.wrap.style.display = inLobby ? 'none' : 'flex';
     if (inLobby || !this.expanded || !snap) return;
@@ -225,12 +242,15 @@ export class DebugModifierPanel {
     const god = Boolean(snap.debug?.godMode);
     const lock = Boolean(snap.debug?.lockVitals);
     const low = this.cb.isLowSpec();
+    const telOn = Boolean(this.cb.isTelemetryEnabled?.());
     this.godBtn.textContent = `🛡 无敌: ${god ? '开' : '关'}`;
     this.godBtn.classList.toggle('is-on', god);
     this.lockBtn.textContent = `🍖 锁饥渴: ${lock ? '开' : '关'}`;
     this.lockBtn.classList.toggle('is-on', lock);
     this.lowSpecBtn.textContent = `📉 低配降载: ${low ? '开' : '关'}`;
     this.lowSpecBtn.classList.toggle('is-on', low);
+    this.telemetryBtn.textContent = `📡 遥测: ${telOn ? '开' : '关'}`;
+    this.telemetryBtn.classList.toggle('is-on', telOn);
     this.anchorBtn.textContent = snap.nav.anchored ? '⚓ 解除抛锚' : '⚓ 一键抛锚';
     this.anchorBtn.classList.toggle('is-on', snap.nav.anchored);
 
@@ -240,6 +260,10 @@ export class DebugModifierPanel {
     const fullKB = sp ? (sp.fullPayloadBytes / 1024).toFixed(2) : '-';
     const tickStr = sp ? `${sp.tickMsAvg}ms (峰 ${sp.tickMsMax}ms)` : '-';
     const saveStr = sp ? `省 ${sp.deltaSavingsPct}%` : '';
+    const telLine =
+      telemetry && telemetry.enabled
+        ? `\nTele  : Pull ${telemetry.pullbackCount} (硬 ${telemetry.hardPullbackCount}, 峰 ${telemetry.maxPullbackPx}px) · SeqLag ${telemetry.currentSeqLag}/${telemetry.maxSeqLag} · Sw ${telemetry.coordSwitchCount} · AI卡 ${telemetry.invariants.birdStuckAlerts} · 提示违 ${telemetry.invariants.hintViolations}`
+        : '';
 
     this.metricsEl.textContent =
       `Client: ${perf.fps} FPS (${perf.frameMs}ms) · Ping ${pingMs ?? '--'}ms\n` +
@@ -247,7 +271,8 @@ export class DebugModifierPanel {
       `Server: Tick ${tickStr}\n` +
       `Net   : Delta ${payloadKB}KB / Full ${fullKB}KB ${saveStr}\n` +
       `Entity: Tile ${sp?.tiles ?? snap.tiles.length} · Deb ${sp?.debris ?? snap.debris.length} · Isl ${sp?.islands ?? snap.islands.length} · Ani ${sp?.animals ?? snap.animals.length} · Enm ${sp?.enemies ?? snap.enemies.length}\n` +
-      `Shark : ${SHARK_PHASE_LABELS[shark.phase]} · CD ${shark.biteCooldown.toFixed(1)}s${shark.aggroSuppressed ? ' [离船抑制]' : ''}`;
+      `Shark : ${SHARK_PHASE_LABELS[shark.phase]} · CD ${shark.biteCooldown.toFixed(1)}s${shark.aggroSuppressed ? ' [离船抑制]' : ''}` +
+      telLine;
   }
 
   dispose(): void {

@@ -39,11 +39,14 @@ import type {
   DebrisItem,
   GameEvent,
   GameSnapshot,
+  NavigationState,
   PlayerState,
   StationKind,
+  SurfaceZone,
   TileState,
   WorldNode,
 } from '../../shared/types';
+import type { ActiveTransientHintInfo } from '../../shared/diagnostics/invariants';
 import { EntityInterpolationBuffer } from '../interpolation';
 import { createOceanMaterial, stepOceanDrift, type OceanMaterialHandle } from '../oceanShader';
 import { PALETTE } from '../palette';
@@ -132,6 +135,10 @@ interface FloatingText {
   vy: number;
   life: number;
   maxLife: number;
+  text: string;
+  playerId?: string;
+  transient: boolean;
+  createdAtMs: number;
 }
 
 interface StationLabel {
@@ -284,6 +291,8 @@ export class GameRenderer {
   private avgFrameMs = 16.6;
   private sharkRippleTimer = 0;
   private playerRippleTimers = new Map<string, number>();
+  private lastLocalSurface: SurfaceZone | null = null;
+  private lastLocalInWater: boolean | null = null;
 
   // Shared immutable geometries & cached materials (zero per-frame/per-entity GPU leaks)
   private sharedGeometries: THREE.BufferGeometry[] = [];
@@ -998,7 +1007,54 @@ export class GameRenderer {
     }
   }
 
-  private spawnFloatingText(x: number, y: number, z: number, text: string, color = '#e6deca'): void {
+  getSmoothNav(raftHeading: number): Pick<NavigationState, 'raftX' | 'raftZ' | 'raftHeading'> | undefined {
+    if (!this.hasSyncedClock) return undefined;
+    return {
+      raftX: this.smoothRaftX,
+      raftZ: this.smoothRaftZ,
+      raftHeading,
+    };
+  }
+
+  clearTransientFloatingTexts(playerId?: string): void {
+    for (let i = this.floatingTexts.length - 1; i >= 0; i--) {
+      const ft = this.floatingTexts[i];
+      if (!ft.transient) continue;
+      if (playerId && ft.playerId && ft.playerId !== playerId) continue;
+      ft.el.remove();
+      this.floatingTexts.splice(i, 1);
+    }
+  }
+
+  getActiveTransientHints(nowMs = performance.now()): ActiveTransientHintInfo[] {
+    const out: ActiveTransientHintInfo[] = [];
+    for (let i = 0; i < this.floatingTexts.length; i++) {
+      const ft = this.floatingTexts[i];
+      if (!ft.transient) continue;
+      out.push({
+        id: `ft_${i}`,
+        text: ft.text,
+        ageMs: Math.max(0, nowMs - ft.createdAtMs),
+        maxLifeMs: Math.round(ft.maxLife * 1000),
+        kind: 'overhead',
+      });
+    }
+    return out;
+  }
+
+  private spawnFloatingText(
+    x: number,
+    y: number,
+    z: number,
+    text: string,
+    color = '#e6deca',
+    opts?: { playerId?: string; transient?: boolean; maxLife?: number }
+  ): void {
+    const isTransient = Boolean(opts?.transient);
+    // New transient hint immediately overwrites any previous transient hint on the same player!
+    if (isTransient) {
+      this.clearTransientFloatingTexts(opts?.playerId);
+    }
     while (this.floatingTexts.length >= MAX_FLOATING_TEXTS) {
       const oldest = this.floatingTexts.shift();
       if (oldest) oldest.el.remove();
@@ -1008,7 +1064,19 @@ export class GameRenderer {
     el.textContent = text;
     el.style.color = color;
     this.labelsRoot.appendChild(el);
-    this.floatingTexts.push({ el, x, y, z, vy: 1.55, life: 0, maxLife: 1.25 });
+    this.floatingTexts.push({
+      el,
+      x,
+      y,
+      z,
+      vy: 1.55,
+      life: 0,
+      maxLife: opts?.maxLife ?? (isTransient ? 1.5 : 1.25),
+      text,
+      playerId: opts?.playerId,
+      transient: isTransient,
+      createdAtMs: performance.now(),
+    });
   }
 
   private handleEvents(events: GameEvent[], time: number): void {
@@ -1075,12 +1143,24 @@ export class GameRenderer {
           break;
         case 'invFull':
           sound.playInvFull();
-          if (ev.text) this.spawnFloatingText(ev.x, wy + 1.9, ev.z, ev.text, ev.color);
+          if (ev.text) {
+            this.spawnFloatingText(ev.x, wy + 1.9, ev.z, ev.text, ev.color, {
+              playerId: ev.playerId,
+              transient: true,
+              maxLife: 1.5,
+            });
+          }
           break;
         case 'actionDenied':
           sound.playReject();
           this.shakeMag = Math.max(this.shakeMag, 0.14);
-          if (ev.text) this.spawnFloatingText(ev.x, wy + 2.0, ev.z, ev.text, ev.color);
+          if (ev.text) {
+            this.spawnFloatingText(ev.x, wy + 2.0, ev.z, ev.text, ev.color, {
+              playerId: ev.playerId,
+              transient: true,
+              maxLife: 1.5,
+            });
+          }
           break;
         case 'demolish':
           sound.playDemolish();
@@ -1123,7 +1203,13 @@ export class GameRenderer {
         case 'surface':
           sound.playDiveBubble();
           this.ocean.addRipple(ev.x, ev.z, time, 0.9);
-          if (ev.text) this.spawnFloatingText(ev.x, wy + 1.6, ev.z, ev.text, ev.color);
+          if (ev.text) {
+            this.spawnFloatingText(ev.x, wy + 1.6, ev.z, ev.text, ev.color, {
+              playerId: ev.playerId,
+              transient: true,
+              maxLife: 1.5,
+            });
+          }
           break;
         case 'radarPing':
           sound.playRadarPing();
@@ -2414,11 +2500,30 @@ export class GameRenderer {
       pt.mesh.scale.setScalar(pt.scale0 * (0.4 + fade * 0.8));
     }
 
-    // Update floating text popups
+    // Immediately clear transient overhead hints on terrain switch or leaving water!
+    if (localMe) {
+      const curSurface: SurfaceZone =
+        predictedLocal?.surface ??
+        localMe.surface ??
+        (localMe.inWater ? (localMe.diving ? 'deep' : 'shallow') : 'deck');
+      const curInWater = predictedLocal ? predictedLocal.inWater : localMe.inWater;
+      if (
+        (this.lastLocalSurface !== null && this.lastLocalSurface !== curSurface) ||
+        (this.lastLocalInWater === true && !curInWater)
+      ) {
+        this.clearTransientFloatingTexts(localPlayerId ?? undefined);
+      }
+      this.lastLocalSurface = curSurface;
+      this.lastLocalInWater = curInWater;
+    }
+
+    // Update floating text popups (transient hints strictly expire on wall-clock TTL even at low FPS!)
+    const nowWallMs = performance.now();
     for (let i = this.floatingTexts.length - 1; i >= 0; i--) {
       const ft = this.floatingTexts[i];
       ft.life += dt;
-      if (ft.life >= ft.maxLife) {
+      const wallExpired = ft.transient && nowWallMs - ft.createdAtMs >= ft.maxLife * 1000;
+      if (ft.life >= ft.maxLife || wallExpired) {
         ft.el.remove();
         this.floatingTexts.splice(i, 1);
         continue;
@@ -2427,8 +2532,11 @@ export class GameRenderer {
       ft.vy *= 0.94;
       const p = this.projectToScreen(ft.x, ft.y, ft.z);
       if (p.visible) {
+        ft.el.style.display = 'block';
         ft.el.style.transform = `translate(${p.sx}px, ${p.sy}px) translate(-50%, -50%)`;
         ft.el.style.opacity = `${Math.min(1, (1 - ft.life / ft.maxLife) * 1.8)}`;
+      } else {
+        ft.el.style.display = 'none';
       }
     }
 

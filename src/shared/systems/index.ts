@@ -7,5 +7,6 @@ export * from './farming.js';
 export * from './livestock.js';
 export * from './power.js';
 export * from './combat.js';
+export * from './birds.js';
 export * from './story.js';
 export * from './save.js';

@@ -10,7 +10,10 @@
     "build": "vite build && tsc -p tsconfig.server.json",
     "start": "node dist-server/server/index.js",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --test dist-tests/tests/*.test.js"
+    "test": "tsc -p tsconfig.test.json && node --test dist-tests/tests/*.test.js",
+    "verify:net": "tsc -p tsconfig.test.json && node dist-tests/scripts/verify-headless-net.js",
+    "verify:smoke": "bash -c 'PY=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3; [ -x \"$PY\" ] || PY=python3; \"$PY\" scripts/verify-smoke.py'",
+    "verify": "npm run typecheck && npm test && npm run build && npm run verify:net && npm run verify:smoke"
   },
   "dependencies": {
     "three": "^0.184.0",

@@ -21,6 +21,22 @@ import type {
   WorldNode,
 } from '../types.js';
 
+/** Reference screen-space scale at default zoom (used for px <-> meter convergence & stuck thresholds). */
+export const PX_PER_METER = 48;
+
+/** Maximum allowed dt per single client input packet (seconds) to prevent speed hacks while permitting normal jitter. */
+export const MAX_CLIENT_INPUT_DT = 0.08;
+
+/** Maximum accumulated input dt simulated per 50ms server tick (allows draining 2-3 jitter-bunched packets cleanly). */
+export const MAX_TICK_INPUT_DT_BUDGET = 0.16;
+
+export interface IslandSolidObstacle {
+  localX: number;
+  localZ: number;
+  radius: number;
+  kind: 'landmark' | 'tradingPost' | 'stoneRing' | 'tree' | 'vineBarrier' | 'pillarTarget' | 'stone';
+}
+
 export interface IslandCollider {
   island: IslandEntity;
   wx: number;
@@ -348,9 +364,130 @@ export function getWorldNodeColliderRadius(kind: WorldNode['kind']): number {
     case 'mango':
     case 'pine':
       return 0.42;
+    case 'stone':
+      return 0.52;
     default:
       return 0;
   }
+}
+
+/**
+ * Single source of truth for ALL solid ground obstacles on an island (in island-local coordinates):
+ * - Radar tower / story monument / natural stone cairn base (matches WorldRenderExtension landmark position)
+ * - Trading Post kiosk base (matches getTradingPostOffset)
+ * - Non-harvested above-ground solid props (trees, vine barriers, stone pillars)
+ * Shared identically by server movement, client prediction, and bird perch clearance checks!
+ */
+export function getIslandSolidObstacles(island: IslandEntity): IslandSolidObstacle[] {
+  const out: IslandSolidObstacle[] = [];
+  const col = getIslandCollider(island);
+  if (!col.active) return out;
+
+  // 1. Landmark / Radar Tower base / Cairn / Totem (matches WorldRenderExtension lmOffsetZ)
+  if (island.biome !== 'ocean') {
+    const lmOffsetZ = island.storyId ? -island.radius * 0.24 : -island.radius * 0.12;
+    const lmRadius = island.storyId === 'radioTower' ? 1.15 : island.storyId ? 1.1 : 0.88;
+    out.push({
+      localX: 0,
+      localZ: lmOffsetZ,
+      radius: lmRadius,
+      kind: island.storyId ? 'landmark' : 'stoneRing',
+    });
+  }
+
+  // 2. Trading Post kiosk base (kept clear of storyConsole at (0, -2))
+  if (island.hasTradingPost) {
+    const tp = getTradingPostOffset(island);
+    out.push({
+      localX: tp.localX,
+      localZ: tp.localZ,
+      radius: 0.82,
+      kind: 'tradingPost',
+    });
+  }
+
+  // 3. Above-ground solid WorldNodes (trees, vine barriers, above-ground stone/pillars)
+  for (let i = 0; i < island.nodes.length; i++) {
+    const node = island.nodes[i];
+    if (node.harvested || node.submerged) continue;
+    const r = getWorldNodeColliderRadius(node.kind);
+    if (r <= 0) continue;
+    const kind: IslandSolidObstacle['kind'] =
+      node.kind === 'vineBarrier'
+        ? 'vineBarrier'
+        : node.kind === 'pillarTarget'
+          ? 'pillarTarget'
+          : node.kind === 'stone'
+            ? 'stone'
+            : 'tree';
+    out.push({
+      localX: node.localX,
+      localZ: node.localZ,
+      radius: r,
+      kind,
+    });
+  }
+
+  return out;
+}
+
+/**
+ * Validate whether an island-local point has at least `minClearance` margin from all solid ground obstacles
+ * AND sits safely inside the walkable island land core.
+ */
+export function hasIslandObstacleClearance(
+  island: IslandEntity,
+  localX: number,
+  localZ: number,
+  minClearance = 1.15
+): boolean {
+  const col = getIslandCollider(island);
+  if (!col.active) return false;
+  const maxR = Math.max(1.2, col.coreRadius - Math.max(0.7, minClearance * 0.6));
+  if (localX * localX + localZ * localZ > maxR * maxR) return false;
+
+  const obstacles = getIslandSolidObstacles(island);
+  for (let i = 0; i < obstacles.length; i++) {
+    const ob = obstacles[i];
+    const sep = ob.radius + minClearance;
+    const dx = localX - ob.localX;
+    const dz = localZ - ob.localZ;
+    if (dx * dx + dz * dz < sep * sep) return false;
+  }
+  return true;
+}
+
+/**
+ * Deterministically select a valid landing/perching point on an island that respects `minClearance`
+ * against all landmarks, stone rings, radar tower base, trading post, and trees.
+ * Returns null if no clear landing spot exists (caller should keep bird cruising).
+ */
+export function findSafeIslandPerchPoint(
+  island: IslandEntity,
+  minClearance = 1.15,
+  preferAngle = 0
+): { localX: number; localZ: number; wx: number; wz: number } | null {
+  const col = getIslandCollider(island);
+  if (!col.active) return null;
+  const radii = [col.coreRadius * 0.62, col.coreRadius * 0.45, col.coreRadius * 0.76, col.coreRadius * 0.28];
+  const steps = 16;
+  for (let ri = 0; ri < radii.length; ri++) {
+    const r = radii[ri];
+    for (let si = 0; si < steps; si++) {
+      const ang = preferAngle + (si / steps) * Math.PI * 2;
+      const lx = Math.cos(ang) * r;
+      const lz = Math.sin(ang) * r;
+      if (hasIslandObstacleClearance(island, lx, lz, minClearance)) {
+        return {
+          localX: lx,
+          localZ: lz,
+          wx: island.wx + lx,
+          wz: island.wz + lz,
+        };
+      }
+    }
+  }
+  return null;
 }
 
 export function isBlockingStationTile(tile: TileState | undefined): boolean {
@@ -510,18 +647,16 @@ export function resolvePlayerMovementShared(inp: PlayerMoveStepInput): PlayerMov
       continue;
     }
 
-    // 2. Solid island obstacles (vine barriers, tree trunks, stone pillars)
+    // 2. Unified solid island obstacles (radar tower base, landmarks, stone rings, trading post, vine barriers, trees)
     if (moved && dist < col.coreRadius + 3.0) {
-      for (let ni = 0; ni < isl.nodes.length; ni++) {
-        const node = isl.nodes[ni];
-        if (node.harvested || node.submerged) continue;
-        const nr = getWorldNodeColliderRadius(node.kind);
-        if (nr <= 0) continue;
-        const ox = iloc.lx + node.localX;
-        const oz = iloc.lz + node.localZ;
+      const obstacles = getIslandSolidObstacles(isl);
+      for (let oi = 0; oi < obstacles.length; oi++) {
+        const ob = obstacles[oi];
+        const ox = iloc.lx + ob.localX;
+        const oz = iloc.lz + ob.localZ;
         const ndx = x - ox;
         const ndz = z - oz;
-        const minSep = nr + PLAYER_RADIUS;
+        const minSep = ob.radius + PLAYER_RADIUS;
         const d2 = ndx * ndx + ndz * ndz;
         if (d2 < minSep * minSep && d2 > 1e-6) {
           const d = Math.sqrt(d2);
@@ -529,6 +664,11 @@ export function resolvePlayerMovementShared(inp: PlayerMoveStepInput): PlayerMov
           const nz = ndz / d;
           x = ox + nx * minSep;
           z = oz + nz * minSep;
+          const vn = vx * nx + vz * nz;
+          if (vn < 0) {
+            vx -= vn * nx;
+            vz -= vn * nz;
+          }
         }
       }
     }
@@ -554,6 +694,132 @@ export function resolvePlayerMovementShared(inp: PlayerMoveStepInput): PlayerMov
         : 'shallow';
 
   return { x, z, vx, vz, floor, inWater, diving, surface, moved, onIsland };
+}
+
+export interface IslandWorldMoveInput {
+  wx: number;
+  wz: number;
+  mx: number;
+  mz: number;
+  raftHeading: number;
+  dt: number;
+  nav: Pick<NavigationState, 'raftX' | 'raftZ' | 'raftHeading'>;
+  islands: ReadonlyArray<IslandEntity>;
+  getTile: (gx: number, gz: number, floor: FloorLevel) => TileState | undefined;
+}
+
+export interface IslandWorldMoveResult {
+  wx: number;
+  wz: number;
+  x: number;
+  z: number;
+  vx: number;
+  vz: number;
+  floor: FloorLevel;
+  inWater: boolean;
+  diving: boolean;
+  surface: SurfaceZone;
+  moved: boolean;
+  onIsland: IslandCollider | null;
+}
+
+/**
+ * Pure world/island-coordinate movement & obstacle collision solver for players ashore.
+ * Completely independent of raftX/raftZ/raftVx/raftVz so drifting unanchored rafts NEVER
+ * inject velocity or trigger rubberband pullbacks while exploring an island!
+ */
+export function resolvePlayerMovementWorldShared(inp: IslandWorldMoveInput): IslandWorldMoveResult {
+  let wx = inp.wx;
+  let wz = inp.wz;
+  let vx = 0;
+  let vz = 0;
+  let moved = false;
+
+  let mx = inp.mx;
+  let mz = inp.mz;
+  const mlen = Math.hypot(mx, mz);
+  if (mlen > 0.01 && inp.dt > 0) {
+    moved = true;
+    mx /= mlen;
+    mz /= mlen;
+    const speedBase = PLAYER_SPEED_RAFT;
+    const cosH = Math.cos(inp.raftHeading);
+    const sinH = Math.sin(inp.raftHeading);
+    const wmx = mx * cosH - mz * sinH;
+    const wmz = mx * sinH + mz * cosH;
+    wx += wmx * speedBase * inp.dt;
+    wz += wmz * speedBase * inp.dt;
+    vx = mx * speedBase;
+    vz = mz * speedBase;
+  }
+
+  // Collide against ALL solid obstacles on nearby islands in stationary world space
+  if (moved) {
+    for (let i = 0; i < inp.islands.length; i++) {
+      const isl = inp.islands[i];
+      const col = getIslandCollider(isl);
+      if (!col.active) continue;
+      const dx = wx - col.wx;
+      const dz = wz - col.wz;
+      const roughLim = col.coreRadius + 3.0;
+      if (dx * dx + dz * dz > roughLim * roughLim) continue;
+
+      const obstacles = getIslandSolidObstacles(isl);
+      for (let oi = 0; oi < obstacles.length; oi++) {
+        const ob = obstacles[oi];
+        const ox = col.wx + ob.localX;
+        const oz = col.wz + ob.localZ;
+        const ndx = wx - ox;
+        const ndz = wz - oz;
+        const minSep = ob.radius + PLAYER_RADIUS;
+        const d2 = ndx * ndx + ndz * ndz;
+        if (d2 < minSep * minSep && d2 > 1e-6) {
+          const d = Math.sqrt(d2);
+          const nx = ndx / d;
+          const nz = ndz / d;
+          wx = ox + nx * minSep;
+          wz = oz + nz * minSep;
+        }
+      }
+    }
+  }
+
+  // Project back to raft-local only for tile/render view
+  const loc = oceanWorldToLocal(wx, wz, inp.nav.raftX, inp.nav.raftZ, inp.nav.raftHeading);
+  const { gx, gz } = worldToTile(loc.lx, loc.lz);
+  const curTile = inp.getTile(gx, gz, 0);
+
+  let onIsland: IslandCollider | null = null;
+  if (!curTile) {
+    for (let i = 0; i < inp.islands.length; i++) {
+      const col = getIslandCollider(inp.islands[i]);
+      if (!col.active) continue;
+      const dx = wx - col.wx;
+      const dz = wz - col.wz;
+      if (dx * dx + dz * dz < col.coreRadius * col.coreRadius) {
+        onIsland = col;
+        break;
+      }
+    }
+  }
+
+  const inWater = !curTile && !onIsland;
+  const surface: SurfaceZone = curTile ? 'deck' : onIsland ? 'island' : 'shallow';
+
+  return {
+    wx,
+    wz,
+    x: loc.lx,
+    z: loc.lz,
+    vx,
+    vz,
+    floor: 0,
+    inWater,
+    diving: false,
+    surface,
+    moved,
+    onIsland,
+  };
 }
 
 /**

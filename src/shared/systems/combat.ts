@@ -1,6 +1,8 @@
-import { oceanWorldToLocal } from '../constants.js';
+import { localToOceanWorld, oceanWorldToLocal } from '../constants.js';
 import { ENEMIES } from '../data/index.js';
 import { DIFFICULTY_CONFIGS, getPlayerArmorReduction } from '../gameConfig.js';
+import { updateBirdStuckRecovery } from './birds.js';
+import { getIslandCollider } from './collision.js';
 import type {
   AnimalEntity,
   DifficultyId,
@@ -226,8 +228,13 @@ export function stepEnemies(
       continue;
     }
 
-    // 2. Screecher: circles overhead & drops boulders with ground warning target
+    // 2. Screecher: circles overhead & drops boulders with ground warning target (ignores ground obstacles + stuck recovery)
     if (e.kind === 'screecher') {
+      if (ctx?.nav && (e.wx === undefined || e.wz === undefined)) {
+        const wp = localToOceanWorld(e.x, e.z, ctx.nav.raftX, ctx.nav.raftZ, ctx.nav.raftHeading);
+        e.wx = wp.wx;
+        e.wz = wp.wz;
+      }
       if (nearest && bestD <= def.aggroRange) {
         const dx = nearest.x - e.x;
         const dz = nearest.z - e.z;
@@ -268,6 +275,12 @@ export function stepEnemies(
         const perpZ = dx / len;
         e.x += ((dx / len) * radial + perpX * def.speed * 0.8) * dt;
         e.z += ((dz / len) * radial + perpZ * def.speed * 0.8) * dt;
+        if (ctx?.nav) {
+          const wp = localToOceanWorld(e.x, e.z, ctx.nav.raftX, ctx.nav.raftZ, ctx.nav.raftHeading);
+          e.wx = wp.wx;
+          e.wz = wp.wz;
+        }
+        e.birdState = 'approach';
         e.phase = 'chase';
         e.timer -= dt;
         if (e.timer <= 0 && bestD <= def.attackRange) {
@@ -277,7 +290,31 @@ export function stepEnemies(
           e.timer = 0.85;
         }
       } else {
+        // Actively soar around home island in world space instead of freezing in place
         e.phase = 'patrol';
+        e.birdState = 'cruise';
+        if (ctx?.nav && ctx.islands && e.wx !== undefined && e.wz !== undefined) {
+          const homeIsl = e.islandId ? ctx.islands.find((isl) => isl.id === e.islandId) : undefined;
+          const cwx = homeIsl ? homeIsl.wx : ctx.nav.raftX;
+          const cwz = homeIsl ? homeIsl.wz : ctx.nav.raftZ;
+          const orbitR = homeIsl ? getIslandCollider(homeIsl).coreRadius + 5.0 : 14.0;
+          e.orbitAngle = ((e.orbitAngle ?? e.id * 1.3) + (def.speed * 0.72 / Math.max(6, orbitR)) * dt) % (Math.PI * 2);
+          const tx = cwx + Math.cos(e.orbitAngle) * orbitR;
+          const tz = cwz + Math.sin(e.orbitAngle) * orbitR;
+          const dx = tx - e.wx;
+          const dz = tz - e.wz;
+          const d = Math.hypot(dx, dz) || 1;
+          const step = Math.min(d, def.speed * 0.85 * dt);
+          e.wx += (dx / d) * step;
+          e.wz += (dz / d) * step;
+          e.facingX = dx >= 0 ? 1 : -1;
+          const loc = oceanWorldToLocal(e.wx, e.wz, ctx.nav.raftX, ctx.nav.raftZ, ctx.nav.raftHeading);
+          e.x = loc.lx;
+          e.z = loc.lz;
+        }
+      }
+      if (ctx?.nav && ctx.islands) {
+        updateBirdStuckRecovery(e, ctx.islands, ctx.nav, dt, e.phase !== 'windup');
       }
       continue;
     }

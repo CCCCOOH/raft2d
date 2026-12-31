@@ -287,7 +287,9 @@ test('Shark aggro is suppressed when all players are ashore exploring an island'
 test('Dirty-gated buildDelta() omits unchanged heavy static state for huge bandwidth savings', () => {
   const sim = new RaftSimulation('DLTA', 999, 'normal');
   sim.startGame();
-  sim.addPlayer('p1', '测试员', 0);
+  const p = sim.addPlayer('p1', '测试员', 0);
+  // Keep random initial debris outside auto-pickup radius so inventory truly stays unchanged for 1 tick
+  sim.debris = sim.debris.filter((d) => Math.hypot(d.x - p.x, d.z - p.z) > 3.0);
 
   const fullBytes = Buffer.byteLength(JSON.stringify(sim.snapshot()), 'utf8');
   // First delta warms signatures

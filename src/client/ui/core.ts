@@ -27,6 +27,7 @@ import {
   oceanWorldToLocal,
   tileToWorld,
 } from '../../shared/constants';
+import type { ActiveTransientHintInfo } from '../../shared/diagnostics/invariants';
 import type {
   BuildMode,
   ContainerRef,
@@ -209,6 +210,8 @@ export class GameUI {
   private buildModePill!: HTMLDivElement;
   private toastEl!: HTMLDivElement;
   private toastHideTimer: number | null = null;
+  private toastActiveText = '';
+  private toastShownAtMs = 0;
   private downedBarEl!: HTMLDivElement;
   private lastDownedHash = '';
   private contextPill!: HTMLDivElement;
@@ -1170,13 +1173,36 @@ export class GameUI {
     }, 1400);
   }
 
-  showToast(message: string, kind: 'error' | 'info' = 'info'): void {
+  showToast(message: string, kind: 'error' | 'info' = 'info', durationMs = 1500): void {
+    this.toastActiveText = message;
+    this.toastShownAtMs = performance.now();
     this.toastEl.textContent = message;
     this.toastEl.className = `hud-toast kind-${kind}`;
     if (this.toastHideTimer !== null) window.clearTimeout(this.toastHideTimer);
     this.toastHideTimer = window.setTimeout(() => {
-      this.toastEl.classList.add('hidden');
-    }, 2100);
+      this.clearToast();
+    }, durationMs);
+  }
+
+  clearToast(): void {
+    if (this.toastHideTimer !== null) {
+      window.clearTimeout(this.toastHideTimer);
+      this.toastHideTimer = null;
+    }
+    this.toastActiveText = '';
+    this.toastShownAtMs = 0;
+    this.toastEl.classList.add('hidden');
+  }
+
+  getActiveToastHint(nowMs = performance.now()): ActiveTransientHintInfo | null {
+    if (!this.toastActiveText || this.toastEl.classList.contains('hidden')) return null;
+    return {
+      id: 'hud_toast',
+      text: this.toastActiveText,
+      ageMs: Math.max(0, nowMs - this.toastShownAtMs),
+      maxLifeMs: 1500,
+      kind: 'toast',
+    };
   }
 
   triggerBuildBarShake(): void {
