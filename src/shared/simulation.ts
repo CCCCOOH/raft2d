@@ -1,30 +1,48 @@
 import {
-  BUILD_COSTS,
-  CONTAINER_CONFIG,
-  COSTS,
-  CRAFT_RECIPES,
-  DEMOLISH_CONFIG,
-  ECONOMY_CONFIG,
-  HOOK_STATS,
+  CHARACTER_NAMES,
   HOOK_SWIM_PICKUP_RADIUS,
-  ITEMS,
   MAX_RAFT_RADIUS,
   PLAYER_RADIUS,
+  PLAYER_SPEED_DIVING,
+  PLAYER_SPEED_FLIPPERS,
   PLAYER_SPEED_RAFT,
   PLAYER_SPEED_WATER,
   RAFT_EDGE_PICKUP_RADIUS,
   REVIVE_RADIUS,
   REVIVE_TIME,
-  SHARK_CONFIG,
-  SMELTER_RECIPES,
-  SMELTER_RECIPE_ORDER,
   SPEAR_ARC_HALF_WIDTH,
-  SPEAR_STATS,
   STARTER_TILES,
-  STATION_META,
-  SURVIVAL_CONFIG,
+  TILE_ARMOR_BONUS_HP,
   TILE_MAX_HP,
   TILE_SIZE,
+  localToOceanWorld,
+  oceanWorldToLocal,
+  tileKey,
+  tileToWorld,
+  worldToTile,
+} from './constants.js';
+import {
+  ARROW_DAMAGE,
+  BOW_STATS,
+  CONTAINER_CONFIG,
+  COOKING_RECIPES,
+  COSTS,
+  CRAFT_RECIPES,
+  DEMOLISH_CONFIG,
+  DIFFICULTY_CONFIGS,
+  ECONOMY_CONFIG,
+  ENEMIES,
+  HOOK_STATS,
+  ITEMS,
+  LIVESTOCK,
+  PERF_CONFIG,
+  RECYCLER_INPUTS,
+  SHARK_CONFIG,
+  SMELTER_RECIPES,
+  SPEAR_STATS,
+  STATION_META,
+  STORY_BY_ID,
+  SURVIVAL_CONFIG,
   canAffordSlots,
   canFitAllItems,
   canFitInSlots,
@@ -32,112 +50,228 @@ import {
   computeDemolishRefund,
   consumeFromSlots,
   countItemInSlots,
+  createEmptyEquipment,
   createStarterInventory,
   findAvailableFuel,
   formatDeficitsShort,
-  formatFuelOptionsText,
-  formatRefundText,
+  getPlayerArmorReduction,
+  getPlayerMaxOxygen,
+  getPlayerMaxSlots,
+  getPlayerSwimBonus,
   insertIntoSlots,
   isBlueprintUnlocked,
-  tileKey,
-  tileToWorld,
-  worldToTile,
-} from './constants.js';
+} from './gameConfig.js';
+import {
+  SEED_TO_CROP,
+  applyConsumableEffect,
+  applyPaddleImpulse,
+  collectNearbyIslandColliders,
+  completeStoryIsland,
+  computeMetalDetectorSignal,
+  computeRadarBlips,
+  createInitialClock,
+  createInitialNavState,
+  createInitialStoryState,
+  createStoryIslands,
+  executeTradeBuy,
+  executeTradeSell,
+  generateProceduralIsland,
+  getDryIslandAtLocal,
+  getEmptiedContainer,
+  getFilledContainer,
+  getIslandCollider,
+  getWorldNodeLoot,
+  isPointInsideIslandCore,
+  isTileSharkProof,
+  matchCookingRecipe,
+  resolveDebrisIslandCollision,
+  resolveGiveUpRespawn,
+  resolvePlayerMovementShared,
+  resolveRaftIslandCollisions,
+  rotateRaftGrid90,
+  spawnAnimalsForIsland,
+  stepEnemies,
+  stepFarmingAndBees,
+  stepLivestock,
+  stepNavigation,
+  stepPlayerOxygen,
+  stepPowerAndAutomation,
+  stepProjectiles,
+  stepWorldClock,
+  validateBuildPlacement,
+  validateRadarSetup,
+  validateSavePayload,
+  wouldTileOverlapIsland,
+} from './systems/index.js';
 import type {
+  AnimalEntity,
+  BlueprintId,
   BuildMode,
   ClientActionMessage,
   ClientInput,
   ContainerRef,
   ContainerSlot,
-  CraftRecipeId,
+  CookingRecipeId,
   DebrisItem,
+  DebugCommand,
+  DebugFlags,
+  DifficultyId,
+  EnemyEntity,
+  EquipSlot,
+  FloorLevel,
   GameEvent,
   GamePhase,
   GameSnapshot,
+  IslandEntity,
   ItemId,
+  NavigationState,
+  PlayerDeltaState,
   PlayerState,
+  ProjectileEntity,
   ResearchMaterial,
+  ResourceCost,
   ResourceKind,
+  SaveFilePayload,
+  ServerPerfMetrics,
+  SharkBaitEntity,
   SharkState,
   SmelterRecipeId,
+  StateDelta,
   StationKind,
+  StoryState,
+  TileShape,
   TileState,
+  TradingState,
+  WorldClockState,
+  WorldNode,
 } from './types.js';
 
 interface InternalPlayer extends PlayerState {
   input: ClientInput;
-  prevHookHeld: boolean;
-  prevInteractHeld: boolean;
-  fastReel: boolean;
-  sharkPlayerBiteCd: number;
-  invFullWarnCd: number;
-  hookActiveSlotIdx: number; // slot that fired the current hook
+  lastDeniedAt: number;
+  diveMineCooldown: number;
 }
 
-function randInt(min: number, max: number): number {
-  return min + Math.floor(Math.random() * (max - min + 1));
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
-function randRange(min: number, max: number): number {
-  return min + Math.random() * (max - min);
+function randRange(lo: number, hi: number): number {
+  return lo + Math.random() * (hi - lo);
 }
 
-function shuffle<T>(arr: T[]): T[] {
-  const out = [...arr];
-  for (let i = out.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [out[i], out[j]] = [out[j], out[i]];
-  }
-  return out;
+function r2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function distToRect(
+  px: number,
+  pz: number,
+  minX: number,
+  minZ: number,
+  maxX: number,
+  maxZ: number
+): number {
+  const cx = clamp(px, minX, maxX);
+  const cz = clamp(pz, minZ, maxZ);
+  return Math.hypot(px - cx, pz - cz);
 }
 
 export class RaftSimulation {
-  roomCode: string;
+  readonly roomCode: string;
+  seed: number;
+  difficulty: DifficultyId = 'normal';
   phase: GamePhase = 'lobby';
   time = 0;
   elapsed = 0;
   tick = 0;
-  researched = new Set<ResearchMaterial>();
+
   tiles = new Map<string, TileState>();
   debris: DebrisItem[] = [];
   players = new Map<string, InternalPlayer>();
+  researched = new Set<ResearchMaterial>();
+  unlockedBlueprints = new Set<BlueprintId>();
   shark: SharkState;
-  events: GameEvent[] = [];
-  stats = {
-    elapsed: 0,
-    maxTiles: 4,
-    totalCaught: 0,
-    sharksKilled: 0,
-  };
+  extraSharks: SharkState[] = [];
+  sharkBaits: SharkBaitEntity[] = [];
+  projectiles: ProjectileEntity[] = [];
+  islands: IslandEntity[] = [];
+  generatedChunks = new Set<string>();
+  animals: AnimalEntity[] = [];
+  enemies: EnemyEntity[] = [];
+  nav: NavigationState;
+  clock: WorldClockState;
+  trading: TradingState = { reputation: 0, tier: 1 };
+  story: StoryState;
+
+  maxTiles = STARTER_TILES.length;
+  totalCaught = 0;
+  sharksKilled = 0;
+  enemiesKilled = 0;
+  distanceSailed = 0;
   gameoverReason = '';
+  debugFlags: DebugFlags = { godMode: false, lockVitals: false };
+  private debugAnchorOverride = false;
+  private nearestIslandClearance = Infinity;
 
   private nextDebrisId = 1;
   private nextEventId = 1;
+  private nextProjId = 1;
+  private nextBaitId = 1;
+  private nextEnemyId = 1;
   private debrisSpawnTimer = 0;
   private nextSpawnInterval = 3.0;
+  private chunkCheckTimer = 0;
+  private seagullSpawnTimer = 26;
   private eventsBuffer: GameEvent[] = [];
 
-  constructor(roomCode: string) {
+  // Dirty signatures for compact delta broadcast
+  private deltaTickCounter = 0;
+  private lastTileSigs = new Map<string, string>();
+  private lastIslandsSig = '';
+  private lastMetaSig = '';
+  private lastStatsSig = '';
+  private lastAnimalsSig = '';
+  private lastEnemiesSig = '';
+  private lastBaitsSig = '';
+  private lastProjSig = '';
+  private lastExtraSharksSig = '';
+  private lastPlayerInvSigs = new Map<string, string>();
+  private lastPlayerHookIdle = new Map<string, boolean>();
+  private lastPlayerFishIdle = new Map<string, boolean>();
+
+  constructor(roomCode: string, seed?: number, difficulty: DifficultyId = 'normal') {
     this.roomCode = roomCode;
+    this.seed = seed ?? Math.floor(Math.random() * 1_000_000);
+    this.difficulty = difficulty;
+    this.nav = createInitialNavState();
+    this.clock = createInitialClock();
+    this.story = createInitialStoryState();
     this.shark = this.createInitialShark(1);
-    this.resetWorld('lobby');
+    this.resetWorld(false);
   }
 
-  private createInitialShark(playerCount: number): SharkState {
+  private createInitialShark(playerCount: number, angleOffset = 0): SharkState {
     const maxHp = SHARK_CONFIG.getMaxHp(playerCount);
+    const orbitAngle = Math.random() * Math.PI * 2 + angleOffset;
+    const orbitRadius = 8.5;
+    const initialCd = randRange(SHARK_CONFIG.PATROL_INITIAL_MIN, SHARK_CONFIG.PATROL_INITIAL_MAX);
     return {
-      phase: 'circling',
-      x: 7.5,
-      z: 0,
-      angle: Math.PI / 2,
-      orbitAngle: 0,
-      orbitRadius: 7.6,
-      orbitDir: 1,
+      phase: 'patrol',
+      x: Math.cos(orbitAngle) * orbitRadius,
+      z: Math.sin(orbitAngle) * orbitRadius,
+      angle: orbitAngle + Math.PI * 0.5,
+      orbitAngle,
+      orbitRadius,
+      orbitDir: Math.random() > 0.5 ? 1 : -1,
       hp: maxHp,
       maxHp,
       targetTileKey: null,
       targetPlayerId: null,
-      phaseTimer: randRange(SHARK_CONFIG.CIRCLE_DURATION_MIN, SHARK_CONFIG.CIRCLE_DURATION_MAX),
+      phaseTimer: initialCd,
+      biteCooldown: initialCd,
+      biteResolved: false,
+      aggroSuppressed: false,
       biteTimer: 0,
       hitFlash: 0,
       biteAnim: 0,
@@ -147,13 +281,24 @@ export class RaftSimulation {
     };
   }
 
-  private makeTile(gx: number, gz: number, seedOffset = 0): TileState {
+  private makeTile(
+    gx: number,
+    gz: number,
+    floor: FloorLevel = 0,
+    shape: TileShape = 'square',
+    seedOffset = 0
+  ): TileState {
     return {
       gx,
       gz,
+      floor,
+      shape,
+      armored: false,
+      paintColor: null,
+      wallPaintColor: null,
       hp: TILE_MAX_HP,
       maxHp: TILE_MAX_HP,
-      seed: Math.abs(gx * 73 + gz * 131 + 17 + seedOffset) % 997,
+      seed: Math.abs((gx * 73856093) ^ (gz * 19349663) ^ (seedOffset * 83492791)) % 1000,
       hitFlash: 0,
       shakeTimer: 0,
       station: null,
@@ -164,91 +309,151 @@ export class RaftSimulation {
       stationRecipe: null,
       stationLoot: [],
       stationFuelType: null,
+      stationRotation: -Math.PI / 2,
+      stationToggle: false,
+      stationReverse: false,
+      stationBattery: 100,
+      stationWater: 0,
+      stationFuel: 0,
+      stationLabel: '',
+      stationLinkKey: null,
+      crop: null,
       chestSlots: [],
+      cookInputs: [],
     };
   }
 
-  resetWorld(targetPhase: GamePhase): void {
-    this.phase = targetPhase;
+  resetWorld(keepPlayers = true): void {
     this.elapsed = 0;
-    this.researched.clear();
+    this.tick = 0;
     this.tiles.clear();
     this.debris = [];
+    this.researched.clear();
+    this.unlockedBlueprints.clear();
+    this.extraSharks = [];
+    this.sharkBaits = [];
+    this.projectiles = [];
+    this.generatedChunks.clear();
+    this.animals = [];
+    this.enemies = [];
     this.eventsBuffer = [];
+    this.maxTiles = STARTER_TILES.length;
+    this.totalCaught = 0;
+    this.sharksKilled = 0;
+    this.enemiesKilled = 0;
+    this.distanceSailed = 0;
     this.gameoverReason = '';
     this.debrisSpawnTimer = 0;
     this.nextSpawnInterval = randRange(
       ECONOMY_CONFIG.SPAWN_INTERVAL_MIN,
       ECONOMY_CONFIG.SPAWN_INTERVAL_MAX
     );
+    this.nav = createInitialNavState();
+    this.clock = createInitialClock();
+    this.story = createInitialStoryState();
+    this.trading = { reputation: 0, tier: 1 };
 
-    for (const [gx, gz] of STARTER_TILES) {
-      this.tiles.set(tileKey(gx, gz), this.makeTile(gx, gz));
+    for (let i = 0; i < STARTER_TILES.length; i++) {
+      const [gx, gz] = STARTER_TILES[i];
+      this.tiles.set(tileKey(gx, gz, 0), this.makeTile(gx, gz, 0, 'square', i + 1));
     }
 
-    this.stats = {
-      elapsed: 0,
-      maxTiles: this.tiles.size,
-      totalCaught: 0,
-      sharksKilled: 0,
-    };
+    // Starter streamer on corner so players can immediately read wind!
+    const cornerTile = this.tiles.get(tileKey(-1, -1, 0));
+    if (cornerTile) {
+      cornerTile.station = 'streamer';
+    }
+
+    // Story 8 islands at deterministic coordinates
+    this.islands = createStoryIslands();
+    this.ensureNearbyChunks(true);
+    this.seedDebris();
 
     const pCount = Math.max(1, this.players.size);
     this.shark = this.createInitialShark(pCount);
 
-    const spawns: Array<[number, number]> = [
-      [-0.8, -0.7],
-      [0.8, -0.7],
-      [-0.8, 0.7],
-      [0.8, 0.7],
-    ];
-    let idx = 0;
-    for (const p of this.players.values()) {
-      const [sx, sz] = spawns[idx % spawns.length];
-      idx++;
-      p.x = sx;
-      p.z = sz;
-      p.vx = 0;
-      p.vz = 0;
-      p.hp = SURVIVAL_CONFIG.PLAYER_MAX_HP;
-      p.hunger = SURVIVAL_CONFIG.PLAYER_MAX_HUNGER;
-      p.thirst = SURVIVAL_CONFIG.PLAYER_MAX_THIRST;
-      p.downed = false;
-      p.reviveProgress = 0;
-      p.inventory = createStarterInventory();
-      p.selectedHotbar = 0;
-      p.buildMode = 'none';
-      p.openChestKey = null;
-      p.hitFlash = 0;
-      p.spearSwing = 0;
-      p.spearCooldown = 0;
-      p.caughtCount = 0;
-      p.sharkHits = 0;
-      p.inWater = false;
-      p.eatFlash = 0;
-      p.drinkFlash = 0;
-      p.sharkPlayerBiteCd = 0;
-      p.invFullWarnCd = 0;
-      p.hookActiveSlotIdx = 0;
-      p.hook = this.createIdleHook(p.x, p.z);
+    if (keepPlayers) {
+      let idx = 0;
+      for (const p of this.players.values()) {
+        const spawn = STARTER_TILES[idx % STARTER_TILES.length];
+        const pos = tileToWorld(spawn[0], spawn[1]);
+        const eq = createEmptyEquipment();
+        p.x = pos.x;
+        p.z = pos.z;
+        p.floor = 0;
+        p.vx = 0;
+        p.vz = 0;
+        p.inWater = false;
+        p.diving = false;
+        p.oxygen = SURVIVAL_CONFIG.BASE_MAX_OXYGEN;
+        p.maxOxygen = SURVIVAL_CONFIG.BASE_MAX_OXYGEN;
+        p.hp = SURVIVAL_CONFIG.PLAYER_MAX_HP;
+        p.maxHp = SURVIVAL_CONFIG.PLAYER_MAX_HP;
+        p.hunger = SURVIVAL_CONFIG.PLAYER_MAX_HUNGER;
+        p.bonusHunger = 0;
+        p.thirst = SURVIVAL_CONFIG.PLAYER_MAX_THIRST;
+        p.bonusThirst = 0;
+        p.downed = false;
+        p.carryingPlayerId = null;
+        p.carryingAnimalId = null;
+        p.sleeping = false;
+        p.reviveProgress = 0;
+        p.inventory = createStarterInventory();
+        p.equipment = eq;
+        p.selectedHotbar = 0;
+        p.buildMode = 'none';
+        p.selectedPaint = null;
+        p.openChestKey = null;
+        p.openPanel = 'none';
+        p.openStationKey = null;
+        p.hitFlash = 0;
+        p.spearSwing = 0;
+        p.spearCooldown = 0;
+        p.caughtCount = 0;
+        p.sharkHits = 0;
+        p.eatFlash = 0;
+        p.drinkFlash = 0;
+        p.detectorSignal = 0;
+        p.ziplineRide = null;
+        p.hook = this.createIdleHook(pos.x, pos.z);
+        p.fishing = {
+          active: false,
+          phase: 'none',
+          bobberX: pos.x,
+          bobberZ: pos.z,
+          timer: 0,
+          biteWindow: 0,
+          baitId: null,
+        };
+        idx++;
+      }
     }
+  }
 
-    this.seedDebris();
+  private ensureNearbyChunks(initial = false): void {
+    const cx = Math.floor(this.nav.raftX / 130);
+    const cz = Math.floor(this.nav.raftZ / 130);
+    const range = initial ? 2 : 2;
+    for (let dx = -range; dx <= range; dx++) {
+      for (let dz = -range; dz <= range; dz++) {
+        const key = `${cx + dx},${cz + dz}`;
+        if (this.generatedChunks.has(key)) continue;
+        this.generatedChunks.add(key);
+        const isl = generateProceduralIsland(this.seed, cx + dx, cz + dz);
+        if (isl) {
+          this.islands.push(isl);
+          this.animals.push(...spawnAnimalsForIsland(isl));
+        }
+      }
+    }
   }
 
   private seedDebris(): void {
-    // Scarce, readable 6–8 starter items drifting toward raft
-    const starter: Array<{ kind: ResourceKind; x: number; z: number }> = [
-      { kind: 'wood', x: -3.5, z: -3.4 },
-      { kind: 'plastic', x: 3.1, z: -3.0 },
-      { kind: 'leaf', x: -0.9, z: -5.5 },
-      { kind: 'barrel', x: 1.6, z: -8.0 },
-      { kind: 'wood', x: 4.8, z: -6.8 },
-      { kind: 'plastic', x: -4.8, z: -8.6 },
-      { kind: 'leaf', x: 0.4, z: -11.5 },
-    ];
-    for (const s of starter) {
-      this.spawnDebrisAt(s.kind, s.x, s.z);
+    for (let i = 0; i < ECONOMY_CONFIG.INITIAL_SEED_DEBRIS; i++) {
+      const kind = this.rollDebrisKind();
+      const x = randRange(-ECONOMY_CONFIG.DRIFT_SPREAD_X * 0.9, ECONOMY_CONFIG.DRIFT_SPREAD_X * 0.9);
+      const z = randRange(-14, 6);
+      this.spawnDebrisAt(kind, x, z);
     }
   }
 
@@ -257,137 +462,793 @@ export class RaftSimulation {
       phase: 'idle' as const,
       charge: 0,
       x,
-      y: 0.5,
+      y: 0.9,
       z,
       startX: x,
       startZ: z,
       targetX: x,
       targetZ: z,
       flightT: 0,
-      flightDuration: 0.4,
+      flightDuration: 0.35,
       snaggedIds: [] as number[],
     };
   }
 
-  addPlayer(id: string, name: string, charIndex: number): PlayerState {
-    const spawns: Array<[number, number]> = [
-      [-0.75, -0.75],
-      [0.75, -0.75],
-      [-0.75, 0.75],
-      [0.75, 0.75],
-    ];
-    const spawnIdx = this.players.size % spawns.length;
-    let [sx, sz] = spawns[spawnIdx];
+  setDifficulty(diff: DifficultyId): void {
+    this.difficulty = diff;
+  }
 
-    if (!this.getTileAtWorld(sx, sz) && this.tiles.size > 0) {
-      const firstTile = this.tiles.values().next().value!;
-      const wc = tileToWorld(firstTile.gx, firstTile.gz);
-      sx = wc.x + (Math.random() - 0.5) * 0.6;
-      sz = wc.z + (Math.random() - 0.5) * 0.6;
+  startGame(diff?: DifficultyId): void {
+    if (diff) this.difficulty = diff;
+    if (this.phase === 'lobby') {
+      this.phase = 'playing';
+      const maxHp = SHARK_CONFIG.getMaxHp(Math.max(1, this.players.size));
+      this.shark.maxHp = maxHp;
+      this.shark.hp = maxHp;
     }
+  }
 
-    const player: InternalPlayer = {
+  restartGame(diff?: DifficultyId): void {
+    if (diff) this.difficulty = diff;
+    this.resetWorld(true);
+    this.phase = 'playing';
+  }
+
+  addPlayer(id: string, name: string, charIndex: number): InternalPlayer {
+    const existing = this.players.get(id);
+    if (existing) {
+      existing.connected = true;
+      existing.name = name || existing.name;
+      existing.charIndex = clamp(charIndex, 0, CHARACTER_NAMES.length - 1);
+      return existing;
+    }
+    const idx = this.players.size;
+    const spawnTile = STARTER_TILES[idx % STARTER_TILES.length];
+    const pos = tileToWorld(spawnTile[0], spawnTile[1]);
+    const p: InternalPlayer = {
       id,
-      name: name.trim().slice(0, 10) || '漂流者',
-      charIndex: ((charIndex % 4) + 4) % 4,
+      name: (name || CHARACTER_NAMES[charIndex % CHARACTER_NAMES.length]).slice(0, 12),
+      charIndex: clamp(charIndex, 0, CHARACTER_NAMES.length - 1),
       connected: true,
-      x: sx,
-      z: sz,
+      x: pos.x,
+      z: pos.z,
+      floor: 0,
       vx: 0,
       vz: 0,
-      aimAngle: -Math.PI / 2,
+      aimAngle: 0,
       facingX: 1,
       inWater: false,
+      diving: false,
+      oxygen: SURVIVAL_CONFIG.BASE_MAX_OXYGEN,
+      maxOxygen: SURVIVAL_CONFIG.BASE_MAX_OXYGEN,
       hp: SURVIVAL_CONFIG.PLAYER_MAX_HP,
+      maxHp: SURVIVAL_CONFIG.PLAYER_MAX_HP,
       hunger: SURVIVAL_CONFIG.PLAYER_MAX_HUNGER,
+      bonusHunger: 0,
       thirst: SURVIVAL_CONFIG.PLAYER_MAX_THIRST,
+      bonusThirst: 0,
       downed: false,
+      carryingPlayerId: null,
+      carryingAnimalId: null,
+      sleeping: false,
       reviveProgress: 0,
       inventory: createStarterInventory(),
+      equipment: createEmptyEquipment(),
       selectedHotbar: 0,
       buildMode: 'none',
+      selectedPaint: null,
       openChestKey: null,
+      openPanel: 'none',
+      openStationKey: null,
       hitFlash: 0,
       spearSwing: 0,
       spearCooldown: 0,
       caughtCount: 0,
       sharkHits: 0,
-      hook: this.createIdleHook(sx, sz),
-      walkPhase: Math.random() * Math.PI * 2,
+      hook: this.createIdleHook(pos.x, pos.z),
+      fishing: {
+        active: false,
+        phase: 'none',
+        bobberX: pos.x,
+        bobberZ: pos.z,
+        timer: 0,
+        biteWindow: 0,
+        baitId: null,
+      },
+      walkPhase: 0,
       eatFlash: 0,
       drinkFlash: 0,
-      prevHookHeld: false,
-      prevInteractHeld: false,
-      fastReel: false,
-      sharkPlayerBiteCd: 0,
-      invFullWarnCd: 0,
-      hookActiveSlotIdx: 0,
+      detectorSignal: 0,
+      detectorBeepTimer: 0,
+      ziplineRide: null,
+      lastProcessedInput: 0,
+      lastDeniedAt: 0,
+      diveMineCooldown: 0,
       input: {
         mx: 0,
         mz: 0,
-        aimX: sx,
-        aimZ: sz - 5,
+        aimX: pos.x + 2,
+        aimZ: pos.z,
         selectedHotbar: 0,
         buildMode: 'none',
         hookHeld: false,
         interactHeld: false,
       },
     };
-    this.players.set(id, player);
-    if (this.phase === 'lobby' || this.shark.phase === 'circling') {
-      const newMax = SHARK_CONFIG.getMaxHp(this.players.size);
-      if (newMax > this.shark.maxHp) {
-        this.shark.hp += newMax - this.shark.maxHp;
-        this.shark.maxHp = newMax;
-      }
-    }
-    return player;
-  }
-
-  removePlayer(id: string): void {
-    const p = this.players.get(id);
-    if (!p) return;
-    for (const d of this.debris) {
-      if (d.hookedBy === id) d.hookedBy = null;
-    }
-    this.players.delete(id);
+    this.players.set(id, p);
+    return p;
   }
 
   updateProfile(id: string, name: string, charIndex: number): void {
     const p = this.players.get(id);
     if (!p) return;
-    p.name = name.trim().slice(0, 10) || p.name;
-    p.charIndex = ((charIndex % 4) + 4) % 4;
+    p.name = name.trim().slice(0, 12) || CHARACTER_NAMES[charIndex % CHARACTER_NAMES.length];
+    p.charIndex = clamp(charIndex, 0, CHARACTER_NAMES.length - 1);
+  }
+
+  removePlayer(id: string): void {
+    const p = this.players.get(id);
+    if (!p) return;
+    this.releaseHookItems(p);
+    this.players.delete(id);
+    this.lastPlayerInvSigs.delete(id);
+    this.lastPlayerHookIdle.delete(id);
+    this.lastPlayerFishIdle.delete(id);
   }
 
   setInput(id: string, input: ClientInput): void {
     const p = this.players.get(id);
     if (!p) return;
-    const len = Math.hypot(input.mx, input.mz);
-    const clampedHotbar = Math.max(
-      0,
-      Math.min(CONTAINER_CONFIG.HOTBAR_SLOTS - 1, Math.floor(input.selectedHotbar || 0))
-    );
+    const seq = typeof input.seq === 'number' && Number.isFinite(input.seq) ? Math.floor(input.seq) : undefined;
+    if (seq !== undefined && seq > (p.lastProcessedInput ?? 0)) {
+      p.lastProcessedInput = seq;
+    }
     p.input = {
-      mx: len > 1 ? input.mx / len : input.mx,
-      mz: len > 1 ? input.mz / len : input.mz,
-      aimX: Number.isFinite(input.aimX) ? input.aimX : p.x,
-      aimZ: Number.isFinite(input.aimZ) ? input.aimZ : p.z - 4,
-      selectedHotbar: clampedHotbar,
-      buildMode: input.buildMode ?? 'none',
+      seq,
+      mx: clamp(Number(input.mx) || 0, -1, 1),
+      mz: clamp(Number(input.mz) || 0, -1, 1),
+      aimX: Number(input.aimX) || 0,
+      aimZ: Number(input.aimZ) || 0,
+      selectedHotbar: clamp(Math.floor(Number(input.selectedHotbar) || 0), 0, CONTAINER_CONFIG.HOTBAR_SLOTS - 1),
+      buildMode: input.buildMode || 'none',
       hookHeld: Boolean(input.hookHeld),
       interactHeld: Boolean(input.interactHeld),
+      diveHeld: Boolean(input.diveHeld),
     };
-    if (p.hook.phase === 'idle') {
-      p.selectedHotbar = clampedHotbar;
-      p.buildMode = p.input.buildMode;
+    p.selectedHotbar = p.input.selectedHotbar;
+    p.buildMode = p.input.buildMode;
+    p.aimAngle = Math.atan2(p.input.aimZ - p.z, p.input.aimX - p.x);
+    if (Math.abs(p.input.aimX - p.x) > 0.15) {
+      p.facingX = p.input.aimX >= p.x ? 1 : -1;
     }
-    const dx = p.input.aimX - p.x;
-    const dz = p.input.aimZ - p.z;
-    if (dx * dx + dz * dz > 0.01) {
-      p.aimAngle = Math.atan2(dz, dx);
-      if (Math.abs(dx) > 0.12) {
-        p.facingX = dx >= 0 ? 1 : -1;
+  }
+
+  // -------------------------------------------------------------------------
+  // Save / Load World Persistence
+  // -------------------------------------------------------------------------
+  exportSave(): SaveFilePayload {
+    const playerInventories: SaveFilePayload['playerInventories'] = {};
+    for (const p of this.players.values()) {
+      playerInventories[p.name] = {
+        name: p.name,
+        charIndex: p.charIndex,
+        inventory: p.inventory.map((s) => (s ? { ...s } : null)),
+        equipment: {
+          head: p.equipment.head ? { ...p.equipment.head } : null,
+          body: p.equipment.body ? { ...p.equipment.body } : null,
+          legs: p.equipment.legs ? { ...p.equipment.legs } : null,
+          back: p.equipment.back ? { ...p.equipment.back } : null,
+          feet: p.equipment.feet ? { ...p.equipment.feet } : null,
+          accessory: p.equipment.accessory ? { ...p.equipment.accessory } : null,
+        },
+        hp: p.hp,
+        hunger: p.hunger,
+        bonusHunger: p.bonusHunger,
+        thirst: p.thirst,
+        bonusThirst: p.bonusThirst,
+      };
+    }
+
+    return {
+      version: 2,
+      savedAt: new Date().toISOString(),
+      roomCode: this.roomCode,
+      seed: this.seed,
+      difficulty: this.difficulty,
+      phase: this.phase,
+      elapsed: this.elapsed,
+      researched: Array.from(this.researched),
+      unlockedBlueprints: Array.from(this.unlockedBlueprints),
+      tiles: Array.from(this.tiles.values()).map((t) => ({
+        ...t,
+        stationLoot: [...t.stationLoot],
+        chestSlots: t.chestSlots.map((s) => (s ? { ...s } : null)),
+        cookInputs: [...t.cookInputs],
+        crop: t.crop ? { ...t.crop } : null,
+      })),
+      nav: { ...this.nav },
+      clock: { ...this.clock },
+      trading: { ...this.trading },
+      story: {
+        currentChapter: this.story.currentChapter,
+        discoveredCodes: [...this.story.discoveredCodes],
+        completedIslands: [...this.story.completedIslands],
+        unlockedChars: [...this.story.unlockedChars],
+        collectedNotes: [...this.story.collectedNotes],
+        victoryAchieved: this.story.victoryAchieved,
+      },
+      animals: this.animals.map((a) => ({ ...a })),
+      visitedIslands: this.islands.filter((i) => i.visited).map((i) => i.id),
+      completedIslands: [...this.story.completedIslands],
+      playerInventories,
+      stats: {
+        elapsed: this.elapsed,
+        maxTiles: this.maxTiles,
+        totalCaught: this.totalCaught,
+        sharksKilled: this.sharksKilled,
+        enemiesKilled: this.enemiesKilled,
+        islandsVisited: this.islands.filter((i) => i.visited).length,
+        distanceSailed: Math.round(this.distanceSailed),
+      },
+    };
+  }
+
+  loadSave(data: SaveFilePayload): boolean {
+    if (!validateSavePayload(data)) return false;
+    this.seed = data.seed;
+    this.difficulty = data.difficulty || 'normal';
+    this.phase = data.phase === 'gameover' ? 'playing' : data.phase;
+    this.elapsed = data.elapsed || 0;
+    this.researched = new Set(data.researched || []);
+    this.unlockedBlueprints = new Set(data.unlockedBlueprints || []);
+    this.tiles.clear();
+    for (const t of data.tiles) {
+      this.tiles.set(tileKey(t.gx, t.gz, t.floor || 0), {
+        ...t,
+        floor: t.floor || 0,
+        shape: t.shape || 'square',
+        armored: Boolean(t.armored),
+        stationLoot: [...(t.stationLoot || [])],
+        chestSlots: (t.chestSlots || []).map((s) => (s ? { ...s } : null)),
+        cookInputs: [...(t.cookInputs || [])],
+        crop: t.crop ? { ...t.crop } : null,
+      });
+    }
+    this.nav = { ...data.nav };
+    this.clock = { ...data.clock };
+    this.trading = { ...(data.trading || { reputation: 0, tier: 1 }) };
+    this.story = {
+      ...createInitialStoryState(),
+      ...data.story,
+    };
+    this.animals = (data.animals || []).map((a) => ({ ...a }));
+    this.islands = createStoryIslands();
+    for (const isl of this.islands) {
+      if (data.visitedIslands?.includes(isl.id)) isl.visited = true;
+      if (isl.storyId && data.completedIslands?.includes(isl.storyId)) isl.completed = true;
+    }
+    this.generatedChunks.clear();
+    this.ensureNearbyChunks(true);
+    this.maxTiles = Math.max(data.stats?.maxTiles ?? 0, this.tiles.size);
+    this.totalCaught = data.stats?.totalCaught ?? 0;
+    this.sharksKilled = data.stats?.sharksKilled ?? 0;
+    this.enemiesKilled = data.stats?.enemiesKilled ?? 0;
+    this.distanceSailed = data.stats?.distanceSailed ?? 0;
+
+    // Restore player inventories if matching by name
+    for (const p of this.players.values()) {
+      const saved = data.playerInventories?.[p.name];
+      if (!saved) continue;
+      p.inventory = saved.inventory.map((s) => (s ? { ...s } : null));
+      p.equipment = { ...saved.equipment };
+      p.hp = saved.hp;
+      p.hunger = saved.hunger;
+      p.bonusHunger = saved.bonusHunger || 0;
+      p.thirst = saved.thirst;
+      p.bonusThirst = saved.bonusThirst || 0;
+    }
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Action Handler
+  // -------------------------------------------------------------------------
+  handleAction(id: string, msg: ClientActionMessage): void {
+    const p = this.players.get(id);
+    if (!p) return;
+
+    if (msg.action === 'setDifficulty' && msg.difficulty) {
+      this.setDifficulty(msg.difficulty);
+      return;
+    }
+    if (msg.action === 'loadSave' && msg.saveData) {
+      this.loadSave(msg.saveData);
+      return;
+    }
+    if (msg.action === 'selectHotbar' && msg.slotIndex !== undefined) {
+      p.selectedHotbar = clamp(Math.floor(msg.slotIndex), 0, CONTAINER_CONFIG.HOTBAR_SLOTS - 1);
+      p.input.selectedHotbar = p.selectedHotbar;
+      p.buildMode = 'none';
+      p.input.buildMode = 'none';
+      return;
+    }
+    if (msg.action === 'setBuildMode' && msg.buildMode) {
+      p.buildMode = msg.buildMode;
+      p.input.buildMode = msg.buildMode;
+      if (msg.buildMode !== 'none' && p.hook.phase !== 'idle') {
+        this.releaseHookItems(p);
+        p.hook.phase = 'idle';
+      }
+      return;
+    }
+    if (msg.action === 'setPaint' && msg.paintItem) {
+      p.selectedPaint = msg.paintItem;
+      return;
+    }
+    if (msg.action === 'closeChest') {
+      p.openChestKey = null;
+      return;
+    }
+    if (msg.action === 'closePanel') {
+      p.openPanel = 'none';
+      p.openStationKey = null;
+      return;
+    }
+    if (msg.action === 'openPanel' && msg.panel) {
+      p.openPanel = msg.panel;
+      p.openStationKey = msg.stationKey ?? null;
+      return;
+    }
+    if (msg.action === 'openChest' && msg.chestKey) {
+      const tile = this.tiles.get(msg.chestKey);
+      if (
+        tile &&
+        (tile.station === 'storageSmall' ||
+          tile.station === 'storageMedium' ||
+          tile.station === 'locker')
+      ) {
+        p.openChestKey = msg.chestKey;
+      }
+      return;
+    }
+    if (msg.action === 'giveUpRevive' && p.downed) {
+      const res = resolveGiveUpRespawn(p, this.difficulty);
+      if (!res.ok) {
+        this.emitDenied(p, res.reason);
+      } else {
+        this.emitEvent({
+          kind: 'playerRevive',
+          x: p.x,
+          z: p.z,
+          text: res.keptInventory ? '已复活（保留物品）' : '已复活（背包清空）',
+          color: '#d4ab6a',
+          playerId: p.id,
+        });
+      }
+      return;
+    }
+
+    if (this.phase !== 'playing' || p.downed) return;
+
+    if (msg.action === 'toggleDive') {
+      if (p.inWater) {
+        p.diving = !p.diving;
+        this.emitEvent({
+          kind: p.diving ? 'dive' : 'surface',
+          x: p.x,
+          z: p.z,
+          text: p.diving ? '下潜' : '浮出水面',
+          color: '#8bc4d4',
+          playerId: p.id,
+        });
+      } else {
+        this.emitDenied(p, '请先跳入海中再下潜');
+      }
+      return;
+    }
+
+    if (msg.action === 'toggleFloor') {
+      // Must stand on or beside a stairs tile to switch between 1F and 2F
+      let nearStairs = false;
+      for (const t of this.tiles.values()) {
+        if (t.station !== 'stairs') continue;
+        const wc = tileToWorld(t.gx, t.gz);
+        if (Math.hypot(wc.x - p.x, wc.z - p.z) <= 1.85) {
+          nearStairs = true;
+          break;
+        }
+      }
+      if (!nearStairs) {
+        this.emitDenied(p, '请靠近楼梯才能切换 1F / 2F');
+        return;
+      }
+      const nextFloor: FloorLevel = p.floor === 0 ? 1 : 0;
+      const { gx, gz } = worldToTile(p.x, p.z);
+      const hasUpper =
+        this.tiles.has(tileKey(gx, gz, 1)) ||
+        Array.from(this.tiles.values()).some(
+          (t) => t.floor === 1 && Math.hypot(tileToWorld(t.gx, t.gz).x - p.x, tileToWorld(t.gx, t.gz).z - p.z) <= 2.2
+        );
+      if (nextFloor === 0 || hasUpper) {
+        p.floor = nextFloor;
+      } else {
+        this.emitDenied(p, '上方无 2F 楼板可登临');
+      }
+      return;
+    }
+
+    if (msg.action === 'setSailAngle' && msg.stationKey && msg.angle !== undefined) {
+      const tile = this.tiles.get(msg.stationKey);
+      if (tile && tile.station === 'sail') {
+        tile.stationRotation = msg.angle;
+        tile.stationToggle = true;
+      }
+      return;
+    }
+
+    if (msg.action === 'setEngineState') {
+      if (msg.engineDir !== undefined) this.nav.engineDirection = msg.engineDir;
+      if (msg.engineLock !== undefined) this.nav.engineLocked = msg.engineLock;
+      if (msg.engineOn !== undefined) {
+        for (const t of this.tiles.values()) {
+          if (t.station === 'engine') t.stationToggle = msg.engineOn;
+          if (t.station === 'anchorAdv' && msg.engineOn) t.stationToggle = false;
+        }
+        this.emitEvent({
+          kind: 'engineToggle',
+          x: p.x,
+          z: p.z,
+          text: msg.engineOn ? '引擎启动' : '引擎关闭',
+          color: '#d4b56a',
+          playerId: p.id,
+        });
+      }
+      return;
+    }
+
+    if (msg.action === 'setReceiverCode' && msg.code) {
+      const clean = msg.code.replace(/[^0-9]/g, '').slice(0, 4);
+      if (clean.length === 4) {
+        this.nav.targetFrequency = clean;
+        this.emitEvent({
+          kind: 'radarPing',
+          x: p.x,
+          z: p.z,
+          text: `雷达锁定频率 ${clean}`,
+          color: '#7dbbd4',
+          playerId: p.id,
+        });
+      }
+      return;
+    }
+
+    if (msg.action === 'setSignText' && msg.stationKey && typeof msg.text === 'string') {
+      if (msg.stationKey.startsWith('animal:')) {
+        const animId = Number(msg.stationKey.slice('animal:'.length));
+        const animal = this.animals.find((a) => a.id === animId);
+        if (animal) {
+          const clean = msg.text.trim().slice(0, 12);
+          if (clean && countItemInSlots(p.inventory, 'nameTag') > 0) {
+            consumeFromSlots(p.inventory, { nameTag: 1 });
+            animal.name = clean;
+            this.emitEvent({
+              kind: 'pickup',
+              x: animal.x,
+              z: animal.z,
+              text: `已命名为「${clean}」`,
+              color: '#f0cf7d',
+              playerId: p.id,
+            });
+          } else if (clean) {
+            this.emitDenied(p, '缺少名牌');
+          }
+        }
+        return;
+      }
+      const tile = this.tiles.get(msg.stationKey);
+      if (tile && tile.station === 'sign') {
+        tile.stationLabel = msg.text.slice(0, 18);
+      }
+      return;
+    }
+
+    if (msg.action === 'dropCarrierOnBed') {
+      this.tryDropCarriedPlayerOnBed(p);
+      return;
+    }
+
+    if (msg.action === 'skipNight') {
+      this.skipNightIfAllowed(p);
+      return;
+    }
+
+    if (msg.action === 'tradeBuy' && msg.tradeItemId) {
+      const res = executeTradeBuy(this.trading, p.inventory, msg.tradeItemId);
+      if (!res.ok) this.emitDenied(p, res.reason);
+      else
+        this.emitEvent({
+          kind: 'trade',
+          x: p.x,
+          z: p.z,
+          text: `兑换 ${ITEMS[msg.tradeItemId].name} ×${res.qty}`,
+          color: '#d4ab4e',
+          playerId: p.id,
+        });
+      return;
+    }
+
+    if (msg.action === 'tradeSell' && msg.tradeItemId) {
+      const res = executeTradeSell(this.trading, p.inventory, msg.tradeItemId, msg.tradeQty ?? 1);
+      if (!res.ok) this.emitDenied(p, res.reason);
+      else
+        this.emitEvent({
+          kind: 'trade',
+          x: p.x,
+          z: p.z,
+          text: `售出 +${res.coinsEarned} 贸易币 (声望 ${this.trading.reputation})`,
+          color: '#d4ab4e',
+          playerId: p.id,
+        });
+      return;
+    }
+
+    if (msg.action === 'invMove' && msg.from && msg.to && msg.fromIndex !== undefined && msg.toIndex !== undefined) {
+      this.atomicInvMove(p, msg.from, msg.fromIndex, msg.to, msg.toIndex);
+      return;
+    }
+    if (msg.action === 'invSplit' && msg.from && msg.fromIndex !== undefined) {
+      this.atomicInvSplit(p, msg.from, msg.fromIndex);
+      return;
+    }
+    if (msg.action === 'invQuickTransfer' && msg.from && msg.fromIndex !== undefined) {
+      this.atomicInvQuickTransfer(p, msg.from, msg.fromIndex);
+      return;
+    }
+    if (msg.action === 'equipItem' && msg.slotIndex !== undefined) {
+      this.tryEquipFromSlot(p, msg.slotIndex);
+      return;
+    }
+    if (msg.action === 'unequipItem' && msg.equipSlot) {
+      this.tryUnequip(p, msg.equipSlot);
+      return;
+    }
+
+    if (msg.action === 'craft' && msg.recipeId) {
+      this.tryCraft(p, msg.recipeId);
+      return;
+    }
+    if (msg.action === 'research' && msg.researchItem) {
+      this.tryResearch(p, msg.researchItem);
+      return;
+    }
+    if (msg.action === 'selectSmelterRecipe' && msg.gx !== undefined && msg.gz !== undefined && msg.recipeId) {
+      const tile = this.tiles.get(tileKey(msg.gx, msg.gz, msg.floor ?? p.floor));
+      if (tile && (tile.station === 'smelter' || tile.station === 'electricSmelter')) {
+        this.tryStartSmelter(p, tile, msg.recipeId as SmelterRecipeId);
+      }
+      return;
+    }
+    if (msg.action === 'selectCookingRecipe' && msg.stationKey && msg.recipeId) {
+      const tile = this.tiles.get(msg.stationKey);
+      if (tile && (tile.station === 'cookingPot' || tile.station === 'juicer')) {
+        this.tryStartCooking(p, tile, msg.recipeId as CookingRecipeId);
+      }
+      return;
+    }
+    if (msg.action === 'cancelHook') {
+      if (p.hook.phase !== 'idle') {
+        this.releaseHookItems(p);
+        p.hook.phase = 'idle';
+        p.hook.charge = 0;
+        p.hook.x = p.x;
+        p.hook.z = p.z;
+      }
+      if (p.fishing.active) {
+        p.fishing.active = false;
+        p.fishing.phase = 'none';
+      }
+      return;
+    }
+    if (msg.action === 'eatFood') {
+      this.tryEatHeldOrAnyFood(p);
+      return;
+    }
+    if (msg.action === 'build' && msg.gx !== undefined && msg.gz !== undefined) {
+      this.tryBuildOrRepair(p, msg.gx, msg.gz, msg.buildMode || p.buildMode, msg.floor ?? p.floor);
+      return;
+    }
+    if (msg.action === 'demolish' && msg.gx !== undefined && msg.gz !== undefined) {
+      this.tryDemolish(p, msg.gx, msg.gz, msg.floor ?? p.floor);
+      return;
+    }
+    if (msg.action === 'harvestNode' && msg.islandId && msg.nodeId !== undefined) {
+      this.tryHarvestIslandNode(p, msg.islandId, msg.nodeId);
+      return;
+    }
+    if (msg.action === 'interact') {
+      this.tryInteract(p);
+      return;
+    }
+    if (msg.action === 'fishReel') {
+      this.tryReelFishingRod(p);
+      return;
+    }
+    if (msg.action === 'primary') {
+      const aimX = msg.aimX ?? p.input.aimX;
+      const aimZ = msg.aimZ ?? p.input.aimZ;
+      if (p.buildMode === 'demolish') {
+        const { gx, gz } = worldToTile(aimX, aimZ);
+        this.tryDemolish(p, gx, gz, p.floor);
+        return;
+      }
+      if (p.buildMode !== 'none') {
+        const { gx, gz } = worldToTile(aimX, aimZ);
+        this.tryBuildOrRepair(p, gx, gz, p.buildMode, p.floor);
+        return;
+      }
+
+      const held = this.getHeldItem(p);
+      if (!held) return;
+
+      if (held.itemId === 'paddle') {
+        applyPaddleImpulse(this.nav, aimX - p.x, aimZ - p.z);
+        this.damageToolInSlot(p, p.selectedHotbar, 1);
+        this.emitEvent({ kind: 'splash', x: p.x, z: p.z, text: '划桨推进!', color: '#8ab8c4', playerId: p.id });
+        return;
+      }
+      if (held.itemId === 'sharkBait') {
+        this.sharkBaits.push({
+          id: this.nextBaitId++,
+          x: aimX,
+          z: aimZ,
+          ttl: SURVIVAL_CONFIG.SHARK_BAIT_DURATION,
+        });
+        this.consumeOneFromSlot(p, p.selectedHotbar);
+        this.emitEvent({ kind: 'splash', x: aimX, z: aimZ, text: '投入鲨鱼饵 (60s)', color: '#d48e6a', playerId: p.id });
+        return;
+      }
+      if (held.itemId === 'fishingRodWood' || held.itemId === 'fishingRodMetal') {
+        if (!p.fishing.active) {
+          const bait = countItemInSlots(p.inventory, 'baitRareT3') > 0 ? 'baitRareT3'
+            : countItemInSlots(p.inventory, 'baitRareT2') > 0 ? 'baitRareT2'
+            : countItemInSlots(p.inventory, 'baitRareT1') > 0 ? 'baitRareT1'
+            : countItemInSlots(p.inventory, 'baitAdvanced') > 0 ? 'baitAdvanced'
+            : countItemInSlots(p.inventory, 'baitBasic') > 0 ? 'baitBasic' : null;
+          if (bait) consumeFromSlots(p.inventory, { [bait]: 1 });
+          const speed = held.itemId === 'fishingRodMetal' ? 0.72 : 1.0;
+          p.fishing = {
+            active: true,
+            phase: 'waiting',
+            bobberX: aimX,
+            bobberZ: aimZ,
+            timer: randRange(3.2, 6.2) * speed,
+            biteWindow: 0,
+            baitId: bait,
+          };
+          this.emitEvent({ kind: 'fishCast', x: aimX, z: aimZ, playerId: p.id });
+        } else {
+          this.tryReelFishingRod(p);
+        }
+        return;
+      }
+      if (held.itemId === 'bowWood' || held.itemId === 'bowTitanium') {
+        if (p.diving) {
+          this.emitDenied(p, '水下无法拉弓射箭！');
+          return;
+        }
+        this.tryShootBow(p, aimX, aimZ, held.itemId);
+        return;
+      }
+      if (held.itemId === 'torch') {
+        if (p.diving) {
+          this.emitDenied(p, '水下无法点燃火把！');
+        }
+        return;
+      }
+      if (held.itemId === 'netLauncher') {
+        if (p.diving) {
+          this.emitDenied(p, '水下无法发射网枪！');
+          return;
+        }
+        if (countItemInSlots(p.inventory, 'netCanister') <= 0) {
+          this.emitDenied(p, '缺少网弹！');
+          return;
+        }
+        consumeFromSlots(p.inventory, { netCanister: 1 });
+        const dx = aimX - p.x;
+        const dz = aimZ - p.z;
+        const len = Math.hypot(dx, dz) || 1;
+        this.projectiles.push({
+          id: this.nextProjId++,
+          kind: 'netCanister',
+          ownerId: p.id,
+          x: p.x,
+          y: 1.0,
+          z: p.z,
+          vx: (dx / len) * 16,
+          vy: 2.8,
+          vz: (dz / len) * 16,
+          damage: 0,
+          ttl: 1.6,
+        });
+        this.damageToolInSlot(p, p.selectedHotbar, 1);
+        this.emitEvent({ kind: 'bowShoot', x: p.x, z: p.z, text: '发射网弹!', playerId: p.id });
+        return;
+      }
+      if (held.itemId === 'firework') {
+        if (p.diving) {
+          this.emitDenied(p, '水下无法燃放烟花！');
+          return;
+        }
+        this.consumeOneFromSlot(p, p.selectedHotbar);
+        this.projectiles.push({
+          id: this.nextProjId++,
+          kind: 'firework',
+          ownerId: p.id,
+          x: p.x,
+          y: 1.0,
+          z: p.z,
+          vx: (aimX - p.x) * 0.4,
+          vy: 14,
+          vz: (aimZ - p.z) * 0.4,
+          damage: 0,
+          ttl: 1.4,
+        });
+        this.emitEvent({ kind: 'firework', x: p.x, z: p.z, playerId: p.id });
+        return;
+      }
+      // Toss redBerry to distract Mama Bear on Balboa Island!
+      if (held.itemId === 'redBerry') {
+        const mama = this.enemies.find(
+          (e) =>
+            e.kind === 'mamaBear' &&
+            e.phase !== 'dead' &&
+            Math.hypot(e.x - p.x, e.z - p.z) <= 12
+        );
+        if (mama) {
+          this.consumeOneFromSlot(p, p.selectedHotbar);
+          mama.phase = 'distracted';
+          mama.timer = 16;
+          this.emitEvent({
+            kind: 'pickup',
+            x: mama.x,
+            z: mama.z,
+            text: '向母熊投放红莓 · 母熊进入进食状态 (16s)',
+            color: '#a3d17d',
+            playerId: p.id,
+          });
+          return;
+        }
+      }
+      if (this.getHeldSpearId(p)) {
+        this.trySpearAttack(p, aimX, aimZ);
+        return;
+      }
+      // Underwater hook mining on submerged seabed nodes
+      if (p.diving && this.getHeldHookId(p)) {
+        this.tryDiveHookHarvest(p);
+        return;
+      }
+      if (
+        held.itemId === 'cookedMeat' ||
+        held.itemId === 'rawMeat' ||
+        ITEMS[held.itemId].category === 'dish' ||
+        ITEMS[held.itemId].category === 'drink' ||
+        ITEMS[held.itemId].category === 'food' ||
+        held.itemId === 'cupFresh' ||
+        held.itemId === 'bottleFresh' ||
+        held.itemId === 'canteenFresh'
+      ) {
+        this.eatFromSlot(p, p.selectedHotbar);
+        return;
+      }
+      if (this.getHeldHookId(p) && p.hook.phase === 'reeling') {
+        const dx = p.x - p.hook.x;
+        const dz = p.z - p.hook.z;
+        const d = Math.hypot(dx, dz) || 1;
+        const step = 1.65;
+        p.hook.x += (dx / d) * Math.min(d, step);
+        p.hook.z += (dz / d) * Math.min(d, step);
       }
     }
   }
@@ -396,25 +1257,37 @@ export class RaftSimulation {
     return p.inventory[p.selectedHotbar] ?? null;
   }
 
-  private getHeldHookId(p: InternalPlayer): 'hookPlastic' | 'hookScrap' | null {
-    if (p.buildMode !== 'none') return null;
-    const held = this.getHeldItem(p);
-    if (held && (held.itemId === 'hookPlastic' || held.itemId === 'hookScrap')) {
-      return held.itemId;
+  private getHeldHookId(p: InternalPlayer): 'hookPlastic' | 'hookScrap' | 'hookTitanium' | null {
+    const item = this.getHeldItem(p);
+    if (item && (item.itemId === 'hookPlastic' || item.itemId === 'hookScrap' || item.itemId === 'hookTitanium')) {
+      return item.itemId;
     }
     return null;
   }
 
-  private getHeldSpearId(p: InternalPlayer): 'spearWood' | 'spearMetal' | null {
-    if (p.buildMode !== 'none') return null;
-    const held = this.getHeldItem(p);
-    if (held && (held.itemId === 'spearWood' || held.itemId === 'spearMetal')) {
-      return held.itemId;
+  private getHeldSpearId(p: InternalPlayer): 'spearWood' | 'spearMetal' | 'spearTitanium' | 'machete' | null {
+    const item = this.getHeldItem(p);
+    if (
+      item &&
+      (item.itemId === 'spearWood' ||
+        item.itemId === 'spearMetal' ||
+        item.itemId === 'spearTitanium' ||
+        item.itemId === 'machete')
+    ) {
+      return item.itemId;
     }
     return null;
+  }
+
+  private consumeOneFromSlot(p: InternalPlayer, slotIdx: number): void {
+    const s = p.inventory[slotIdx];
+    if (!s) return;
+    s.qty -= 1;
+    if (s.qty <= 0) p.inventory[slotIdx] = null;
   }
 
   private damageToolInSlot(p: InternalPlayer, slotIdx: number, amount = 1): void {
+    if (DIFFICULTY_CONFIGS[this.difficulty].freeBuild) return;
     const slot = p.inventory[slotIdx];
     if (!slot || slot.durability === undefined) return;
     slot.durability -= amount;
@@ -425,22 +1298,66 @@ export class RaftSimulation {
         kind: 'toolBreak',
         x: p.x,
         z: p.z,
-        text: `${brokenName}碎裂了!`,
-        color: '#e07a6e',
+        text: `${brokenName}碎裂!`,
+        color: '#e06c5c',
         playerId: p.id,
       });
     }
   }
 
+  private tryEquipFromSlot(p: InternalPlayer, slotIndex: number): void {
+    const item = p.inventory[slotIndex];
+    if (!item) return;
+    const eqSlot = ITEMS[item.itemId].equipSlot;
+    if (!eqSlot) return;
+    const prev = p.equipment[eqSlot];
+    p.equipment[eqSlot] = item;
+    p.inventory[slotIndex] = prev;
+    // Grow/adjust backpack slots safely
+    const maxSlots = getPlayerMaxSlots(p.equipment);
+    while (p.inventory.length < maxSlots) p.inventory.push(null);
+    p.maxOxygen = getPlayerMaxOxygen(p.equipment);
+  }
+
+  private tryUnequip(p: InternalPlayer, eqSlot: EquipSlot): void {
+    const cur = p.equipment[eqSlot];
+    if (!cur) return;
+    // Check if unequipping a backpack would overflow occupied extra slots
+    const simulatedEq = { ...p.equipment, [eqSlot]: null };
+    const nextMax = getPlayerMaxSlots(simulatedEq);
+    // Count free slots inside [0..nextMax-1]
+    const extraItems: number[] = [];
+    for (let i = nextMax; i < p.inventory.length; i++) {
+      if (p.inventory[i] !== null) extraItems.push(i);
+    }
+    const freeBaseSlots: number[] = [];
+    for (let i = 0; i < nextMax; i++) {
+      if (p.inventory[i] === null) freeBaseSlots.push(i);
+    }
+    if (freeBaseSlots.length < extraItems.length + 1) {
+      this.emitDenied(p, '背包已满，请先清空扩展格再卸下装备');
+      return;
+    }
+    // Relocate any items in extra slots back into base slots
+    for (const srcIdx of extraItems) {
+      const dstIdx = freeBaseSlots.shift()!;
+      p.inventory[dstIdx] = p.inventory[srcIdx];
+      p.inventory[srcIdx] = null;
+    }
+    const putIdx = freeBaseSlots.shift()!;
+    p.inventory[putIdx] = cur;
+    p.equipment[eqSlot] = null;
+    p.inventory.length = nextMax;
+    p.maxOxygen = getPlayerMaxOxygen(p.equipment);
+  }
+
   private emitInvFull(p: InternalPlayer): void {
-    if (p.invFullWarnCd > 0) return;
-    p.invFullWarnCd = 1.6;
     this.emitEvent({
       kind: 'invFull',
       x: p.x,
       z: p.z,
       text: '背包已满!',
-      color: '#e6786a',
+      color: '#e0895c',
       playerId: p.id,
     });
   }
@@ -450,303 +1367,106 @@ export class RaftSimulation {
     if (ref.kind === 'player') return p.inventory;
     if (ref.kind === 'chest' && ref.tileKey) {
       const tile = this.tiles.get(ref.tileKey);
-      if (!tile || tile.station !== 'storageSmall') return null;
-      return tile.chestSlots;
+      if (
+        tile &&
+        (tile.station === 'storageSmall' ||
+          tile.station === 'storageMedium' ||
+          tile.station === 'locker')
+      ) {
+        return tile.chestSlots;
+      }
     }
     return null;
   }
 
-  private hasStation(kind: StationKind): boolean {
-    for (const tile of this.tiles.values()) {
-      if (tile.station === kind) return true;
-    }
-    return false;
-  }
-
-  handleAction(id: string, msg: ClientActionMessage): void {
-    const p = this.players.get(id);
-    if (!p || this.phase !== 'playing') return;
-
-    // Allow closing chest even if downed
-    if (msg.action === 'closeChest') {
-      p.openChestKey = null;
-      return;
-    }
-    if (p.downed) return;
-
-    if (typeof msg.aimX === 'number' && typeof msg.aimZ === 'number') {
-      const dx = msg.aimX - p.x;
-      const dz = msg.aimZ - p.z;
-      if (dx * dx + dz * dz > 0.01) {
-        p.aimAngle = Math.atan2(dz, dx);
-        if (Math.abs(dx) > 0.1) p.facingX = dx >= 0 ? 1 : -1;
-      }
-    }
-
-    switch (msg.action) {
-      case 'selectHotbar': {
-        if (typeof msg.slotIndex === 'number') {
-          const idx = Math.max(0, Math.min(CONTAINER_CONFIG.HOTBAR_SLOTS - 1, msg.slotIndex));
-          p.selectedHotbar = idx;
-          p.buildMode = 'none';
-          if (p.hook.phase === 'charging') {
-            p.hook.phase = 'idle';
-            p.hook.charge = 0;
-          }
-        }
-        return;
-      }
-      case 'setBuildMode': {
-        p.buildMode = msg.buildMode ?? 'none';
-        if (p.buildMode !== 'none' && p.hook.phase === 'charging') {
-          p.hook.phase = 'idle';
-          p.hook.charge = 0;
-        }
-        return;
-      }
-      case 'openChest': {
-        if (msg.chestKey) {
-          const tile = this.tiles.get(msg.chestKey);
-          if (tile && tile.station === 'storageSmall') {
-            const wc = tileToWorld(tile.gx, tile.gz);
-            if (Math.hypot(wc.x - p.x, wc.z - p.z) <= 3.2) {
-              p.openChestKey = msg.chestKey;
-              this.emitEvent({ kind: 'chestOpen', x: wc.x, z: wc.z, playerId: p.id });
-            }
-          }
-        }
-        return;
-      }
-      case 'invMove': {
-        this.atomicInvMove(p, msg.from, msg.fromIndex, msg.to, msg.toIndex);
-        return;
-      }
-      case 'invSplit': {
-        this.atomicInvSplit(p, msg.from, msg.fromIndex);
-        return;
-      }
-      case 'invQuickTransfer': {
-        this.atomicInvQuickTransfer(p, msg.from, msg.fromIndex);
-        return;
-      }
-      case 'cancelHook': {
-        if (p.hook.phase === 'charging') {
-          p.hook.phase = 'idle';
-          p.hook.charge = 0;
-        } else if (p.hook.phase === 'flying') {
-          p.hook.phase = 'reeling';
-          p.fastReel = true;
-        } else if (p.hook.phase === 'reeling') {
-          p.fastReel = true;
-        }
-        return;
-      }
-      case 'craft': {
-        if (msg.recipeId) {
-          this.tryCraft(p, msg.recipeId as CraftRecipeId);
-        }
-        return;
-      }
-      case 'research': {
-        if (msg.researchItem) {
-          this.tryResearch(p, msg.researchItem);
-        }
-        return;
-      }
-      case 'selectSmelterRecipe': {
-        if (typeof msg.gx === 'number' && typeof msg.gz === 'number' && msg.recipeId) {
-          const tile = this.tiles.get(tileKey(msg.gx, msg.gz));
-          if (tile && tile.station === 'smelter' && tile.stationState === 'idle') {
-            const rid = msg.recipeId as SmelterRecipeId;
-            if (rid in SMELTER_RECIPES) {
-              tile.stationRecipe = rid;
-              this.tryStartSmelter(p, tile, rid);
-            }
-          }
-        }
-        return;
-      }
-      case 'eatFood': {
-        this.tryEatHeldOrAnyFood(p);
-        return;
-      }
-      case 'interact': {
-        this.tryInteract(p);
-        return;
-      }
-      case 'build': {
-        if (typeof msg.gx === 'number' && typeof msg.gz === 'number') {
-          const mode: BuildMode = msg.buildMode ?? p.buildMode;
-          if (mode === 'demolish') {
-            this.tryDemolish(p, msg.gx, msg.gz);
-          } else {
-            this.tryBuildOrRepair(p, msg.gx, msg.gz, mode);
-          }
-        }
-        return;
-      }
-      case 'demolish': {
-        if (typeof msg.gx === 'number' && typeof msg.gz === 'number') {
-          this.tryDemolish(p, msg.gx, msg.gz);
-        }
-        return;
-      }
-      case 'primary': {
-        if (p.buildMode !== 'none' && typeof msg.gx === 'number' && typeof msg.gz === 'number') {
-          if (p.buildMode === 'demolish') {
-            this.tryDemolish(p, msg.gx, msg.gz);
-          } else {
-            this.tryBuildOrRepair(p, msg.gx, msg.gz, p.buildMode);
-          }
-          return;
-        }
-        const held = this.getHeldItem(p);
-        if (held && (held.itemId === 'spearWood' || held.itemId === 'spearMetal')) {
-          this.trySpearAttack(p, held.itemId, p.selectedHotbar);
-        } else if (held && (held.itemId === 'cookedMeat' || held.itemId === 'rawMeat')) {
-          this.eatFromSlot(p, p.selectedHotbar);
-        } else if (p.hook.phase === 'reeling') {
-          p.fastReel = true;
-        }
-        return;
-      }
-    }
-  }
-
-  /** Atomic server-side slot move / merge / swap (prevents duping & item loss). */
   private atomicInvMove(
     p: InternalPlayer,
-    fromRef?: ContainerRef,
-    fromIdx?: number,
-    toRef?: ContainerRef,
-    toIdx?: number
+    fromRef: ContainerRef,
+    fromIndex: number,
+    toRef: ContainerRef,
+    toIndex: number
   ): void {
-    if (typeof fromIdx !== 'number' || typeof toIdx !== 'number') return;
-    const fromArr = this.resolveContainer(p, fromRef);
-    const toArr = this.resolveContainer(p, toRef);
-    if (!fromArr || !toArr) return;
-    if (fromIdx < 0 || fromIdx >= fromArr.length || toIdx < 0 || toIdx >= toArr.length) return;
-    if (fromArr === toArr && fromIdx === toIdx) return;
+    const fromSlots = this.resolveContainer(p, fromRef);
+    const toSlots = this.resolveContainer(p, toRef);
+    if (!fromSlots || !toSlots) return;
+    if (fromIndex < 0 || fromIndex >= fromSlots.length || toIndex < 0 || toIndex >= toSlots.length) return;
+    if (fromSlots === toSlots && fromIndex === toIndex) return;
 
-    const src = fromArr[fromIdx];
+    const src = fromSlots[fromIndex];
     if (!src) return;
-    const dst = toArr[toIdx];
+    const dst = toSlots[toIndex];
+    const def = ITEMS[src.itemId];
 
     if (!dst) {
-      toArr[toIdx] = src;
-      fromArr[fromIdx] = null;
+      toSlots[toIndex] = src;
+      fromSlots[fromIndex] = null;
       return;
     }
-
-    const def = ITEMS[src.itemId];
-    if (dst.itemId === src.itemId && def.maxStack > 1 && dst.qty < def.maxStack) {
-      const moveQty = Math.min(src.qty, def.maxStack - dst.qty);
-      dst.qty += moveQty;
-      src.qty -= moveQty;
-      if (src.qty <= 0) fromArr[fromIdx] = null;
-      return;
-    }
-
-    // Swap slots atomically
-    toArr[toIdx] = src;
-    fromArr[fromIdx] = dst;
-  }
-
-  /** Atomic right-click stack split into first empty slot of same container. */
-  private atomicInvSplit(
-    p: InternalPlayer,
-    fromRef?: ContainerRef,
-    fromIdx?: number
-  ): void {
-    if (typeof fromIdx !== 'number') return;
-    const arr = this.resolveContainer(p, fromRef);
-    if (!arr || fromIdx < 0 || fromIdx >= arr.length) return;
-    const src = arr[fromIdx];
-    if (!src || src.qty < 2 || ITEMS[src.itemId].maxStack <= 1) return;
-
-    const emptyIdx = arr.findIndex((s) => s === null);
-    if (emptyIdx === -1) {
-      this.emitInvFull(p);
-      return;
-    }
-    const splitQty = Math.ceil(src.qty / 2);
-    src.qty -= splitQty;
-    arr[emptyIdx] = { itemId: src.itemId, qty: splitQty };
-  }
-
-  /** Atomic quick transfer: if chest open, player <-> chest; otherwise hotbar <-> backpack. */
-  private atomicInvQuickTransfer(
-    p: InternalPlayer,
-    fromRef?: ContainerRef,
-    fromIdx?: number
-  ): void {
-    if (typeof fromIdx !== 'number' || !fromRef) return;
-    const srcArr = this.resolveContainer(p, fromRef);
-    if (!srcArr || fromIdx < 0 || fromIdx >= srcArr.length) return;
-    const src = srcArr[fromIdx];
-    if (!src) return;
-
-    if (fromRef.kind === 'player' && p.openChestKey) {
-      const chestTile = this.tiles.get(p.openChestKey);
-      if (chestTile && chestTile.station === 'storageSmall') {
-        const moved = this.transferSlotToContainer(src, chestTile.chestSlots);
-        if (moved >= src.qty) srcArr[fromIdx] = null;
-        else src.qty -= moved;
-        if (moved === 0) {
-          this.emitEvent({
-            kind: 'invFull',
-            x: p.x,
-            z: p.z,
-            text: '储物箱已满!',
-            color: '#e6786a',
-            playerId: p.id,
-          });
-        }
+    if (dst.itemId === src.itemId && def.maxStack > 1) {
+      const space = def.maxStack - dst.qty;
+      if (space > 0) {
+        const move = Math.min(space, src.qty);
+        dst.qty += move;
+        src.qty -= move;
+        if (src.qty <= 0) fromSlots[fromIndex] = null;
         return;
       }
     }
-
-    if (fromRef.kind === 'chest') {
-      const moved = this.transferSlotToContainer(src, p.inventory);
-      if (moved >= src.qty) srcArr[fromIdx] = null;
-      else src.qty -= moved;
-      if (moved === 0) this.emitInvFull(p);
-      return;
-    }
-
-    // No chest open: swap between hotbar (0..9) and backpack (10..29)
-    const targetStart = fromIdx < CONTAINER_CONFIG.HOTBAR_SLOTS ? CONTAINER_CONFIG.HOTBAR_SLOTS : 0;
-    const targetEnd =
-      fromIdx < CONTAINER_CONFIG.HOTBAR_SLOTS
-        ? CONTAINER_CONFIG.PLAYER_TOTAL_SLOTS
-        : CONTAINER_CONFIG.HOTBAR_SLOTS;
-    const def = ITEMS[src.itemId];
-    let remain = src.qty;
-
-    if (def.maxStack > 1) {
-      for (let i = targetStart; i < targetEnd && remain > 0; i++) {
-        const d = p.inventory[i];
-        if (d && d.itemId === src.itemId && d.qty < def.maxStack) {
-          const take = Math.min(remain, def.maxStack - d.qty);
-          d.qty += take;
-          remain -= take;
-        }
-      }
-    }
-    for (let i = targetStart; i < targetEnd && remain > 0; i++) {
-      if (p.inventory[i] === null) {
-        p.inventory[i] =
-          def.maxDurability !== undefined
-            ? { ...src, qty: 1 }
-            : { itemId: src.itemId, qty: Math.min(remain, def.maxStack) };
-        remain -= p.inventory[i]!.qty;
-      }
-    }
-    if (remain <= 0) srcArr[fromIdx] = null;
-    else src.qty = remain;
+    toSlots[toIndex] = src;
+    fromSlots[fromIndex] = dst;
   }
 
-  private transferSlotToContainer(src: ContainerSlot & NonNullable<ContainerSlot>, dst: ContainerSlot[]): number {
+  private atomicInvSplit(p: InternalPlayer, fromRef: ContainerRef, fromIndex: number): void {
+    const slots = this.resolveContainer(p, fromRef);
+    if (!slots || fromIndex < 0 || fromIndex >= slots.length) return;
+    const src = slots[fromIndex];
+    if (!src || src.qty < 2) return;
+    const emptyIdx = slots.findIndex((s) => s === null);
+    if (emptyIdx === -1) return;
+    const half = Math.floor(src.qty / 2);
+    src.qty -= half;
+    slots[emptyIdx] = { itemId: src.itemId, qty: half };
+  }
+
+  private atomicInvQuickTransfer(p: InternalPlayer, fromRef: ContainerRef, fromIndex: number): void {
+    const fromSlots = this.resolveContainer(p, fromRef);
+    if (!fromSlots || fromIndex < 0 || fromIndex >= fromSlots.length) return;
+    const src = fromSlots[fromIndex];
+    if (!src) return;
+    const chestTile = p.openChestKey ? this.tiles.get(p.openChestKey) : null;
+    if (fromRef.kind === 'player' && chestTile && chestTile.chestSlots.length > 0) {
+      const moved = this.transferSlotToContainer(src, chestTile.chestSlots);
+      if (moved > 0) {
+        src.qty -= moved;
+        if (src.qty <= 0) fromSlots[fromIndex] = null;
+      }
+      return;
+    }
+    if (fromRef.kind === 'chest') {
+      const moved = this.transferSlotToContainer(src, p.inventory);
+      if (moved > 0) {
+        src.qty -= moved;
+        if (src.qty <= 0) fromSlots[fromIndex] = null;
+      }
+      return;
+    }
+    // Hotbar <-> Backpack swap
+    const targetStart = fromIndex < CONTAINER_CONFIG.HOTBAR_SLOTS ? CONTAINER_CONFIG.HOTBAR_SLOTS : 0;
+    const targetEnd =
+      fromIndex < CONTAINER_CONFIG.HOTBAR_SLOTS ? p.inventory.length : CONTAINER_CONFIG.HOTBAR_SLOTS;
+    for (let i = targetStart; i < targetEnd; i++) {
+      if (p.inventory[i] === null) {
+        p.inventory[i] = src;
+        p.inventory[fromIndex] = null;
+        return;
+      }
+    }
+  }
+
+  private transferSlotToContainer(
+    src: NonNullable<ContainerSlot>,
+    dst: ContainerSlot[]
+  ): number {
     const def = ITEMS[src.itemId];
     let remain = src.qty;
     if (def.maxStack > 1) {
@@ -761,237 +1481,259 @@ export class RaftSimulation {
     }
     for (let i = 0; i < dst.length && remain > 0; i++) {
       if (dst[i] !== null) continue;
-      if (def.maxDurability !== undefined) {
-        dst[i] = { ...src, qty: 1 };
-        remain -= 1;
-      } else {
-        const take = Math.min(remain, def.maxStack);
-        dst[i] = { itemId: src.itemId, qty: take };
-        remain -= take;
-      }
+      const take = Math.min(remain, def.maxStack);
+      dst[i] = def.maxDurability !== undefined ? { ...src, qty: 1 } : { itemId: src.itemId, qty: take };
+      remain -= take;
     }
     return src.qty - remain;
   }
 
   private eatFromSlot(p: InternalPlayer, slotIdx: number): void {
-    const slot = p.inventory[slotIdx];
-    if (!slot) return;
-    if (slot.itemId === 'cookedMeat') {
-      if (p.hunger >= SURVIVAL_CONFIG.PLAYER_MAX_HUNGER) return;
-      slot.qty -= 1;
-      if (slot.qty <= 0) p.inventory[slotIdx] = null;
-      p.hunger = Math.min(
-        SURVIVAL_CONFIG.PLAYER_MAX_HUNGER,
-        p.hunger + SURVIVAL_CONFIG.COOKED_MEAT_HUNGER
-      );
-      p.hp = Math.min(SURVIVAL_CONFIG.PLAYER_MAX_HP, p.hp + SURVIVAL_CONFIG.COOKED_MEAT_HP);
-      p.eatFlash = 0.6;
+    const s = p.inventory[slotIdx];
+    if (!s) return;
+    const id = s.itemId;
+    if (id === 'cupFresh' || id === 'bottleFresh' || id === 'canteenFresh' || id === 'bucketMilk') {
+      applyConsumableEffect(p, id);
+      p.drinkFlash = 0.55;
+      if (s.durability !== undefined && s.durability > 1) {
+        s.durability -= 1;
+      } else {
+        const empty = getEmptiedContainer(id);
+        p.inventory[slotIdx] = empty ? { itemId: empty, qty: 1 } : null;
+      }
       this.emitEvent({
-        kind: 'eat',
+        kind: 'drink',
         x: p.x,
         z: p.z,
-        text: `+${SURVIVAL_CONFIG.COOKED_MEAT_HUNGER} 饱食`,
-        color: '#e6b15c',
+        text: `饮用${ITEMS[id].name}`,
+        color: '#8bc9d9',
         playerId: p.id,
       });
-    } else if (slot.itemId === 'rawMeat') {
-      if (p.hunger >= SURVIVAL_CONFIG.PLAYER_MAX_HUNGER) return;
-      slot.qty -= 1;
-      if (slot.qty <= 0) p.inventory[slotIdx] = null;
-      p.hunger = Math.min(
-        SURVIVAL_CONFIG.PLAYER_MAX_HUNGER,
-        p.hunger + SURVIVAL_CONFIG.RAW_FOOD_HUNGER
-      );
-      p.eatFlash = 0.45;
-      this.emitEvent({
-        kind: 'eat',
-        x: p.x,
-        z: p.z,
-        text: `+${SURVIVAL_CONFIG.RAW_FOOD_HUNGER} 饱食`,
-        color: '#c9786b',
-        playerId: p.id,
-      });
+      return;
     }
+
+    const def = ITEMS[id];
+    if (!def.hunger && !def.thirst && !def.hp && !def.bonusHunger && !def.bonusThirst) return;
+    applyConsumableEffect(p, id);
+    p.eatFlash = 0.55;
+    s.qty -= 1;
+    if (s.qty <= 0) p.inventory[slotIdx] = null;
+    this.emitEvent({
+      kind: 'eat',
+      x: p.x,
+      z: p.z,
+      text: `${ITEMS[id].name}${def.bonusHunger ? ' ★黄金饱食' : def.bonusThirst ? ' ★黄金水分' : ''}`,
+      color: def.bonusHunger || def.bonusThirst ? '#f0cf6e' : '#e0b86c',
+      playerId: p.id,
+    });
   }
 
   private tryEatHeldOrAnyFood(p: InternalPlayer): void {
-    const held = p.inventory[p.selectedHotbar];
-    if (held && (held.itemId === 'cookedMeat' || held.itemId === 'rawMeat')) {
+    const held = this.getHeldItem(p);
+    if (held && (ITEMS[held.itemId].category === 'food' || ITEMS[held.itemId].category === 'dish')) {
       this.eatFromSlot(p, p.selectedHotbar);
       return;
     }
-    const cookedIdx = p.inventory.findIndex((s) => s?.itemId === 'cookedMeat');
-    if (cookedIdx >= 0) {
-      this.eatFromSlot(p, cookedIdx);
-      return;
-    }
-    const rawIdx = p.inventory.findIndex((s) => s?.itemId === 'rawMeat');
-    if (rawIdx >= 0) {
-      this.eatFromSlot(p, rawIdx);
+    const order: ItemId[] = [
+      'headBroth',
+      'sharkDinner',
+      'coconutChicken',
+      'salmonSalad',
+      'vegetableSoup',
+      'cookedMeat',
+      'cookedFish',
+      'cookedDrumstick',
+      'watermelon',
+      'pineapple',
+      'mango',
+      'banana',
+      'strawberry',
+      'rawMeat',
+    ];
+    for (const id of order) {
+      const idx = p.inventory.findIndex((s) => s && s.itemId === id);
+      if (idx !== -1) {
+        this.eatFromSlot(p, idx);
+        return;
+      }
     }
   }
 
+  private tryShootBow(
+    p: InternalPlayer,
+    aimX: number,
+    aimZ: number,
+    bowId: 'bowWood' | 'bowTitanium'
+  ): void {
+    const ammoOrder: Array<'arrowTitanium' | 'arrowMetal' | 'arrowStone'> = [
+      'arrowTitanium',
+      'arrowMetal',
+      'arrowStone',
+    ];
+    const arrowId = ammoOrder.find((a) => countItemInSlots(p.inventory, a) > 0);
+    if (!arrowId) {
+      this.emitDenied(p, '缺少箭矢！');
+      return;
+    }
+    consumeFromSlots(p.inventory, { [arrowId]: 1 });
+    const stat = BOW_STATS[bowId];
+    const dx = aimX - p.x;
+    const dz = aimZ - p.z;
+    const len = Math.hypot(dx, dz) || 1;
+    this.projectiles.push({
+      id: this.nextProjId++,
+      kind: arrowId,
+      ownerId: p.id,
+      x: p.x,
+      y: 1.0,
+      z: p.z,
+      vx: (dx / len) * stat.speed,
+      vy: 3.4,
+      vz: (dz / len) * stat.speed,
+      damage: Math.round(ARROW_DAMAGE[arrowId] * stat.damageMult),
+      ttl: 1.8,
+    });
+    this.damageToolInSlot(p, p.selectedHotbar, 1);
+    this.emitEvent({ kind: 'bowShoot', x: p.x, z: p.z, playerId: p.id });
+  }
+
+  private tryReelFishingRod(p: InternalPlayer): void {
+    if (!p.fishing.active) return;
+    if (p.fishing.phase === 'bite') {
+      const bait = p.fishing.baitId;
+      let catchItem: ItemId = 'rawPomfret';
+      if (bait === 'baitRareT3') catchItem = Math.random() < 0.7 ? 'rareFishT3' : 'rawCatfish';
+      else if (bait === 'baitRareT2') catchItem = Math.random() < 0.7 ? 'rareFishT2' : 'rawSalmon';
+      else if (bait === 'baitRareT1') catchItem = Math.random() < 0.75 ? 'rareFishT1' : 'rawMackerel';
+      else {
+        const pool: ItemId[] = ['rawPomfret', 'rawTilapia', 'rawMackerel', 'rawSalmon', 'rawCatfish', 'rawFish'];
+        catchItem = pool[Math.floor(Math.random() * pool.length)];
+      }
+      insertIntoSlots(p.inventory, catchItem, 1);
+      p.caughtCount += 1;
+      this.totalCaught += 1;
+      this.damageToolInSlot(p, p.selectedHotbar, 1);
+      this.emitEvent({
+        kind: 'fishCatch',
+        x: p.x,
+        z: p.z,
+        text: `钓获 ${ITEMS[catchItem].name}!`,
+        color: '#8fd4c4',
+        playerId: p.id,
+      });
+    }
+    p.fishing.active = false;
+    p.fishing.phase = 'none';
+  }
+
+  private hasStation(kind: StationKind): boolean {
+    for (const t of this.tiles.values()) {
+      if (t.station === kind) return true;
+    }
+    return false;
+  }
+
   private tryResearch(p: InternalPlayer, item: ResearchMaterial): void {
-    if (!this.hasStation('researchTable')) {
-      this.emitEvent({
-        kind: 'research',
-        x: p.x,
-        z: p.z,
-        text: '请先建造研究台!',
-        color: '#d96f62',
-        playerId: p.id,
-      });
-      return;
-    }
     if (this.researched.has(item)) return;
-    if (!consumeFromSlots(p.inventory, { [item]: 1 })) {
-      this.emitEvent({
-        kind: 'research',
-        x: p.x,
-        z: p.z,
-        text: `缺少 ${ITEMS[item].name}`,
-        color: '#d99364',
-        playerId: p.id,
-      });
+    if (!DIFFICULTY_CONFIGS[this.difficulty].freeBuild && !this.hasStation('researchTable')) {
+      this.emitDenied(p, '请先建造研究台');
       return;
     }
+    if (countItemInSlots(p.inventory, item) < 1) {
+      this.emitDenied(p, `需要 ${ITEMS[item].name} x1`);
+      return;
+    }
+    consumeFromSlots(p.inventory, { [item]: 1 });
     this.researched.add(item);
     this.emitEvent({
       kind: 'research',
       x: p.x,
       z: p.z,
-      text: `已研究: ${ITEMS[item].name}!`,
-      color: '#e6c56d',
+      text: `已研究: ${ITEMS[item].name}`,
+      color: '#a3d17d',
       playerId: p.id,
     });
   }
 
   private emitDenied(p: InternalPlayer, text: string, x = p.x, z = p.z): void {
+    if (this.time - p.lastDeniedAt < 0.16) return;
+    p.lastDeniedAt = this.time;
     this.emitEvent({
       kind: 'actionDenied',
       x,
       z,
       text,
-      color: '#e8796b',
+      color: '#e07a68',
       playerId: p.id,
     });
   }
 
-  private tryCraft(p: InternalPlayer, recipeId: CraftRecipeId): void {
-    const recipe = CRAFT_RECIPES.find((r) => r.id === recipeId);
-    if (!recipe) return;
-    if (!isBlueprintUnlocked(recipe.blueprint, this.researched)) {
-      this.emitDenied(p, '蓝图尚未解锁，请先在研究台研究!');
+  private tryCraft(p: InternalPlayer, recipeId: string): void {
+    const rec = CRAFT_RECIPES.find((r) => r.id === recipeId);
+    if (!rec) return;
+    const isCreative = DIFFICULTY_CONFIGS[this.difficulty].freeBuild;
+    if (
+      !isCreative &&
+      !isBlueprintUnlocked(rec.blueprint, this.researched, this.unlockedBlueprints)
+    ) {
+      this.emitDenied(p, `蓝图未解锁: ${rec.name}`);
       return;
     }
-    const deficits = computeCostDeficits(p.inventory, recipe.cost);
-    if (deficits.length > 0) {
-      this.emitDenied(p, `无法制作 ${recipe.name} · 缺 ${formatDeficitsShort(deficits)}`);
+    if (!isCreative && !canAffordSlots(p.inventory, rec.cost)) {
+      const deficits = computeCostDeficits(p.inventory, rec.cost);
+      this.emitDenied(p, `材料不足，还缺 ${formatDeficitsShort(deficits)}`);
       return;
     }
-
-    // Check output space BEFORE consuming ingredients (prevents losing crafted items!)
-    const temp: ContainerSlot[] = p.inventory.map((s) => (s ? { ...s } : null));
-    consumeFromSlots(temp, recipe.cost);
-    if (!canFitInSlots(temp, recipe.outputItem, recipe.outputQty)) {
-      this.emitInvFull(p);
+    if (!canFitInSlots(p.inventory, rec.outputItem, rec.outputQty)) {
+      this.emitDenied(p, '背包已满，请先腾出空位');
       return;
     }
-
-    consumeFromSlots(p.inventory, recipe.cost);
-    insertIntoSlots(p.inventory, recipe.outputItem, recipe.outputQty);
+    if (!isCreative) consumeFromSlots(p.inventory, rec.cost);
+    insertIntoSlots(p.inventory, rec.outputItem, rec.outputQty);
     this.emitEvent({
       kind: 'craft',
       x: p.x,
       z: p.z,
-      text: `合成 ${recipe.name}`,
-      color: '#e6c56d',
+      text: `制作 ${rec.name}`,
+      color: '#d4be8a',
       playerId: p.id,
     });
-  }
-
-  startGame(): void {
-    if (this.phase === 'lobby' || this.phase === 'gameover') {
-      this.resetWorld('playing');
-    }
-  }
-
-  restartGame(): void {
-    this.resetWorld('playing');
-  }
-
-  step(dt: number): void {
-    this.time += dt;
-    this.tick++;
-
-    if (this.phase === 'playing') {
-      this.elapsed += dt;
-      this.stats.elapsed = this.elapsed;
-    }
-
-    this.updateDebris(dt);
-
-    if (this.phase === 'playing') {
-      this.updateStations(dt);
-      this.updatePlayers(dt);
-      this.updateShark(dt);
-      this.checkGameOver();
-    } else if (this.phase === 'lobby') {
-      this.updateSharkLobby(dt);
-      for (const p of this.players.values()) {
-        p.hook.x = p.x;
-        p.hook.z = p.z;
-      }
-    }
-
-    for (const tile of this.tiles.values()) {
-      if (tile.hitFlash > 0) tile.hitFlash = Math.max(0, tile.hitFlash - dt);
-      if (tile.shakeTimer > 0) tile.shakeTimer = Math.max(0, tile.shakeTimer - dt);
-    }
-
-    this.events = this.eventsBuffer;
-    this.eventsBuffer = [];
   }
 
   private emitEvent(ev: Omit<GameEvent, 'id'>): void {
     this.eventsBuffer.push({ ...ev, id: this.nextEventId++ });
   }
 
-  private getTileAtWorld(x: number, z: number): TileState | undefined {
+  private getTileAtWorld(x: number, z: number, floor: FloorLevel = 0): TileState | undefined {
     const { gx, gz } = worldToTile(x, z);
-    return this.tiles.get(tileKey(gx, gz));
-  }
-
-  private isAdjacentToRaft(gx: number, gz: number): boolean {
-    return (
-      this.tiles.has(tileKey(gx + 1, gz)) ||
-      this.tiles.has(tileKey(gx - 1, gz)) ||
-      this.tiles.has(tileKey(gx, gz + 1)) ||
-      this.tiles.has(tileKey(gx, gz - 1))
-    );
+    return this.tiles.get(tileKey(gx, gz, floor));
   }
 
   private getRaftOuterRadius(): number {
-    let maxR = 2.0;
-    for (const tile of this.tiles.values()) {
-      const wc = tileToWorld(tile.gx, tile.gz);
-      const r = Math.hypot(wc.x, wc.z) + TILE_SIZE * 0.65;
-      if (r > maxR) maxR = r;
+    let maxR = 2.5;
+    for (const t of this.tiles.values()) {
+      const wc = tileToWorld(t.gx, t.gz);
+      const d = Math.hypot(wc.x, wc.z) + TILE_SIZE * 0.72;
+      if (d > maxR) maxR = d;
     }
     return maxR;
   }
 
   private getExposedEdgeTiles(): TileState[] {
-    const exposed: TileState[] = [];
-    for (const tile of this.tiles.values()) {
-      const neighbors =
-        (this.tiles.has(tileKey(tile.gx + 1, tile.gz)) ? 1 : 0) +
-        (this.tiles.has(tileKey(tile.gx - 1, tile.gz)) ? 1 : 0) +
-        (this.tiles.has(tileKey(tile.gx, tile.gz + 1)) ? 1 : 0) +
-        (this.tiles.has(tileKey(tile.gx, tile.gz - 1)) ? 1 : 0);
-      if (neighbors < 4) exposed.push(tile);
+    const out: TileState[] = [];
+    const dirs: ReadonlyArray<[number, number]> = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ];
+    for (const t of this.tiles.values()) {
+      if (t.floor !== 0 || isTileSharkProof(t)) continue;
+      if (dirs.some(([dx, dz]) => !this.tiles.has(tileKey(t.gx + dx, t.gz + dz, 0)))) {
+        out.push(t);
+      }
     }
-    return exposed.length > 0 ? exposed : Array.from(this.tiles.values());
+    return out;
   }
 
   private rollDebrisKind(): ResourceKind {
@@ -1003,119 +1745,98 @@ export class RaftSimulation {
     return 'barrel';
   }
 
+  private getDryIslandUnder(x: number, z: number): IslandEntity | null {
+    return getDryIslandAtLocal(x, z, this.nav, this.islands)?.island ?? null;
+  }
+
+  private isBlockingStationAt(gx: number, gz: number, floor: FloorLevel): boolean {
+    const t = this.tiles.get(tileKey(gx, gz, floor));
+    if (!t || !t.station) return false;
+    if (t.station === 'wallWood' || t.station === 'wallWindow' || t.station === 'fence') {
+      return true;
+    }
+    if (t.station === 'wallDoor' && !t.stationToggle) {
+      return true;
+    }
+    return false;
+  }
+
+  private isPositionBlockedByWall(x: number, z: number, floor: FloorLevel, curGx: number, curGz: number): boolean {
+    const r = PLAYER_RADIUS * 0.72;
+    const sampleOffsets: ReadonlyArray<[number, number]> = [
+      [0, 0],
+      [r, 0],
+      [-r, 0],
+      [0, r],
+      [0, -r],
+    ];
+    for (const [ox, oz] of sampleOffsets) {
+      const { gx, gz } = worldToTile(x + ox, z + oz);
+      // Allow moving out if player somehow started inside a wall tile
+      if (gx === curGx && gz === curGz) continue;
+      if (this.isBlockingStationAt(gx, gz, floor)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Compute debris relative drift velocity in raft-local space from world wind/current
+   * minus the raft's own velocity vector, rotated by -raftHeading.
+   * When anchored (raftVx=0, raftVz=0), debris still drifts with ocean current/wind!
+   */
+  private computeDebrisFlowLocal(): { fx: number; fz: number } {
+    const currentSpeed = Math.max(0.95, this.nav.windSpeed * 0.82);
+    const curWx = Math.cos(this.nav.windAngle) * currentSpeed;
+    const curWz = Math.sin(this.nav.windAngle) * currentSpeed;
+    let relWx = curWx - this.nav.raftVx;
+    let relWz = curWz - this.nav.raftVz;
+    // Ensure gentle relative flow when drifting passively at exact current speed
+    if (Math.hypot(relWx, relWz) < 0.55) {
+      relWx += Math.cos(this.nav.windAngle) * 0.75;
+      relWz += Math.sin(this.nav.windAngle) * 0.75;
+    }
+    const cosH = Math.cos(-this.nav.raftHeading);
+    const sinH = Math.sin(-this.nav.raftHeading);
+    return {
+      fx: relWx * cosH - relWz * sinH,
+      fz: relWx * sinH + relWz * cosH,
+    };
+  }
+
   private spawnDebrisAt(kind: ResourceKind, x: number, z: number): DebrisItem {
+    const flow = this.computeDebrisFlowLocal();
+    const jitter = randRange(0.88, 1.15);
     const item: DebrisItem = {
       id: this.nextDebrisId++,
       kind,
       x,
       z,
-      vx: (Math.random() - 0.5) * 0.1,
-      vz: randRange(ECONOMY_CONFIG.DRIFT_SPEED_MIN, ECONOMY_CONFIG.DRIFT_SPEED_MAX),
-      rot: (Math.random() - 0.5) * 0.6,
-      swayPhase: Math.random() * Math.PI * 2,
-      scale: kind === 'barrel' ? 1.15 : kind === 'sharkMeat' ? 1.05 : 0.94 + Math.random() * 0.14,
+      vx: flow.fx * jitter + randRange(-0.12, 0.12),
+      vz: flow.fz * jitter + randRange(-0.12, 0.12),
+      rot: randRange(0, Math.PI * 2),
+      swayPhase: randRange(0, Math.PI * 2),
+      scale: kind === 'barrel' ? 1.05 : randRange(0.92, 1.08),
       hookedBy: null,
-      spawnBounce: 1,
+      spawnBounce: 0.45,
     };
     this.debris.push(item);
     return item;
   }
 
-  /** Barrel loot: 2–3 distinct kinds, 1–2 each (strict Raft scarcity!). */
   private rollBarrelLoot(): Array<[ItemId, number]> {
-    const pool: ItemId[] = [
-      'wood',
-      'plastic',
-      'leaf',
-      'scrap',
-      'stone',
-      'sand',
-      'clay',
-      'rawMeat',
-      'rope',
-      'metalOre',
-      'copperOre',
-    ];
-    const kindCount = randInt(2, 3);
-    const chosen = shuffle(pool).slice(0, kindCount);
-    return chosen.map((id) => [id, randInt(1, 2)]);
-  }
-
-  private updateDebris(dt: number): void {
-    const scale = ECONOMY_CONFIG.getSpawnRateScale(this.players.size);
-    this.debrisSpawnTimer += dt;
-    const effectiveInterval = this.nextSpawnInterval / scale;
-
-    if (
-      this.debrisSpawnTimer >= effectiveInterval &&
-      this.debris.length < ECONOMY_CONFIG.MAX_DEBRIS_ON_SCREEN
-    ) {
-      this.debrisSpawnTimer = 0;
-      this.nextSpawnInterval = randRange(
-        ECONOMY_CONFIG.SPAWN_INTERVAL_MIN,
-        ECONOMY_CONFIG.SPAWN_INTERVAL_MAX
-      );
-      const batch = randInt(ECONOMY_CONFIG.SPAWN_BATCH_MIN, ECONOMY_CONFIG.SPAWN_BATCH_MAX);
-      for (let b = 0; b < batch; b++) {
-        if (this.debris.length >= ECONOMY_CONFIG.MAX_DEBRIS_ON_SCREEN) break;
-        const nearLane = Math.random() < 0.65;
-        const spread = nearLane ? 7.2 : ECONOMY_CONFIG.DRIFT_SPREAD_X;
-        const x = (Math.random() * 2 - 1) * spread;
-        this.spawnDebrisAt(this.rollDebrisKind(), x, ECONOMY_CONFIG.DRIFT_SPAWN_Z - b * 1.4);
-      }
-    }
-
-    const nets: Array<{ tile: TileState; wx: number; wz: number }> = [];
-    if (this.phase === 'playing') {
-      for (const tile of this.tiles.values()) {
-        if (tile.station === 'net' && tile.stationLoot.length < ECONOMY_CONFIG.NET_CAPACITY) {
-          const wc = tileToWorld(tile.gx, tile.gz);
-          nets.push({ tile, wx: wc.x, wz: wc.z });
-        }
-      }
-    }
-
-    for (let i = this.debris.length - 1; i >= 0; i--) {
-      const d = this.debris[i];
-      if (d.spawnBounce > 0) d.spawnBounce = Math.max(0, d.spawnBounce - dt * 2.5);
-      if (d.hookedBy !== null) continue;
-
-      d.swayPhase += dt * 1.25;
-      d.x += (d.vx + Math.sin(d.swayPhase) * 0.2) * dt;
-      d.z += d.vz * dt;
-
-      if (nets.length > 0 && d.kind !== 'sharkMeat') {
-        let caught = false;
-        for (const n of nets) {
-          if (n.tile.stationLoot.length >= ECONOMY_CONFIG.NET_CAPACITY) continue;
-          if (Math.hypot(d.x - n.wx, d.z - n.wz) <= ECONOMY_CONFIG.NET_INTERCEPT_RADIUS) {
-            n.tile.stationLoot.push(d.kind);
-            n.tile.stationCount = n.tile.stationLoot.length;
-            n.tile.stationState =
-              n.tile.stationCount >= ECONOMY_CONFIG.NET_CAPACITY ? 'ready' : 'idle';
-            this.debris.splice(i, 1);
-            this.stats.totalCaught += 1;
-            this.emitEvent({ kind: 'netCatch', x: n.wx, z: n.wz });
-            caught = true;
-            break;
-          }
-        }
-        if (caught) continue;
-      }
-
-      const onTile = this.getTileAtWorld(d.x, d.z);
-      if (onTile && this.phase === 'playing' && onTile.station !== 'net') {
-        const wc = tileToWorld(onTile.gx, onTile.gz);
-        const dx = d.x - wc.x;
-        const dz = d.z - wc.z;
-        if (Math.abs(dx) > Math.abs(dz)) d.x += Math.sign(dx || 1) * 1.1 * dt;
-        else d.z += Math.sign(dz || 1) * 1.1 * dt;
-      }
-
-      if (d.z > ECONOMY_CONFIG.DRIFT_DESPAWN_Z) {
-        this.debris.splice(i, 1);
-      }
-    }
+    const loot: Array<[ItemId, number]> = [];
+    if (Math.random() < 0.78) loot.push(['scrap', Math.random() < 0.4 ? 2 : 1]);
+    else loot.push(['wood', 2]);
+    if (Math.random() < 0.65) loot.push(['plastic', 1 + (Math.random() < 0.45 ? 1 : 0)]);
+    const roll = Math.random();
+    if (roll < 0.25) loot.push(['sand', 2]);
+    else if (roll < 0.46) loot.push(['clay', 2]);
+    else if (roll < 0.64) loot.push(['stone', 2]);
+    else if (roll < 0.76) loot.push(['metalOre', 1]);
+    else if (roll < 0.86) loot.push(['copperOre', 1]);
+    else if (roll < 0.93) loot.push(['seedPotato', 1]);
+    else loot.push(['potato', 1]);
+    return loot;
   }
 
   private debrisToItems(kind: ResourceKind): Array<[ItemId, number]> {
@@ -1126,274 +1847,943 @@ export class RaftSimulation {
         return [['plastic', 1]];
       case 'leaf':
         return [['leaf', 1]];
-      case 'rawFish':
-      case 'sharkMeat':
-        return [['rawMeat', 1]];
       case 'barrel':
       case 'crate':
         return this.rollBarrelLoot();
+      case 'rawFish':
+      case 'sharkMeat':
+        return [['rawMeat', 1]];
+      default:
+        return [[kind as ItemId, 1]];
     }
   }
 
-  /**
-   * Attempts to pick up a floating debris item into player's inventory.
-   * Returns true if picked up, false if inventory full (item stays untouched in sea!).
-   */
   private tryCollectDebris(p: InternalPlayer, item: DebrisItem): boolean {
-    const items = this.debrisToItems(item.kind);
-    if (!canFitAllItems(p.inventory, items)) {
+    const loot = this.debrisToItems(item.kind);
+    if (!canFitAllItems(p.inventory, loot)) {
       this.emitInvFull(p);
       return false;
     }
-
-    for (const [id, qty] of items) {
+    for (const [id, qty] of loot) {
       insertIntoSlots(p.inventory, id, qty);
     }
-
-    let label = '';
-    let color = '#d6caa8';
-    if (item.kind === 'barrel' || item.kind === 'crate') {
-      label = '木桶 ' + items.map(([id, qty]) => `+${qty}${ITEMS[id].shortName}`).join(' ');
-      color = '#e0be6e';
-    } else {
-      const [id, qty] = items[0];
-      label = `+${qty} ${ITEMS[id].name}`;
-      color = ITEMS[id].color;
-    }
-
     p.caughtCount += 1;
-    this.stats.totalCaught += 1;
+    this.totalCaught += 1;
     this.emitEvent({
       kind: 'pickup',
       x: p.x,
       z: p.z,
-      text: label,
-      color,
+      text: loot.map(([id, q]) => `${ITEMS[id].name}+${q}`).join(' '),
+      color: item.kind === 'barrel' ? '#e8d08e' : '#e0d6be',
       playerId: p.id,
     });
     return true;
   }
 
-  private updateStations(dt: number): void {
-    for (const tile of this.tiles.values()) {
-      if (!tile.station || tile.stationState !== 'working') continue;
+  private tryHarvestIslandNode(p: InternalPlayer, islandId: string, nodeId: number): void {
+    const isl = this.islands.find((i) => i.id === islandId);
+    if (!isl) return;
+    const node = isl.nodes.find((n) => n.id === nodeId);
+    if (!node || node.harvested) return;
+    const { lx, lz } = oceanWorldToLocal(isl.wx, isl.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+    const d = Math.hypot(lx + node.localX - p.x, lz + node.localZ - p.z);
+    if (d > 4.5) {
+      this.emitDenied(p, '距离过远，请靠近再交互');
+      return;
+    }
 
-      let duration = 8.0;
-      let doneKind: GameEvent['kind'] = 'cookDone';
-      let doneText = '烤好了!';
-      let doneColor = '#e0a958';
-
-      if (tile.station === 'grill') {
-        duration = SURVIVAL_CONFIG.GRILL_COOK_TIME;
-      } else if (tile.station === 'grillAdv') {
-        duration = SURVIVAL_CONFIG.GRILL_ADV_COOK_TIME;
-        doneText = tile.stationCount > 1 ? `烤好了 ×${tile.stationCount}!` : '烤好了!';
-      } else if (tile.station === 'purifier') {
-        duration = SURVIVAL_CONFIG.PURIFIER_DISTILL_TIME;
-        doneKind = 'purifyDone';
-        doneText = '净水满了!';
-        doneColor = '#85c4d6';
-      } else if (tile.station === 'purifierAdv') {
-        duration = SURVIVAL_CONFIG.PURIFIER_ADV_DISTILL_TIME;
-        doneKind = 'purifyDone';
-        doneText = '高级净水好了!';
-        doneColor = '#9bd4e3';
-      } else if (tile.station === 'smelter') {
-        const rec = tile.stationRecipe
-          ? SMELTER_RECIPES[tile.stationRecipe]
-          : SMELTER_RECIPES.metalIngot;
-        duration = rec.duration;
-        doneKind = 'smeltDone';
-        doneText = `${rec.name}出炉!`;
-        doneColor = '#cfd6db';
-      } else {
-        continue;
+    // Story interactive nodes with strict per-chapter puzzle & boss prerequisites!
+    if (
+      isl.storyId &&
+      (node.kind === 'storyConsole' ||
+        node.kind === 'storyLoot' ||
+        node.kind === 'relayStation' ||
+        node.kind === 'waterPump' ||
+        node.kind === 'generator' ||
+        node.kind === 'bridgeGear')
+    ) {
+      if (node.kind === 'storyLoot') {
+        node.harvested = true;
+        if (isl.storyId === 'vasagatan') {
+          insertIntoSlots(p.inventory, 'keycard', 1);
+          insertIntoSlots(p.inventory, 'mechanicalPart', 1);
+          this.emitEvent({
+            kind: 'pickup',
+            x: p.x,
+            z: p.z,
+            text: '获得门禁钥匙卡 + 机械零件!',
+            color: '#7dbbd4',
+            playerId: p.id,
+          });
+        } else {
+          insertIntoSlots(p.inventory, 'mechanicalPart', 1);
+          insertIntoSlots(p.inventory, 'recipeCard', 1);
+          this.emitEvent({
+            kind: 'pickup',
+            x: p.x,
+            z: p.z,
+            text: '搜获主线物资与菜谱卡!',
+            color: '#f0cf6e',
+            playerId: p.id,
+          });
+        }
+        isl.puzzleProgress = Math.min(90, isl.puzzleProgress + 30);
+        return;
       }
 
-      tile.stationTimer += dt;
-      tile.stationProgress = Math.min(1, tile.stationTimer / duration);
-      if (tile.stationTimer >= duration) {
-        tile.stationState = 'ready';
-        tile.stationProgress = 1;
-        const wc = tileToWorld(tile.gx, tile.gz);
+      if (node.kind !== 'storyConsole') {
+        node.harvested = true;
+        const mechKinds: WorldNode['kind'][] = ['relayStation', 'waterPump', 'generator', 'bridgeGear'];
+        const totalMechs = isl.nodes.filter((n) => mechKinds.includes(n.kind)).length;
+        const doneMechs = isl.nodes.filter((n) => mechKinds.includes(n.kind) && n.harvested).length;
+        isl.puzzleProgress = totalMechs > 0 ? Math.round((doneMechs / totalMechs) * 90) : 50;
         this.emitEvent({
-          kind: doneKind,
-          x: wc.x,
-          z: wc.z,
-          text: doneText,
-          color: doneColor,
+          kind: 'pickup',
+          x: p.x,
+          z: p.z,
+          text: `已激活机关 (${doneMechs}/${Math.max(1, totalMechs)})`,
+          color: '#8fd4a0',
+          playerId: p.id,
         });
+        return;
+      }
+
+      // storyConsole: enforce exact chapter puzzle / boss gate!
+      const gateErr = this.checkStoryConsoleGate(p, isl);
+      if (gateErr) {
+        this.emitDenied(p, gateErr);
+        return;
+      }
+
+      // Consume Vasagatan breach item if used
+      if (isl.storyId === 'vasagatan') {
+        if (countItemInSlots(p.inventory, 'keycard') > 0) {
+          consumeFromSlots(p.inventory, { keycard: 1 });
+        } else if (countItemInSlots(p.inventory, 'simpleBomb') > 0) {
+          consumeFromSlots(p.inventory, { simpleBomb: 1 });
+        }
+      }
+
+      node.harvested = true;
+      isl.puzzleProgress = 100;
+      if (!isl.completed) {
+        isl.completed = true;
+        const res = completeStoryIsland(this.story, this.unlockedBlueprints, isl.storyId, this.nav);
+        if (res.isVictory) {
+          this.phase = 'victory';
+        }
+        this.emitEvent({
+          kind: 'storyUnlock',
+          x: p.x,
+          z: p.z,
+          text: `★ 完成 ${isl.name}! 解锁${res.unlockedCharName ? ` ${res.unlockedCharName} 与` : ''}新蓝图`,
+          color: '#f0cf6e',
+          playerId: p.id,
+        });
+      }
+      return;
+    }
+
+    const held = this.getHeldItem(p);
+    const res = getWorldNodeLoot(node, held?.itemId ?? null);
+    if (res.requiredToolHint) {
+      this.emitDenied(p, res.requiredToolHint);
+      return;
+    }
+    node.hp -= Math.max(1, res.damage);
+    if (held?.durability !== undefined) {
+      this.damageToolInSlot(p, p.selectedHotbar, 1);
+    }
+    if (node.hp <= 0) {
+      node.harvested = true;
+      for (const [itemId, qty] of res.loot) {
+        insertIntoSlots(p.inventory, itemId, qty);
+      }
+      this.emitEvent({
+        kind: 'pickup',
+        x: p.x,
+        z: p.z,
+        text: res.loot.map(([id, q]) => `${ITEMS[id].name}+${q}`).join(' '),
+        color: '#a3d17d',
+        playerId: p.id,
+      });
+    } else {
+      this.emitEvent({
+        kind: 'break',
+        x: p.x,
+        z: p.z,
+        text: `采集 (${node.hp}/${node.maxHp})`,
+        color: '#c9b898',
+        playerId: p.id,
+      });
+    }
+  }
+
+  private checkStoryConsoleGate(p: InternalPlayer, isl: IslandEntity): string | null {
+    if (!isl.storyId) return null;
+    switch (isl.storyId) {
+      case 'radioTower':
+        return null;
+      case 'vasagatan': {
+        const hasKey = countItemInSlots(p.inventory, 'keycard') > 0;
+        const hasBomb = countItemInSlots(p.inventory, 'simpleBomb') > 0;
+        const hasPart = countItemInSlots(p.inventory, 'mechanicalPart') > 0;
+        if (!hasKey && !hasBomb && !hasPart) {
+          return '舰桥门已锁！请先搜集机械零件/门禁钥匙卡，或携带简易炸弹爆破';
+        }
+        return null;
+      }
+      case 'balboa': {
+        const vinesCut = isl.nodes.some((n) => n.kind === 'vineBarrier' && n.harvested);
+        if (!vinesCut) {
+          return '请先使用砍刀劈开巴尔博亚岛的藤蔓屏障！';
+        }
+        const remRelays = isl.nodes.filter((n) => n.kind === 'relayStation' && !n.harvested).length;
+        if (remRelays > 0) {
+          return `尚有 ${remRelays} 座森林中继站未激活！`;
+        }
+        return null;
+      }
+      case 'caravanTown': {
+        const remPumps = isl.nodes.filter((n) => n.kind === 'waterPump' && !n.harvested).length;
+        if (remPumps > 0) {
+          return `尚有 ${remPumps} 处水泵未启动！`;
+        }
+        return null;
+      }
+      case 'tangaroa': {
+        const remGens = isl.nodes.filter((n) => n.kind === 'generator' && !n.harvested).length;
+        if (remGens > 0) {
+          return `尚有 ${remGens} 台发电机未修复！`;
+        }
+        return null;
+      }
+      case 'varunaPoint': {
+        const aliveBoss = this.enemies.some(
+          (e) => e.kind === 'rhinoShark' && e.phase !== 'dead'
+        );
+        if (!isl.bossSpawned || aliveBoss) {
+          return '必须先击败水下的犀牛鲨 Boss 才能解锁控制台！';
+        }
+        return null;
+      }
+      case 'temperance': {
+        const remLoot = isl.nodes.filter((n) => n.kind === 'storyLoot' && !n.harvested).length;
+        if (remLoot > 0) {
+          return '请先在天文台校准并拾取观测记录！';
+        }
+        return null;
+      }
+      case 'utopia': {
+        const remGears = isl.nodes.filter((n) => n.kind === 'bridgeGear' && !n.harvested).length;
+        if (remGears > 0) {
+          return `尚有 ${remGears} 处吊桥齿轮组未启动！`;
+        }
+        const aliveOlof = this.enemies.some((e) => e.kind === 'olof' && e.phase !== 'dead');
+        const aliveAlpha = this.enemies.some((e) => e.kind === 'alphaHyena' && e.phase !== 'dead');
+        if (!isl.bossSpawned || aliveOlof || aliveAlpha) {
+          return '必须击败奥洛夫与阿尔法鬣狗 Boss 才能解救幸存者！';
+        }
+        return null;
+      }
+      default:
+        return null;
+    }
+  }
+
+  private tryDiveHookHarvest(p: InternalPlayer): boolean {
+    for (const isl of this.islands) {
+      const { lx, lz } = oceanWorldToLocal(isl.wx, isl.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+      if (Math.hypot(lx - p.x, lz - p.z) > isl.radius + 14) continue;
+      for (const node of isl.nodes) {
+        if (node.harvested || !node.submerged) continue;
+        if (node.kind === 'pillarTarget') continue;
+        if (Math.hypot(lx + node.localX - p.x, lz + node.localZ - p.z) <= 3.6) {
+          this.tryHarvestIslandNode(p, isl.id, node.id);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private skipNightIfAllowed(p: InternalPlayer): void {
+    if (this.clock.phase !== 'night' && this.clock.phase !== 'dusk') {
+      this.emitDenied(p, '只有黄昏或夜晚才能睡觉跳过黑夜');
+      return;
+    }
+    this.clock.day += 1;
+    this.clock.timeOfDay = 0.28; // fresh dawn
+    this.clock.phase = 'dawn';
+    for (const pl of this.players.values()) {
+      pl.sleeping = false;
+      pl.hp = Math.min(pl.maxHp, pl.hp + 15);
+    }
+    this.emitEvent({
+      kind: 'sleepSkip',
+      x: p.x,
+      z: p.z,
+      text: `☀ 第 ${this.clock.day} 天到来`,
+      color: '#f0cf7d',
+      playerId: p.id,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Main 20 Hz Simulation Step
+  // -------------------------------------------------------------------------
+  step(dt: number): void {
+    this.time += dt;
+    this.tick += 1;
+
+    if (this.phase === 'lobby') {
+      this.updateSharkLobby(dt);
+      return;
+    }
+    if (this.phase === 'gameover') return;
+
+    this.elapsed += dt;
+
+    // 1. World Clock & Weather
+    stepWorldClock(this.clock, dt);
+
+    // 2. Snapshot world coordinates of players anchored on dry island land BEFORE raft moves
+    const islandPinned = new Map<string, { wx: number; wz: number }>();
+    for (const p of this.players.values()) {
+      if (p.floor === 0 && !this.getTileAtWorld(p.x, p.z, 0) && this.getDryIslandUnder(p.x, p.z)) {
+        islandPinned.set(
+          p.id,
+          localToOceanWorld(p.x, p.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading)
+        );
+      }
+    }
+
+    // Navigation physics (sails, wind, anchors, engines)
+    const sailed = stepNavigation(this.nav, this.tiles, this.clock.weather, dt);
+    if (this.debugAnchorOverride) {
+      this.nav.anchored = true;
+      this.nav.anchorType = 'adv';
+      this.nav.raftVx = 0;
+      this.nav.raftVz = 0;
+      this.nav.raftSpeed = 0;
+    }
+
+    // Authoritative raft vs. island collision (normal push-out + tangential slide + anchored velocity lock)
+    const raftPreX = this.nav.raftX;
+    const raftPreZ = this.nav.raftZ;
+    const colRes = resolveRaftIslandCollisions(this.nav, this.tiles, this.islands, dt);
+    this.nearestIslandClearance = colRes.nearestIslandClearance;
+    const actualSailed = colRes.collided
+      ? Math.max(0, sailed - Math.hypot(this.nav.raftX - raftPreX, this.nav.raftZ - raftPreZ))
+      : sailed;
+    this.distanceSailed += actualSailed;
+
+    // Decouple players standing on island land so drifting raft does NOT drag them off the island!
+    for (const [pid, wpos] of islandPinned.entries()) {
+      const p = this.players.get(pid);
+      if (!p) continue;
+      const loc = oceanWorldToLocal(wpos.wx, wpos.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+      p.x = loc.lx;
+      p.z = loc.lz;
+    }
+
+    // 3. Validate radar setup
+    const radar = validateRadarSetup(this.tiles);
+    this.nav.receiverReady = radar.ready;
+    this.nav.antennaCount = radar.antennaCount;
+    this.nav.antennaValid = radar.antennaValid;
+    this.nav.receiverError = radar.error;
+
+    // 4. Chunk island generation + far-entity culling + sinking abandoned rafts + island enemy spawn
+    this.chunkCheckTimer += dt;
+    if (this.chunkCheckTimer >= 2.5) {
+      this.chunkCheckTimer = 0;
+      this.ensureNearbyChunks(false);
+      this.cullDistantWorldEntities();
+    }
+    this.updateIslandsAndAnimals(dt);
+
+    // 5. Farming, Beekeeping, Power, Pipe Networks & Livestock
+    stepFarmingAndBees(this.tiles, this.clock.weather, dt);
+    stepPowerAndAutomation(this.tiles, this.nav.raftSpeed, this.nav.windSpeed, dt);
+    stepLivestock(this.animals, this.tiles, dt);
+    this.updateSeagulls(dt);
+
+    // 6. Stations (grill, purifier, smelter, cooking, recycler, nets)
+    this.updateStations(dt);
+
+    // 7. Debris, players, shark baits, projectiles, enemies & sharks
+    this.updateDebris(dt);
+    this.updatePlayers(dt);
+    this.updateSharkBaits(dt);
+    const projEvents = stepProjectiles(
+      this.projectiles,
+      this.enemies,
+      this.animals,
+      this.players,
+      this.difficulty,
+      dt
+    );
+    for (const ev of projEvents) {
+      if (ev.kind === 'enemyKill' && ev.enemy) {
+        this.enemiesKilled += 1;
+        this.emitEvent({
+          kind: 'bossDefeat',
+          x: ev.x,
+          z: ev.z,
+          text: `击败 ${ENEMIES[ev.enemy.kind].name}!`,
+          color: '#f0cf6e',
+        });
+      } else if (ev.kind === 'animalCapture' || ev.kind === 'fireworkBurst') {
+        this.emitEvent({ kind: 'animalCapture', x: ev.x, z: ev.z, text: ev.text, color: '#a3d17d' });
+      }
+    }
+    const enemyEvents = stepEnemies(this.enemies, this.players, this.difficulty, dt, {
+      projectiles: this.projectiles,
+      nextProjId: () => this.nextProjId++,
+      islands: this.islands,
+      nav: this.nav,
+    });
+    for (const ev of enemyEvents) {
+      if (ev.kind === 'pillarSmash') {
+        this.emitEvent({ kind: 'break', x: ev.x, z: ev.z, text: ev.text, color: '#f0cf6e' });
+      } else if (ev.kind === 'pufferExplode') {
+        this.emitEvent({ kind: 'break', x: ev.x, z: ev.z, text: ev.text, color: '#a3d159' });
+      } else if (ev.kind === 'rockDrop') {
+        this.emitEvent({ kind: 'windup', x: ev.x, z: ev.z, text: ev.text, color: '#e0895c' });
+      } else if (ev.kind === 'playerHurt') {
+        this.emitEvent({ kind: 'playerHurt', x: ev.x, z: ev.z, text: ev.text, color: '#e05a4c' });
+      }
+    }
+    this.updateShark(this.shark, dt);
+    for (const es of this.extraSharks) {
+      this.updateShark(es, dt);
+    }
+
+    this.checkGameOver();
+  }
+
+  private cullDistantWorldEntities(): void {
+    const cullR = PERF_CONFIG.ISLAND_CULL_RADIUS;
+    const cullR2 = cullR * cullR;
+    // Remove distant unvisited procedural islands (never touch story islands!)
+    for (let i = this.islands.length - 1; i >= 0; i--) {
+      const isl = this.islands[i];
+      if (isl.storyId || isl.visited) continue;
+      const dx = isl.wx - this.nav.raftX;
+      const dz = isl.wz - this.nav.raftZ;
+      if (dx * dx + dz * dz > cullR2) {
+        this.islands.splice(i, 1);
+        const match = /^isl_(-?\d+)_(-?\d+)$|^raft_(-?\d+)_(-?\d+)$/.exec(isl.id);
+        if (match) {
+          const cx = match[1] ?? match[3];
+          const cz = match[2] ?? match[4];
+          this.generatedChunks.delete(`${cx},${cz}`);
+        }
+      }
+    }
+    // Remove distant wild animals not on raft / not captured
+    for (let i = this.animals.length - 1; i >= 0; i--) {
+      const a = this.animals[i];
+      if (a.onRaft || a.captured || a.carriedBy !== null) continue;
+      const dx = a.wx - this.nav.raftX;
+      const dz = a.wz - this.nav.raftZ;
+      if (dx * dx + dz * dz > cullR2) {
+        this.animals.splice(i, 1);
+      }
+    }
+    // Remove dead or stranded far enemies
+    for (let i = this.enemies.length - 1; i >= 0; i--) {
+      const e = this.enemies[i];
+      if (!e.isBoss && Math.hypot(e.x, e.z) > 130) {
+        this.enemies.splice(i, 1);
+      }
+    }
+  }
+
+  private updateIslandsAndAnimals(dt: number): void {
+    for (const isl of this.islands) {
+      const { lx, lz } = oceanWorldToLocal(isl.wx, isl.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+      const dist = Math.hypot(lx, lz);
+      if (dist < isl.radius + 10) {
+        if (!isl.visited) isl.visited = true;
+        if (isl.sinking !== undefined) {
+          // Abandoned raft only starts sinking once a player boards or loots it
+          if (!isl.sinking) {
+            const boarded = Array.from(this.players.values()).some(
+              (p) =>
+                !p.downed &&
+                !this.getTileAtWorld(p.x, p.z, 0) &&
+                Math.hypot(lx - p.x, lz - p.z) < isl.radius * 0.95
+            );
+            const looted = isl.nodes.some((n) => n.harvested);
+            if (boarded || looted) {
+              isl.sinking = true;
+              this.emitEvent({
+                kind: 'splash',
+                x: lx,
+                z: lz,
+                text: '废弃木筏正在下沉！抓紧搜刮',
+                color: '#d49a42',
+              });
+            }
+          }
+          if (isl.sinking) {
+            isl.sinkProgress = Math.min(1, (isl.sinkProgress ?? 0) + dt * 0.035);
+          }
+        }
+        if (isl.storyId && !isl.bossSpawned) {
+          isl.bossSpawned = true;
+          const ch = STORY_BY_ID[isl.storyId];
+          for (const ek of ch.enemies) {
+            const ed = ENEMIES[ek];
+            this.enemies.push({
+              id: this.nextEnemyId++,
+              kind: ek,
+              islandId: isl.id,
+              x: lx + randRange(-5, 5),
+              z: lz + randRange(-5, 5),
+              hp: ed.hp,
+              maxHp: ed.hp,
+              phase: 'patrol',
+              timer: 1,
+              facingX: 1,
+              hitFlash: 0,
+              isBoss: Boolean(ed.isBoss),
+              targetPlayerId: null,
+              submerged: Boolean(ed.submerged),
+            });
+          }
+          if (ch.bossKind) {
+            this.emitEvent({
+              kind: 'bossSpawn',
+              x: lx,
+              z: lz,
+              text: `⚠ ${ENEMIES[ch.bossKind].name} 现身!`,
+              color: '#e06c5c',
+            });
+          }
+        }
+      }
+    }
+
+    // Sync world animals to raft-local display coordinates when not yet on raft
+    for (const a of this.animals) {
+      if (!a.onRaft && !a.carriedBy) {
+        const loc = oceanWorldToLocal(a.wx, a.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+        a.x = loc.lx;
+        a.z = loc.lz;
+      }
+    }
+  }
+
+  private updateSharkBaits(dt: number): void {
+    for (let i = this.sharkBaits.length - 1; i >= 0; i--) {
+      this.sharkBaits[i].ttl -= dt;
+      if (this.sharkBaits[i].ttl <= 0) {
+        this.sharkBaits.splice(i, 1);
+      }
+    }
+  }
+
+  private updateDebris(dt: number): void {
+    const activePlayers = Math.max(1, this.players.size);
+    const rateScale = ECONOMY_CONFIG.getSpawnRateScale(activePlayers);
+    this.debrisSpawnTimer += dt * rateScale;
+
+    const flow = this.computeDebrisFlowLocal();
+    const flowMag = Math.hypot(flow.fx, flow.fz) || 1;
+    const ux = flow.fx / flowMag;
+    const uz = flow.fz / flowMag;
+    const perpX = -uz;
+    const perpZ = ux;
+
+    // Broadphase nearby islands once per tick for debris spawn & deflection
+    const nearbyColliders = collectNearbyIslandColliders(this.nav, this.islands, 55);
+
+    if (this.debrisSpawnTimer >= this.nextSpawnInterval) {
+      this.debrisSpawnTimer = 0;
+      this.nextSpawnInterval = randRange(
+        ECONOMY_CONFIG.SPAWN_INTERVAL_MIN,
+        ECONOMY_CONFIG.SPAWN_INTERVAL_MAX
+      );
+      if (this.debris.length < ECONOMY_CONFIG.MAX_DEBRIS_ON_SCREEN) {
+        const batch =
+          Math.random() < 0.35 ? ECONOMY_CONFIG.SPAWN_BATCH_MAX : ECONOMY_CONFIG.SPAWN_BATCH_MIN;
+        for (let i = 0; i < batch && this.debris.length < ECONOMY_CONFIG.MAX_DEBRIS_ON_SCREEN; i++) {
+          for (let attempt = 0; attempt < 4; attempt++) {
+            const spawnDist = 22 + randRange(-2.5, 2.5);
+            const spread = randRange(-ECONOMY_CONFIG.DRIFT_SPREAD_X, ECONOMY_CONFIG.DRIFT_SPREAD_X);
+            const sx = -ux * spawnDist + perpX * spread;
+            const sz = -uz * spawnDist + perpZ * spread;
+            const wp = localToOceanWorld(sx, sz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+            if (!isPointInsideIslandCore(wp.wx, wp.wz, this.islands, 1.5)) {
+              this.spawnDebrisAt(this.rollDebrisKind(), sx, sz);
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    // Cache open collection nets once per tick (reduces O(D*T) to O(T + D*N))
+    const openNets: Array<{ tile: TileState; wx: number; wz: number; cap: number }> = [];
+    for (const t of this.tiles.values()) {
+      if (t.station !== 'net' && t.station !== 'netAdv') continue;
+      const cap = t.station === 'netAdv' ? ECONOMY_CONFIG.NET_ADV_CAPACITY : ECONOMY_CONFIG.NET_CAPACITY;
+      if (t.stationLoot.length < cap) {
+        const wc = tileToWorld(t.gx, t.gz);
+        openNets.push({ tile: t, wx: wc.x, wz: wc.z, cap });
+      }
+    }
+
+    const blend = Math.min(1, dt * 2.2);
+    for (let i = this.debris.length - 1; i >= 0; i--) {
+      const d = this.debris[i];
+      if (d.spawnBounce > 0) d.spawnBounce = Math.max(0, d.spawnBounce - dt * 1.4);
+      if (!d.hookedBy) {
+        // Continuously couple debris velocity to wind/current & raft speed (even while anchored!)
+        d.vx += (flow.fx - d.vx) * blend;
+        d.vz += (flow.fz - d.vz) * blend;
+        d.x += d.vx * dt;
+        d.z += d.vz * dt;
+        d.rot += dt * 0.16 * Math.sin(this.time + d.swayPhase);
+
+        // Enforce island boundary deflection / shore ejection / stranded recycling (never clip through islands!)
+        const islandOutcome = resolveDebrisIslandCollision(d, this.nav, nearbyColliders, flow, dt);
+        if (islandOutcome === 'recycle') {
+          this.debris.splice(i, 1);
+          continue;
+        }
+
+        // Nets (regular & advanced) intercept debris
+        let caughtByNet = false;
+        for (let ni = 0; ni < openNets.length; ni++) {
+          const net = openNets[ni];
+          if (net.tile.stationLoot.length >= net.cap) continue;
+          if (Math.hypot(d.x - net.wx, d.z - net.wz) <= ECONOMY_CONFIG.NET_INTERCEPT_RADIUS) {
+            net.tile.stationLoot.push(d.kind);
+            net.tile.stationCount = net.tile.stationLoot.length;
+            net.tile.stationState = 'ready';
+            this.emitEvent({ kind: 'netCatch', x: net.wx, z: net.wz, text: '收集网+1', color: '#9ab09e' });
+            this.debris.splice(i, 1);
+            caughtByNet = true;
+            break;
+          }
+        }
+        if (caughtByNet) continue;
+
+        // Edge pickup
+        for (const p of this.players.values()) {
+          if (p.downed || p.diving) continue;
+          const rad = p.inWater ? HOOK_SWIM_PICKUP_RADIUS : RAFT_EDGE_PICKUP_RADIUS;
+          if (Math.hypot(d.x - p.x, d.z - p.z) <= rad) {
+            if (this.tryCollectDebris(p, d)) {
+              this.debris.splice(i, 1);
+              break;
+            }
+          }
+        }
+      }
+      const downstreamDot = d.x * ux + d.z * uz;
+      if (
+        i < this.debris.length &&
+        this.debris[i]?.id === d.id &&
+        (downstreamDot > 26 || Math.hypot(d.x, d.z) > 42)
+      ) {
+        this.debris.splice(i, 1);
+      }
+    }
+  }
+
+  private updateStations(dt: number): void {
+    for (const t of this.tiles.values()) {
+      if (t.hitFlash > 0) t.hitFlash = Math.max(0, t.hitFlash - dt);
+      if (t.shakeTimer > 0) t.shakeTimer = Math.max(0, t.shakeTimer - dt);
+
+      // Solar advanced purifier auto-distills without fuel
+      if (t.station === 'purifierAdv' && t.stationState === 'idle' && t.stationWater < 100) {
+        t.stationState = 'working';
+        t.stationTimer = SURVIVAL_CONFIG.PURIFIER_ADV_DISTILL_TIME;
+      }
+
+      if (t.stationState !== 'working') continue;
+
+      if (t.station === 'grill' || t.station === 'grillAdv' || t.station === 'electricGrill') {
+        const isElec = t.station === 'electricGrill';
+        if (isElec) {
+          if (t.stationBattery <= 0) continue;
+          const drainScale = t.stationLabel === 'batteryAdv' ? 0.35 : 1.0;
+          t.stationBattery = Math.max(0, t.stationBattery - dt * 0.65 * drainScale);
+        }
+        const dur =
+          t.station === 'electricGrill'
+            ? SURVIVAL_CONFIG.GRILL_ELECTRIC_COOK_TIME
+            : t.station === 'grillAdv'
+              ? SURVIVAL_CONFIG.GRILL_ADV_COOK_TIME
+              : SURVIVAL_CONFIG.GRILL_COOK_TIME;
+        t.stationTimer -= dt;
+        t.stationProgress = clamp(1 - t.stationTimer / dur, 0, 1);
+        if (t.stationTimer <= 0) {
+          t.stationTimer = 0;
+          t.stationProgress = 1;
+          t.stationState = 'ready';
+          const wc = tileToWorld(t.gx, t.gz);
+          this.emitEvent({ kind: 'cookDone', x: wc.x, z: wc.z, text: '烤熟了!', color: '#e8b45c' });
+        }
+      } else if (t.station === 'purifier' || t.station === 'purifierAdv') {
+        const dur =
+          t.station === 'purifierAdv'
+            ? SURVIVAL_CONFIG.PURIFIER_ADV_DISTILL_TIME
+            : SURVIVAL_CONFIG.PURIFIER_DISTILL_TIME;
+        t.stationTimer -= dt;
+        t.stationProgress = clamp(1 - t.stationTimer / dur, 0, 1);
+        if (t.stationTimer <= 0) {
+          t.stationTimer = 0;
+          t.stationProgress = 1;
+          t.stationState = 'ready';
+          t.stationWater = Math.min(100, t.stationWater + 34);
+          const wc = tileToWorld(t.gx, t.gz);
+          this.emitEvent({ kind: 'purifyDone', x: wc.x, z: wc.z, text: '淡水就绪!', color: '#8ac2d4' });
+        }
+      } else if (t.station === 'smelter' || t.station === 'electricSmelter') {
+        const isElec = t.station === 'electricSmelter';
+        if (isElec) {
+          if (t.stationBattery <= 0) continue;
+          const drainScale = t.stationLabel === 'batteryAdv' ? 0.35 : 1.0;
+          t.stationBattery = Math.max(0, t.stationBattery - dt * 0.75 * drainScale);
+        }
+        const rec = t.stationRecipe ? SMELTER_RECIPES[t.stationRecipe as SmelterRecipeId] : null;
+        if (!rec) {
+          t.stationState = 'idle';
+          continue;
+        }
+        const mult = isElec ? 1.8 : 1.0;
+        t.stationTimer -= dt * mult;
+        t.stationProgress = clamp(1 - t.stationTimer / rec.duration, 0, 1);
+        if (t.stationTimer <= 0) {
+          t.stationTimer = 0;
+          t.stationProgress = 1;
+          t.stationState = 'ready';
+          const wc = tileToWorld(t.gx, t.gz);
+          this.emitEvent({ kind: 'smeltDone', x: wc.x, z: wc.z, text: `${rec.name}就绪!`, color: '#d9e3eb' });
+        }
+      } else if (t.station === 'cookingPot' || t.station === 'juicer') {
+        const rec = COOKING_RECIPES.find((r) => r.id === t.stationRecipe);
+        if (!rec) {
+          t.stationState = 'idle';
+          continue;
+        }
+        t.stationTimer -= dt;
+        t.stationProgress = clamp(1 - t.stationTimer / rec.duration, 0, 1);
+        if (t.stationTimer <= 0) {
+          t.stationTimer = 0;
+          t.stationProgress = 1;
+          t.stationState = 'ready';
+          const wc = tileToWorld(t.gx, t.gz);
+          this.emitEvent({ kind: 'cookDone', x: wc.x, z: wc.z, text: `${rec.name}完成!`, color: '#f0cf6e' });
+        }
+      } else if (t.station === 'biofuelRefiner' || t.station === 'biofuelRefinerAdv') {
+        const isAdv = t.station === 'biofuelRefinerAdv';
+        if (isAdv) {
+          if (t.stationBattery <= 0) continue;
+          const drainScale = t.stationLabel === 'batteryAdv' ? 0.35 : 1.0;
+          t.stationBattery = Math.max(0, t.stationBattery - dt * 0.55 * drainScale);
+        }
+        t.stationTimer -= dt * (isAdv ? 1.8 : 1.0);
+        t.stationProgress = clamp(1 - t.stationTimer / 14, 0, 1);
+        if (t.stationTimer <= 0) {
+          t.stationTimer = 0;
+          t.stationProgress = 1;
+          t.stationState = 'ready';
+          t.stationCount = Math.max(1, t.stationCount);
+        }
       }
     }
   }
 
   private updatePlayers(dt: number): void {
-    const playerArr = Array.from(this.players.values());
-    const outerRadius = this.getRaftOuterRadius();
-
-    for (const p of playerArr) {
+    const diff = DIFFICULTY_CONFIGS[this.difficulty];
+    for (const p of this.players.values()) {
       if (p.hitFlash > 0) p.hitFlash = Math.max(0, p.hitFlash - dt);
+      if (p.spearSwing > 0) p.spearSwing = Math.max(0, p.spearSwing - dt);
+      if (p.spearCooldown > 0) p.spearCooldown = Math.max(0, p.spearCooldown - dt);
       if (p.eatFlash > 0) p.eatFlash = Math.max(0, p.eatFlash - dt);
       if (p.drinkFlash > 0) p.drinkFlash = Math.max(0, p.drinkFlash - dt);
-      if (p.spearCooldown > 0) p.spearCooldown = Math.max(0, p.spearCooldown - dt);
-      if (p.spearSwing > 0) p.spearSwing = Math.max(0, p.spearSwing - dt);
-      if (p.sharkPlayerBiteCd > 0) p.sharkPlayerBiteCd = Math.max(0, p.sharkPlayerBiteCd - dt);
-      if (p.invFullWarnCd > 0) p.invFullWarnCd = Math.max(0, p.invFullWarnCd - dt);
 
-      // Auto-close chest if player walks away
-      if (p.openChestKey) {
-        const ct = this.tiles.get(p.openChestKey);
-        if (!ct || ct.station !== 'storageSmall') {
-          p.openChestKey = null;
-        } else {
-          const wc = tileToWorld(ct.gx, ct.gz);
-          if (Math.hypot(wc.x - p.x, wc.z - p.z) > 3.8) p.openChestKey = null;
+      if (p.openChestKey && !this.tiles.has(p.openChestKey)) {
+        p.openChestKey = null;
+      }
+
+      // Fishing bobber timer
+      if (p.fishing.active) {
+        if (p.fishing.phase === 'waiting') {
+          p.fishing.timer -= dt;
+          if (p.fishing.timer <= 0) {
+            p.fishing.phase = 'bite';
+            p.fishing.biteWindow = 2.6;
+            this.emitEvent({ kind: 'fishBite', x: p.fishing.bobberX, z: p.fishing.bobberZ, text: '咬钩了! 左键收竿', color: '#f0cf6e', playerId: p.id });
+          }
+        } else if (p.fishing.phase === 'bite') {
+          p.fishing.biteWindow -= dt;
+          if (p.fishing.biteWindow <= 0) {
+            p.fishing.active = false;
+            p.fishing.phase = 'none';
+          }
         }
       }
 
+      // Zipline traversal
+      if (p.ziplineRide) {
+        const from = this.tiles.get(p.ziplineRide.fromKey);
+        const to = this.tiles.get(p.ziplineRide.toKey);
+        if (!from || !to) {
+          p.ziplineRide = null;
+        } else {
+          p.ziplineRide.t += dt * 1.6;
+          const a = tileToWorld(from.gx, from.gz);
+          const b = tileToWorld(to.gx, to.gz);
+          p.x = a.x + (b.x - a.x) * Math.min(1, p.ziplineRide.t);
+          p.z = a.z + (b.z - a.z) * Math.min(1, p.ziplineRide.t);
+          if (p.ziplineRide.t >= 1) {
+            p.ziplineRide = null;
+          }
+        }
+      }
+
+      // Downed rescue progress
       if (p.downed) {
         p.vx = 0;
         p.vz = 0;
-        p.openChestKey = null;
-        this.releaseHookItems(p);
-        p.hook.phase = 'idle';
+        p.diving = false;
+        let beingRevived = false;
+        for (const other of this.players.values()) {
+          if (other.id === p.id || other.downed) continue;
+          if (Math.hypot(other.x - p.x, other.z - p.z) <= REVIVE_RADIUS && other.input.interactHeld) {
+            beingRevived = true;
+            break;
+          }
+        }
+        if (beingRevived) {
+          p.reviveProgress = Math.min(1, p.reviveProgress + dt / REVIVE_TIME);
+          if (p.reviveProgress >= 1) {
+            p.downed = false;
+            p.reviveProgress = 0;
+            p.hp = 50;
+            p.hunger = Math.max(40, p.hunger);
+            p.thirst = Math.max(40, p.thirst);
+            this.emitEvent({ kind: 'playerRevive', x: p.x, z: p.z, text: `${p.name} 已获救!`, color: '#8ac46c', playerId: p.id });
+          }
+        } else {
+          p.reviveProgress = Math.max(0, p.reviveProgress - dt * 0.4);
+        }
         continue;
       }
 
-      // Authentic slow Raft survival drains (Thirst ~7m, Hunger ~11m)
-      p.hunger = Math.max(0, p.hunger - SURVIVAL_CONFIG.HUNGER_DRAIN_PER_SEC * dt);
-      p.thirst = Math.max(0, p.thirst - SURVIVAL_CONFIG.THIRST_DRAIN_PER_SEC * dt);
-
-      let hpDelta = 0;
-      if (p.hunger <= 0) hpDelta -= SURVIVAL_CONFIG.STARVE_HP_DRAIN_PER_SEC;
-      if (p.thirst <= 0) hpDelta -= SURVIVAL_CONFIG.DEHYDRATE_HP_DRAIN_PER_SEC;
-      if (
-        p.hunger >= SURVIVAL_CONFIG.REGEN_THRESHOLD &&
-        p.thirst >= SURVIVAL_CONFIG.REGEN_THRESHOLD &&
-        p.hp < SURVIVAL_CONFIG.PLAYER_MAX_HP
-      ) {
-        hpDelta += SURVIVAL_CONFIG.REGEN_HP_PER_SEC;
+      // Unified shared movement + collision solver (identical to client-side prediction!)
+      const blockedMove = Boolean(p.openChestKey || p.openPanel !== 'none' || p.ziplineRide);
+      const moveRes = resolvePlayerMovementShared({
+        x: p.x,
+        z: p.z,
+        floor: p.floor,
+        diving: p.diving,
+        mx: blockedMove ? 0 : p.input.mx,
+        mz: blockedMove ? 0 : p.input.mz,
+        diveHeld: !blockedMove && Boolean(p.input.diveHeld),
+        equipment: p.equipment,
+        dt,
+        nav: this.nav,
+        islands: this.islands,
+        getTile: (gx, gz, fl) => this.tiles.get(tileKey(gx, gz, fl)),
+      });
+      p.x = moveRes.x;
+      p.z = moveRes.z;
+      p.vx = moveRes.vx;
+      p.vz = moveRes.vz;
+      p.floor = moveRes.floor;
+      p.inWater = moveRes.inWater;
+      p.diving = moveRes.diving;
+      if (moveRes.moved) {
+        p.walkPhase += dt * (p.inWater ? 5.5 : 8.5);
+        if (Math.abs(p.input.mx) > 0.1) p.facingX = p.input.mx >= 0 ? 1 : -1;
       }
-      p.hp = Math.max(0, Math.min(SURVIVAL_CONFIG.PLAYER_MAX_HP, p.hp + hpDelta * dt));
+
+      // Diving oxygen
+      stepPlayerOxygen(p, dt);
+
+      // Carry animal & downed teammate sync
+      if (p.carryingAnimalId !== null) {
+        const anim = this.animals.find((a) => a.id === p.carryingAnimalId);
+        if (anim) {
+          anim.x = p.x + p.facingX * 0.7;
+          anim.z = p.z - 0.1;
+        }
+      }
+      if (p.carryingPlayerId !== null) {
+        const carried = this.players.get(p.carryingPlayerId);
+        if (!carried || !carried.downed) {
+          p.carryingPlayerId = null;
+        } else {
+          carried.x = p.x;
+          carried.z = p.z;
+          carried.floor = p.floor;
+        }
+      }
+
+      // Golden bonus saturation absorbs hunger/thirst drain first!
+      if (this.debugFlags.lockVitals) {
+        p.hunger = SURVIVAL_CONFIG.PLAYER_MAX_HUNGER;
+        p.thirst = SURVIVAL_CONFIG.PLAYER_MAX_THIRST;
+        p.oxygen = p.maxOxygen;
+      } else {
+        const hDrain = SURVIVAL_CONFIG.HUNGER_DRAIN_PER_SEC * diff.hungerDrainMult * dt;
+        if (p.bonusHunger > 0) p.bonusHunger = Math.max(0, p.bonusHunger - hDrain);
+        else p.hunger = Math.max(0, p.hunger - hDrain);
+
+        const tDrain = SURVIVAL_CONFIG.THIRST_DRAIN_PER_SEC * diff.thirstDrainMult * dt;
+        if (p.bonusThirst > 0) p.bonusThirst = Math.max(0, p.bonusThirst - tDrain);
+        else p.thirst = Math.max(0, p.thirst - tDrain);
+
+        if (diff.hungerDrainMult > 0) {
+          if (p.hunger <= 0) p.hp -= SURVIVAL_CONFIG.STARVE_HP_DRAIN_PER_SEC * dt;
+          if (p.thirst <= 0) p.hp -= SURVIVAL_CONFIG.DEHYDRATE_HP_DRAIN_PER_SEC * dt;
+        }
+      }
+      if (this.debugFlags.godMode) {
+        p.hp = p.maxHp;
+      } else if (p.hunger >= SURVIVAL_CONFIG.REGEN_THRESHOLD && p.thirst >= SURVIVAL_CONFIG.REGEN_THRESHOLD) {
+        p.hp = Math.min(p.maxHp, p.hp + SURVIVAL_CONFIG.REGEN_HP_PER_SEC * dt);
+      }
 
       if (p.hp <= 0) {
+        p.hp = 0;
         p.downed = true;
         p.reviveProgress = 0;
         this.releaseHookItems(p);
+        p.hook.phase = 'idle';
         this.emitEvent({
           kind: 'playerDown',
           x: p.x,
           z: p.z,
           text: `${p.name} 倒下了!`,
-          color: '#d9574a',
+          color: '#d45a4c',
           playerId: p.id,
         });
-        continue;
       }
 
-      const onTile = this.getTileAtWorld(p.x, p.z);
-      p.inWater = !onTile;
-      const moveSpeed = p.inWater ? PLAYER_SPEED_WATER : PLAYER_SPEED_RAFT;
-      const slowCharge = p.hook.phase === 'charging' ? 0.65 : 1.0;
-
-      p.vx = p.input.mx * moveSpeed * slowCharge;
-      p.vz = p.input.mz * moveSpeed * slowCharge;
-      p.x += p.vx * dt;
-      p.z += p.vz * dt;
-
-      if (Math.hypot(p.vx, p.vz) > 0.25) {
-        p.walkPhase += dt * (p.inWater ? 6.5 : 10.5);
-        if (Math.abs(p.input.aimX - p.x) < 0.05 && Math.abs(p.vx) > 0.2) {
-          p.facingX = p.vx >= 0 ? 1 : -1;
+      // Metal detector signal
+      p.detectorSignal = computeMetalDetectorSignal(p, this.islands, this.nav);
+      if (p.detectorSignal > 0) {
+        p.detectorBeepTimer -= dt;
+        const interval = p.detectorSignal >= 1 ? 0.25 : p.detectorSignal >= 0.65 ? 0.55 : 1.0;
+        if (p.detectorBeepTimer <= 0) {
+          p.detectorBeepTimer = interval;
+          this.emitEvent({ kind: 'detectorBeep', x: p.x, z: p.z, playerId: p.id });
         }
       }
 
-      const maxDist = outerRadius + 4.0;
-      const distOrigin = Math.hypot(p.x, p.z);
-      if (distOrigin > maxDist) {
-        const pull = maxDist / distOrigin;
-        p.x *= pull;
-        p.z *= pull;
-      }
-
-      const pickupR = p.inWater ? HOOK_SWIM_PICKUP_RADIUS : RAFT_EDGE_PICKUP_RADIUS;
-      for (let i = this.debris.length - 1; i >= 0; i--) {
-        const d = this.debris[i];
-        if (d.hookedBy !== null) continue;
-        if (Math.hypot(d.x - p.x, d.z - p.z) <= pickupR) {
-          if (this.tryCollectDebris(p, d)) {
-            this.debris.splice(i, 1);
-          }
-        }
-      }
-
+      // Hook update
       this.updatePlayerHook(p, dt);
-
-      if (p.input.interactHeld && !p.prevInteractHeld) {
-        this.tryInteract(p);
-      }
-
-      p.prevHookHeld = p.input.hookHeld;
-      p.prevInteractHeld = p.input.interactHeld;
-    }
-
-    // Soft player-player push separation
-    for (let i = 0; i < playerArr.length; i++) {
-      for (let j = i + 1; j < playerArr.length; j++) {
-        const a = playerArr[i];
-        const b = playerArr[j];
-        const dx = b.x - a.x;
-        const dz = b.z - a.z;
-        const d = Math.hypot(dx, dz);
-        const minD = PLAYER_RADIUS * 1.9;
-        if (d > 0.001 && d < minD) {
-          const push = (minD - d) * 0.5;
-          const nx = dx / d;
-          const nz = dz / d;
-          a.x -= nx * push;
-          a.z -= nz * push;
-          b.x += nx * push;
-          b.z += nz * push;
-        }
-      }
-    }
-
-    // Revive downed teammates
-    for (const target of playerArr) {
-      if (!target.downed) {
-        target.reviveProgress = 0;
-        continue;
-      }
-      let beingRevived = false;
-      for (const helper of playerArr) {
-        if (helper.id === target.id || helper.downed) continue;
-        if (
-          helper.input.interactHeld &&
-          Math.hypot(helper.x - target.x, helper.z - target.z) <= REVIVE_RADIUS
-        ) {
-          beingRevived = true;
-          target.reviveProgress = Math.min(1, target.reviveProgress + dt / REVIVE_TIME);
-          if (target.reviveProgress >= 1) {
-            target.downed = false;
-            target.reviveProgress = 0;
-            target.hp = 52;
-            target.hunger = Math.max(target.hunger, 40);
-            target.thirst = Math.max(target.thirst, 40);
-            this.emitEvent({
-              kind: 'playerRevive',
-              x: target.x,
-              z: target.z,
-              text: '救起来了!',
-              color: '#8cc97b',
-              playerId: target.id,
-            });
-          }
-          break;
-        }
-      }
-      if (!beingRevived && target.reviveProgress > 0) {
-        target.reviveProgress = Math.max(0, target.reviveProgress - dt * 0.35);
-      }
     }
   }
 
@@ -1407,52 +2797,57 @@ export class RaftSimulation {
   private updatePlayerHook(p: InternalPlayer, dt: number): void {
     const h = p.hook;
     const heldHookId = this.getHeldHookId(p);
+    const holding = Boolean(heldHookId) && p.buildMode === 'none' && p.input.hookHeld && !p.downed && !p.openChestKey;
+    const stat = HOOK_STATS[heldHookId ?? 'hookPlastic'];
 
-    if (!heldHookId && h.phase === 'charging') {
-      h.phase = 'idle';
-      h.charge = 0;
+    if (p.diveMineCooldown > 0) p.diveMineCooldown = Math.max(0, p.diveMineCooldown - dt);
+
+    // Underwater hook hold: harvest submerged reef resources directly!
+    if (p.diving && holding) {
+      if (h.phase !== 'idle') {
+        this.releaseHookItems(p);
+        h.phase = 'idle';
+      }
+      if (p.diveMineCooldown <= 0) {
+        if (this.tryDiveHookHarvest(p)) {
+          p.diveMineCooldown = 0.55;
+        }
+      }
+      return;
     }
-
-    const activeSlot = p.inventory[p.hookActiveSlotIdx];
-    const statsHookId: 'hookPlastic' | 'hookScrap' =
-      heldHookId ??
-      (activeSlot && (activeSlot.itemId === 'hookPlastic' || activeSlot.itemId === 'hookScrap')
-        ? activeSlot.itemId
-        : 'hookPlastic');
-    const stats = HOOK_STATS[statsHookId];
 
     if (h.phase === 'idle') {
       h.x = p.x;
+      h.y = 0.9;
       h.z = p.z;
-      h.y = 0.65;
-      h.charge = 0;
-      p.fastReel = false;
-      if (heldHookId && p.input.hookHeld && !p.downed) {
+      if (holding) {
         h.phase = 'charging';
         h.charge = 0.08;
-        p.hookActiveSlotIdx = p.selectedHotbar;
       }
       return;
     }
 
     if (h.phase === 'charging') {
+      if (!heldHookId || p.buildMode !== 'none') {
+        h.phase = 'idle';
+        h.charge = 0;
+        return;
+      }
       h.x = p.x;
       h.z = p.z;
-      h.y = 0.85;
-      if (p.input.hookHeld && heldHookId) {
-        const range = stats.maxDist - stats.minDist;
-        h.charge = Math.min(1, h.charge + (stats.chargeRate / range) * dt);
+      if (holding) {
+        h.charge = Math.min(1, h.charge + (dt * stat.chargeRate) / (stat.maxDist - stat.minDist));
       } else {
-        const dist = stats.minDist + (stats.maxDist - stats.minDist) * Math.max(0.14, h.charge);
+        const dist = stat.minDist + (stat.maxDist - stat.minDist) * Math.max(0.15, h.charge);
+        const ang = Math.atan2(p.input.aimZ - p.z, p.input.aimX - p.x);
         h.startX = p.x;
         h.startZ = p.z;
-        h.targetX = p.x + Math.cos(p.aimAngle) * dist;
-        h.targetZ = p.z + Math.sin(p.aimAngle) * dist;
+        h.targetX = p.x + Math.cos(ang) * dist;
+        h.targetZ = p.z + Math.sin(ang) * dist;
         h.flightT = 0;
-        h.flightDuration = Math.max(0.22, dist / stats.flySpeed);
+        h.flightDuration = Math.max(0.24, Math.min(0.68, dist / stat.flySpeed));
         h.phase = 'flying';
         h.snaggedIds = [];
-        p.fastReel = false;
       }
       return;
     }
@@ -1462,14 +2857,11 @@ export class RaftSimulation {
       const t = Math.min(1, h.flightT);
       h.x = h.startX + (h.targetX - h.startX) * t;
       h.z = h.startZ + (h.targetZ - h.startZ) * t;
-      const dist = Math.hypot(h.targetX - h.startX, h.targetZ - h.startZ);
-      const arcH = Math.min(3.4, 0.9 + dist * 0.16);
-      h.y = 0.65 * (1 - t) + Math.sin(t * Math.PI) * arcH;
-
+      h.y = 0.9 + Math.sin(t * Math.PI) * 2.8;
       if (t >= 1) {
-        h.y = 0.05;
+        h.y = 0.1;
         h.phase = 'reeling';
-        this.emitEvent({ kind: 'splash', x: h.x, z: h.z });
+        this.emitEvent({ kind: 'splash', x: h.x, z: h.z, playerId: p.id });
       }
       return;
     }
@@ -1477,269 +2869,651 @@ export class RaftSimulation {
     if (h.phase === 'reeling') {
       const dx = p.x - h.x;
       const dz = p.z - h.z;
-      const dist = Math.hypot(dx, dz);
-      const speed = p.fastReel || p.input.hookHeld ? stats.fastReelSpeed : stats.reelSpeed;
-      const step = speed * dt;
-      h.y = 0.08;
+      const dist = Math.hypot(dx, dz) || 1;
+      const reelSpeed = holding ? stat.fastReelSpeed : stat.reelSpeed;
+      const move = Math.min(dist, reelSpeed * dt);
+      h.x += (dx / dist) * move;
+      h.z += (dz / dist) * move;
+      h.y = 0.15;
 
-      if (dist <= Math.max(0.75, step)) {
-        let collectedAny = false;
-        let rejectedAny = false;
-        for (let i = this.debris.length - 1; i >= 0; i--) {
-          const d = this.debris[i];
-          if (d.hookedBy !== p.id) continue;
-          if (this.tryCollectDebris(p, d)) {
-            this.debris.splice(i, 1);
-            collectedAny = true;
-          } else {
-            // Reject back into the sea cleanly (never lose items!)
-            d.hookedBy = null;
-            rejectedAny = true;
-          }
-        }
-        if (collectedAny) {
-          this.damageToolInSlot(p, p.hookActiveSlotIdx, 1);
-        } else if (rejectedAny) {
-          this.emitInvFull(p);
-        }
-
-        h.snaggedIds = [];
-        h.phase = 'idle';
-        h.x = p.x;
-        h.z = p.z;
-        h.y = 0.65;
-        p.fastReel = false;
-        return;
-      }
-
-      h.x += (dx / dist) * step;
-      h.z += (dz / dist) * step;
-
-      if (h.snaggedIds.length < stats.maxSnag) {
+      // Snag ocean debris
+      if (h.snaggedIds.length < stat.maxSnag) {
         for (const d of this.debris) {
-          if (d.hookedBy !== null) continue;
-          if (Math.hypot(d.x - h.x, d.z - h.z) <= stats.snagRadius) {
+          if (d.hookedBy) continue;
+          if (Math.hypot(d.x - h.x, d.z - h.z) <= stat.snagRadius) {
             d.hookedBy = p.id;
             h.snaggedIds.push(d.id);
-            if (h.snaggedIds.length >= stats.maxSnag) break;
+            if (h.snaggedIds.length >= stat.maxSnag) break;
           }
         }
       }
 
-      let sIdx = 0;
-      for (const d of this.debris) {
-        if (d.hookedBy !== p.id) continue;
-        const offAngle = Math.atan2(dz, dx) + Math.PI + (sIdx - 0.5) * 0.36;
-        const offR = 0.25 + sIdx * 0.13;
-        d.x = h.x + Math.cos(offAngle) * offR;
-        d.z = h.z + Math.sin(offAngle) * offR;
-        sIdx++;
+      for (const sid of h.snaggedIds) {
+        const d = this.debris.find((it) => it.id === sid);
+        if (d) {
+          d.x = h.x;
+          d.z = h.z;
+          // Keep reeled debris outside solid island cores if player is not standing on that island
+          const wp = localToOceanWorld(d.x, d.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+          const hitIsl = isPointInsideIslandCore(wp.wx, wp.wz, this.islands, 0.35);
+          if (hitIsl && this.getDryIslandUnder(p.x, p.z)?.id !== hitIsl.id) {
+            const col = getIslandCollider(hitIsl);
+            const ox = wp.wx - col.wx;
+            const oz = wp.wz - col.wz;
+            const od = Math.hypot(ox, oz) || 1;
+            const outR = Math.max(col.coreRadius, col.visualRadius) + 0.55;
+            const loc = oceanWorldToLocal(
+              col.wx + (ox / od) * outR,
+              col.wz + (oz / od) * outR,
+              this.nav.raftX,
+              this.nav.raftZ,
+              this.nav.raftHeading
+            );
+            d.x = loc.lx;
+            d.z = loc.lz;
+            h.x = loc.lx;
+            h.z = loc.lz;
+          }
+        }
+      }
+
+      if (dist <= 1.25) {
+        const collectedAny = h.snaggedIds.length > 0;
+        for (const sid of h.snaggedIds) {
+          const idx = this.debris.findIndex((it) => it.id === sid);
+          if (idx !== -1) {
+            const item = this.debris[idx];
+            if (this.tryCollectDebris(p, item)) {
+              this.debris.splice(idx, 1);
+            } else {
+              item.hookedBy = null;
+            }
+          }
+        }
+        h.snaggedIds = [];
+        h.phase = 'idle';
+        h.charge = 0;
+        if (collectedAny && heldHookId) {
+          this.damageToolInSlot(p, p.selectedHotbar, 1);
+        }
       }
     }
   }
 
-  private tryDemolish(p: InternalPlayer, gx: number, gz: number): void {
-    const key = tileKey(gx, gz);
+  private tryDemolish(p: InternalPlayer, gx: number, gz: number, floor: FloorLevel = 0): void {
+    const key = tileKey(gx, gz, floor);
     const tile = this.tiles.get(key);
     if (!tile) {
-      this.emitDenied(p, '这里没有可拆除的目标');
+      this.emitDenied(p, '这里没有可拆除的建筑');
       return;
     }
     const wc = tileToWorld(gx, gz);
-    if (Math.hypot(wc.x - p.x, wc.z - p.z) > 6.8) {
-      this.emitDenied(p, '距离太远，无法拆除', wc.x, wc.z);
+    if (tile.station) {
+      const refund = computeDemolishRefund(COSTS[tile.station]);
+      for (const [id, qty] of Object.entries(refund) as Array<[ItemId, number]>) {
+        insertIntoSlots(p.inventory, id, qty);
+      }
+      tile.station = null;
+      tile.stationState = 'idle';
+      tile.stationLoot = [];
+      tile.chestSlots = [];
+      tile.crop = null;
+      this.emitEvent({ kind: 'demolish', x: wc.x, z: wc.z, text: '已拆除设施 (返50%)', color: '#d4ab6a', playerId: p.id });
+      return;
+    }
+    if (floor === 0 && Array.from(this.tiles.values()).filter((t) => t.floor === 0).length <= DEMOLISH_CONFIG.minTileCount) {
+      this.emitDenied(p, '无法拆除最后一块主甲板地基');
+      return;
+    }
+    const refund = computeDemolishRefund(floor === 1 ? COSTS.elevatedTile : COSTS.tile);
+    for (const [id, qty] of Object.entries(refund) as Array<[ItemId, number]>) {
+      insertIntoSlots(p.inventory, id, qty);
+    }
+    this.tiles.delete(key);
+    this.emitEvent({ kind: 'demolish', x: wc.x, z: wc.z, text: '已拆除地基 (返50%)', color: '#d4ab6a', playerId: p.id });
+  }
+
+  private tryBuildOrRepair(
+    p: InternalPlayer,
+    gx: number,
+    gz: number,
+    mode: BuildMode,
+    floor: FloorLevel = 0
+  ): void {
+    if (mode === 'none' || mode === 'demolish') return;
+    if (p.diving) {
+      this.emitDenied(p, '水下无法建造或生火！');
+      return;
+    }
+    const isCreative = DIFFICULTY_CONFIGS[this.difficulty].freeBuild;
+    const wc = tileToWorld(gx, gz);
+
+    // Repair damaged tile in tile mode
+    if (mode === 'tile') {
+      const existing = this.tiles.get(tileKey(gx, gz, 0));
+      if (existing && existing.hp < existing.maxHp) {
+        if (!isCreative && !canAffordSlots(p.inventory, COSTS.repair)) {
+          this.emitDenied(p, '木板不足，无法修复', wc.x, wc.z);
+          return;
+        }
+        if (!isCreative) consumeFromSlots(p.inventory, COSTS.repair);
+        existing.hp = existing.maxHp;
+        this.emitEvent({ kind: 'repair', x: wc.x, z: wc.z, text: '已修复地基', color: '#a3d17d', playerId: p.id });
+        return;
+      }
+    }
+
+    const check = validateBuildPlacement(this.tiles, gx, gz, mode, floor);
+    if (!check.ok) {
+      this.emitDenied(p, check.reason, wc.x, wc.z);
       return;
     }
 
-    if (tile.station) {
-      if (tile.station === 'storageSmall' && tile.chestSlots.some((s) => s !== null)) {
-        this.emitDenied(p, '储物箱内还有物品，请先清空!', wc.x, wc.z);
+    if (mode === 'paint') {
+      const paintId = p.selectedPaint;
+      const paintDef = paintId ? ITEMS[paintId] : null;
+      if (!paintId || !paintDef?.paintHex) {
+        this.emitDenied(p, '请先在颜料栏选择颜料');
         return;
       }
-      if (tile.station === 'net' && tile.stationLoot.length > 0) {
-        this.emitDenied(p, '收集网内还有漂流物，请先按 E 收网!', wc.x, wc.z);
+      if (!isCreative && countItemInSlots(p.inventory, paintId) <= 0) {
+        this.emitDenied(p, `缺少${paintDef.name}`);
         return;
       }
-      const stName = STATION_META[tile.station].name;
-      const refund = computeDemolishRefund(COSTS[tile.station]);
-      const entries = (Object.entries(refund) as Array<[ItemId, number]>).filter(([, v]) => v > 0);
-      if (!canFitAllItems(p.inventory, entries)) {
-        this.emitInvFull(p);
+      const target = this.tiles.get(tileKey(gx, gz, check.targetFloor));
+      if (!target) return;
+      target.paintColor = paintDef.paintHex;
+      if (!isCreative) consumeFromSlots(p.inventory, { [paintId]: 1 });
+      this.emitEvent({ kind: 'paint', x: wc.x, z: wc.z, text: `已刷上${paintDef.name}`, color: paintDef.paintHex, playerId: p.id });
+      return;
+    }
+
+    if (mode === 'armor') {
+      const target = this.tiles.get(tileKey(gx, gz, 0));
+      if (!target) return;
+      if (!isCreative && !canAffordSlots(p.inventory, COSTS.armor)) {
+        this.emitDenied(p, `材料不足，还缺 ${formatDeficitsShort(computeCostDeficits(p.inventory, COSTS.armor))}`);
         return;
       }
-      for (const [id, qty] of entries) insertIntoSlots(p.inventory, id, qty);
-      tile.station = null;
-      tile.stationState = 'idle';
-      tile.stationProgress = 0;
-      tile.stationTimer = 0;
-      tile.stationCount = 0;
-      tile.stationRecipe = null;
-      tile.stationLoot = [];
-      tile.stationFuelType = null;
-      tile.chestSlots = [];
-      // Close any player currently viewing this chest
-      for (const other of this.players.values()) {
-        if (other.openChestKey === key) other.openChestKey = null;
+      if (!isCreative) consumeFromSlots(p.inventory, COSTS.armor);
+      target.armored = true;
+      target.maxHp = TILE_MAX_HP + TILE_ARMOR_BONUS_HP;
+      target.hp = target.maxHp;
+      this.emitEvent({ kind: 'build', x: wc.x, z: wc.z, text: '已加固防鲨镶边!', color: '#c4d4e0', playerId: p.id });
+      return;
+    }
+
+    if (mode === 'tile' || mode === 'triangleTile' || mode === 'elevatedTile') {
+      if (
+        (mode === 'tile' || mode === 'triangleTile') &&
+        wouldTileOverlapIsland(gx, gz, this.nav, this.islands)
+      ) {
+        this.emitDenied(p, '不可穿入岛屿陆地扩建木筏', wc.x, wc.z);
+        return;
       }
+      const costKey = mode === 'triangleTile' ? 'triangleTile' : mode === 'elevatedTile' ? 'elevatedTile' : 'tile';
+      const cost = COSTS[costKey];
+      if (!isCreative && !canAffordSlots(p.inventory, cost)) {
+        this.emitDenied(p, `材料不足，还缺 ${formatDeficitsShort(computeCostDeficits(p.inventory, cost))}`);
+        return;
+      }
+      if (!isCreative) consumeFromSlots(p.inventory, cost);
+      const shape: TileShape = mode === 'triangleTile' ? 'triangle' : mode === 'elevatedTile' ? 'elevated' : 'square';
+      const created = this.makeTile(gx, gz, check.targetFloor, shape, this.tiles.size + 1);
+      this.tiles.set(tileKey(gx, gz, check.targetFloor), created);
+      if (this.tiles.size > this.maxTiles) this.maxTiles = this.tiles.size;
       this.emitEvent({
-        kind: 'demolish',
+        kind: 'build',
         x: wc.x,
         z: wc.z,
-        text: `拆除${stName} · ${formatRefundText(refund)}`,
-        color: '#e6c56d',
+        text: mode === 'elevatedTile' ? '建成 2F 楼板' : '建成地基',
+        color: '#d4be8a',
         playerId: p.id,
       });
       return;
     }
 
-    // Demolish bare raft foundation tile
-    if (this.tiles.size <= DEMOLISH_CONFIG.minTileCount) {
-      this.emitDenied(p, `最后 ${DEMOLISH_CONFIG.minTileCount} 格木筏不可拆除!`, wc.x, wc.z);
+    // Station build
+    const st = mode as StationKind;
+    const meta = STATION_META[st];
+    if (!isCreative && !isBlueprintUnlocked(meta.blueprint, this.researched, this.unlockedBlueprints)) {
+      this.emitDenied(p, `未解锁蓝图: ${meta.name}`);
       return;
     }
-    const refund = computeDemolishRefund(BUILD_COSTS.foundation_build);
-    const entries = (Object.entries(refund) as Array<[ItemId, number]>).filter(([, v]) => v > 0);
-    if (!canFitAllItems(p.inventory, entries)) {
-      this.emitInvFull(p);
+    const cost = COSTS[st];
+    if (!isCreative && !canAffordSlots(p.inventory, cost)) {
+      this.emitDenied(p, `材料不足，还缺 ${formatDeficitsShort(computeCostDeficits(p.inventory, cost))}`);
       return;
     }
-    for (const [id, qty] of entries) insertIntoSlots(p.inventory, id, qty);
-    this.tiles.delete(key);
-    this.emitEvent({
-      kind: 'demolish',
-      x: wc.x,
-      z: wc.z,
-      text: `拆除木筏 · ${formatRefundText(refund)}`,
-      color: '#e6c56d',
-      playerId: p.id,
-    });
-  }
+    const host = this.tiles.get(tileKey(gx, gz, check.targetFloor));
+    if (!host) return;
+    if (!isCreative) consumeFromSlots(p.inventory, cost);
 
-  private tryBuildOrRepair(p: InternalPlayer, gx: number, gz: number, mode: BuildMode): void {
-    if (mode === 'none' || mode === 'demolish') return;
-    if (Math.abs(gx) > MAX_RAFT_RADIUS || Math.abs(gz) > MAX_RAFT_RADIUS) return;
-    const key = tileKey(gx, gz);
-    const existing = this.tiles.get(key);
-    const wc = tileToWorld(gx, gz);
+    host.station = st;
+    host.stationState = 'idle';
+    host.stationProgress = 0;
+    host.stationTimer = 0;
+    host.stationCount = 0;
+    host.stationLoot = [];
+    host.stationToggle = st === 'sail';
+    host.stationBattery = isCreative && meta.needsPower ? 100 : 0;
+    host.stationLabel = isCreative && meta.needsPower ? 'batterySimple' : '';
+    host.stationWater = st === 'plotGrass' ? 60 : 0;
+    host.stationFuel = st === 'engine' || st === 'biofuelTank' ? 40 : 0;
+    if (st === 'storageSmall') host.chestSlots = Array(CONTAINER_CONFIG.CHEST_SMALL_SLOTS).fill(null);
+    else if (st === 'storageMedium') host.chestSlots = Array(CONTAINER_CONFIG.CHEST_MEDIUM_SLOTS).fill(null);
+    else if (st === 'locker') host.chestSlots = Array(CONTAINER_CONFIG.LOCKER_SLOTS).fill(null);
+    else host.chestSlots = [];
 
-    if (Math.hypot(wc.x - p.x, wc.z - p.z) > 6.8) {
-      this.emitDenied(p, '距离太远，无法建造', wc.x, wc.z);
-      return;
-    }
-
-    if (mode === 'tile') {
-      if (existing) {
-        if (existing.hp >= existing.maxHp) {
-          this.emitDenied(p, '该木筏满血无需修复', wc.x, wc.z);
-          return;
-        }
-        const deficits = computeCostDeficits(p.inventory, BUILD_COSTS.foundation_repair);
-        if (deficits.length > 0) {
-          this.emitDenied(p, `修复木筏 · 缺 ${formatDeficitsShort(deficits)}`, wc.x, wc.z);
-          return;
-        }
-        consumeFromSlots(p.inventory, BUILD_COSTS.foundation_repair);
-        existing.hp = existing.maxHp;
-        this.emitEvent({
-          kind: 'repair',
-          x: wc.x,
-          z: wc.z,
-          text: '修复完成',
-          color: '#a3c97b',
-          playerId: p.id,
-        });
-      } else {
-        if (!this.isAdjacentToRaft(gx, gz)) {
-          this.emitDenied(p, '扩建必须紧贴现有木筏边缘!', wc.x, wc.z);
-          return;
-        }
-        const deficits = computeCostDeficits(p.inventory, BUILD_COSTS.foundation_build);
-        if (deficits.length > 0) {
-          this.emitDenied(p, `扩建木筏 · 缺 ${formatDeficitsShort(deficits)}`, wc.x, wc.z);
-          return;
-        }
-        consumeFromSlots(p.inventory, BUILD_COSTS.foundation_build);
-        const tile = this.makeTile(gx, gz, this.tick);
-        tile.hitFlash = 0.15;
-        this.tiles.set(key, tile);
-        if (this.tiles.size > this.stats.maxTiles) this.stats.maxTiles = this.tiles.size;
-        this.emitEvent({
-          kind: 'build',
-          x: wc.x,
-          z: wc.z,
-          text: '+1 木筏',
-          color: '#c49d64',
-          playerId: p.id,
-        });
+    // Auto-link zipline posts if another unlinked post exists
+    if (st === 'ziplinePost') {
+      const other = Array.from(this.tiles.values()).find(
+        (t) => t !== host && t.station === 'ziplinePost' && !t.stationLinkKey
+      );
+      if (other) {
+        const hk = tileKey(host.gx, host.gz, host.floor);
+        const ok = tileKey(other.gx, other.gz, other.floor);
+        host.stationLinkKey = ok;
+        other.stationLinkKey = hk;
       }
-      return;
     }
-
-    if (!existing) {
-      this.emitDenied(p, '设施必须放置在木筏地板上!', wc.x, wc.z);
-      return;
-    }
-    if (existing.station) {
-      this.emitDenied(p, '该格已有设施!', wc.x, wc.z);
-      return;
-    }
-    const meta = STATION_META[mode];
-    if (!isBlueprintUnlocked(meta.blueprint, this.researched)) {
-      this.emitDenied(p, `${meta.name} 尚未解锁!`, wc.x, wc.z);
-      return;
-    }
-    const deficits = computeCostDeficits(p.inventory, COSTS[mode]);
-    if (deficits.length > 0) {
-      this.emitDenied(p, `建造${meta.short} · 缺 ${formatDeficitsShort(deficits)}`, wc.x, wc.z);
-      return;
-    }
-    consumeFromSlots(p.inventory, COSTS[mode]);
-
-    existing.station = mode;
-    existing.stationState = 'idle';
-    existing.stationProgress = 0;
-    existing.stationTimer = 0;
-    existing.stationCount = 0;
-    existing.stationRecipe = mode === 'smelter' ? 'metalIngot' : null;
-    existing.stationLoot = [];
-    existing.stationFuelType = null;
-    existing.chestSlots =
-      mode === 'storageSmall' ? Array(CONTAINER_CONFIG.CHEST_SMALL_SLOTS).fill(null) : [];
 
     this.emitEvent({
       kind: 'build',
       x: wc.x,
       z: wc.z,
-      text: `建好${meta.short}!`,
-      color: '#e0b868',
+      text: `建成 ${meta.name}`,
+      color: '#d4be8a',
       playerId: p.id,
     });
   }
 
   private tryStartSmelter(p: InternalPlayer, tile: TileState, preferred?: SmelterRecipeId): boolean {
+    const isElec = tile.station === 'electricSmelter';
+    if (isElec && tile.stationBattery <= 0) {
+      this.emitDenied(p, '电动熔炉缺电，请先手持电池按 E 装入');
+      return false;
+    }
     const candidates = preferred
-      ? [preferred, ...SMELTER_RECIPE_ORDER.filter((r) => r !== preferred)]
-      : SMELTER_RECIPE_ORDER;
+      ? [preferred]
+      : (['metalIngot', 'copperIngot', 'glass', 'vineGoo', 'explosivePowder', 'titaniumIngot'] as SmelterRecipeId[]);
     for (const rid of candidates) {
       const rec = SMELTER_RECIPES[rid];
-      if (consumeFromSlots(p.inventory, rec.input)) {
+      const cost: ResourceCost = isElec
+        ? Object.fromEntries(Object.entries(rec.input).filter(([k]) => k !== 'wood'))
+        : rec.input;
+      if (canAffordSlots(p.inventory, cost)) {
+        consumeFromSlots(p.inventory, cost);
         tile.stationRecipe = rid;
         tile.stationState = 'working';
+        tile.stationTimer = rec.duration;
         tile.stationProgress = 0;
-        tile.stationTimer = 0;
         const wc = tileToWorld(tile.gx, tile.gz);
+        this.emitEvent({ kind: 'smeltStart', x: wc.x, z: wc.z, text: `熔炼 ${rec.name}`, color: '#e09a58', playerId: p.id });
+        return true;
+      }
+    }
+    this.emitDenied(p, isElec ? '缺少可熔炼矿石/原料' : '缺少矿石或木材燃料');
+    return false;
+  }
+
+  private tryStartCooking(p: InternalPlayer, tile: TileState, recipeId: CookingRecipeId): boolean {
+    const rec = COOKING_RECIPES.find((r) => r.id === recipeId);
+    if (!rec) return false;
+    if (rec.station !== tile.station) {
+      this.emitDenied(
+        p,
+        tile.station === 'juicer' ? '榨汁机只能调制饮品！' : '烹饪锅只能煮制料理！'
+      );
+      return false;
+    }
+    const cost: ResourceCost = {};
+    for (const id of rec.ingredients) cost[id] = (cost[id] ?? 0) + 1;
+    if (rec.needsBowl) cost.clayBowl = (cost.clayBowl ?? 0) + 1;
+    if (!canAffordSlots(p.inventory, cost)) {
+      this.emitDenied(p, `缺少食材: ${formatDeficitsShort(computeCostDeficits(p.inventory, cost))}`);
+      return false;
+    }
+    consumeFromSlots(p.inventory, cost);
+    tile.stationRecipe = recipeId;
+    tile.stationState = 'working';
+    tile.stationTimer = rec.duration;
+    tile.stationProgress = 0;
+    this.emitEvent({ kind: 'cookStart', x: p.x, z: p.z, text: `开始烹制 ${rec.name}`, color: '#e8c46c', playerId: p.id });
+    return true;
+  }
+
+  private consumeWaterContainerUse(p: InternalPlayer, slotIdx: number): boolean {
+    const s = p.inventory[slotIdx];
+    if (!s) return false;
+    if (s.itemId !== 'cupFresh' && s.itemId !== 'bottleFresh' && s.itemId !== 'canteenFresh') {
+      return false;
+    }
+    if (s.durability !== undefined && s.durability > 1) {
+      s.durability -= 1;
+    } else {
+      const empty = getEmptiedContainer(s.itemId);
+      p.inventory[slotIdx] = empty ? { itemId: empty, qty: 1 } : null;
+    }
+    return true;
+  }
+
+  private isNearOceanEdge(p: InternalPlayer): boolean {
+    if (p.inWater) return true;
+    const { gx, gz } = worldToTile(p.x, p.z);
+    const dirs: ReadonlyArray<[number, number]> = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    return dirs.some(([dx, dz]) => !this.tiles.has(tileKey(gx + dx, gz + dz, 0)));
+  }
+
+  private tryDropCarriedPlayerOnBed(p: InternalPlayer): boolean {
+    if (!p.carryingPlayerId) return false;
+    const ally = this.players.get(p.carryingPlayerId);
+    if (!ally) {
+      p.carryingPlayerId = null;
+      return false;
+    }
+    // Check if near any bedSimple or hammock
+    for (const t of this.tiles.values()) {
+      if (t.station !== 'bedSimple' && t.station !== 'hammock') continue;
+      const wc = tileToWorld(t.gx, t.gz);
+      if (Math.hypot(wc.x - p.x, wc.z - p.z) <= 2.65) {
+        ally.x = wc.x;
+        ally.z = wc.z;
+        ally.floor = t.floor;
+        ally.downed = false;
+        ally.reviveProgress = 0;
+        ally.hp = 65;
+        ally.hunger = Math.max(45, ally.hunger);
+        ally.thirst = Math.max(45, ally.thirst);
+        p.carryingPlayerId = null;
         this.emitEvent({
-          kind: 'smeltStart',
+          kind: 'playerRevive',
           x: wc.x,
           z: wc.z,
-          text: `烧炼${rec.name}`,
-          color: '#e09a52',
-          playerId: p.id,
+          text: `${ally.name} 在床上无损获救!`,
+          color: '#8ac46c',
+          playerId: ally.id,
         });
         return true;
       }
     }
+    // Not near a bed: put down gently at current location
+    ally.x = p.x;
+    ally.z = p.z;
+    ally.floor = p.floor;
+    p.carryingPlayerId = null;
+    this.emitEvent({
+      kind: 'pickup',
+      x: p.x,
+      z: p.z,
+      text: `已放下 ${ally.name}（需搬到床上救援）`,
+      color: '#e0c98a',
+      playerId: p.id,
+    });
+    return true;
+  }
+
+  private tryHandleBatterySwap(p: InternalPlayer, tile: TileState): boolean {
+    const st = tile.station;
+    if (!st) return false;
+    const meta = STATION_META[st];
+    const isCharger = st === 'batteryCharger' || st === 'windTurbine';
+    const isPowered = Boolean(meta.needsPower);
+    if (!isCharger && !isPowered) return false;
+
+    const held = this.getHeldItem(p);
+    const heldIsBat = held && (held.itemId === 'batterySimple' || held.itemId === 'batteryAdv');
+    const currentBatId =
+      tile.stationLabel === 'batterySimple' || tile.stationLabel === 'batteryAdv'
+        ? (tile.stationLabel as 'batterySimple' | 'batteryAdv')
+        : null;
+    const wc = tileToWorld(tile.gx, tile.gz);
+
+    // 1. Battery charger biofuel refill when holding biofuel
+    if (st === 'batteryCharger' && held?.itemId === 'biofuel' && tile.stationFuel < 95) {
+      consumeFromSlots(p.inventory, { biofuel: 1 });
+      tile.stationFuel = Math.min(100, tile.stationFuel + 50);
+      this.emitEvent({
+        kind: 'pickup',
+        x: wc.x,
+        z: wc.z,
+        text: `充电机加注燃料 (${Math.round(tile.stationFuel)}%)`,
+        color: '#c4a641',
+        playerId: p.id,
+      });
+      return true;
+    }
+
+    // 2. Insert or swap battery when holding a battery
+    if (heldIsBat) {
+      const heldCharge = held.charge ?? 100;
+      if (isPowered && heldCharge <= 0) {
+        this.emitDenied(p, '该电池已耗尽，请先放入充电机或风力发电机充电');
+        return true;
+      }
+      if (isCharger && currentBatId) {
+        // Swap batteries in charger
+        const prevSlot = { itemId: currentBatId, qty: 1, charge: Math.round(tile.stationBattery) };
+        this.consumeOneFromSlot(p, p.selectedHotbar);
+        tile.stationLabel = held.itemId;
+        tile.stationBattery = heldCharge;
+        tile.stationState = tile.stationBattery >= 100 ? 'ready' : 'working';
+        const emptyIdx = p.inventory.findIndex((s) => s === null);
+        if (emptyIdx !== -1) p.inventory[emptyIdx] = prevSlot;
+        this.emitEvent({
+          kind: 'pickup',
+          x: wc.x,
+          z: wc.z,
+          text: `更换充电电池 (${Math.round(heldCharge)}%)`,
+          color: '#7ed498',
+          playerId: p.id,
+        });
+        return true;
+      }
+      // Put held battery into empty or powered station
+      const prevCharge = Math.round(tile.stationBattery);
+      const prevBat = currentBatId;
+      this.consumeOneFromSlot(p, p.selectedHotbar);
+      tile.stationLabel = held.itemId;
+      tile.stationBattery = heldCharge;
+      if (isCharger) tile.stationState = heldCharge >= 100 ? 'ready' : 'working';
+      if (prevBat) {
+        const emptyIdx = p.inventory.findIndex((s) => s === null);
+        if (emptyIdx !== -1) {
+          p.inventory[emptyIdx] = { itemId: prevBat, qty: 1, charge: prevCharge };
+        }
+      }
+      this.emitEvent({
+        kind: 'pickup',
+        x: wc.x,
+        z: wc.z,
+        text: isCharger
+          ? `放入电池充电 (${Math.round(heldCharge)}%)`
+          : `已装入${ITEMS[held.itemId].name} (${Math.round(heldCharge)}%)`,
+        color: '#7ed498',
+        playerId: p.id,
+      });
+      return true;
+    }
+
+    // 3. Eject battery from charger/windTurbine, OR eject depleted battery from powered station
+    if (isCharger && currentBatId) {
+      const freeIdx = p.inventory.findIndex((s) => s === null);
+      if (freeIdx === -1) {
+        this.emitInvFull(p);
+        return true;
+      }
+      const chg = Math.round(tile.stationBattery);
+      p.inventory[freeIdx] = { itemId: currentBatId, qty: 1, charge: chg };
+      tile.stationLabel = '';
+      tile.stationBattery = 0;
+      tile.stationState = 'idle';
+      tile.stationProgress = 0;
+      this.emitEvent({
+        kind: 'pickup',
+        x: wc.x,
+        z: wc.z,
+        text: `取出${ITEMS[currentBatId].name} (${chg}%)`,
+        color: '#8fd4a0',
+        playerId: p.id,
+      });
+      return true;
+    }
+
+    if (isPowered && currentBatId && tile.stationBattery <= 1) {
+      const freeIdx = p.inventory.findIndex((s) => s === null);
+      if (freeIdx === -1) {
+        this.emitInvFull(p);
+        return true;
+      }
+      p.inventory[freeIdx] = { itemId: currentBatId, qty: 1, charge: 0 };
+      tile.stationLabel = '';
+      tile.stationBattery = 0;
+      tile.stationState = 'idle';
+      this.emitEvent({
+        kind: 'pickup',
+        x: wc.x,
+        z: wc.z,
+        text: `取出空电池 (${ITEMS[currentBatId].name})`,
+        color: '#d4ab6a',
+        playerId: p.id,
+      });
+      return true;
+    }
+
+    if (isCharger) {
+      this.emitDenied(
+        p,
+        st === 'batteryCharger'
+          ? '请手持电池放入充电（或手持生物燃料加注）'
+          : '请手持电池放入风力发电机充电'
+      );
+      return true;
+    }
+
     return false;
+  }
+
+  private updateSeagulls(dt: number): void {
+    const diff = DIFFICULTY_CONFIGS[this.difficulty];
+    // Collect active crop plots & scarecrows
+    const cropTiles: TileState[] = [];
+    const scarecrows: TileState[] = [];
+    for (const t of this.tiles.values()) {
+      if (t.station === 'scarecrow') scarecrows.push(t);
+      if (
+        (t.station === 'plotSmall' ||
+          t.station === 'plotMedium' ||
+          t.station === 'plotLarge' ||
+          t.station === 'plotTree') &&
+        t.crop
+      ) {
+        cropTiles.push(t);
+      }
+    }
+
+    // Spawn periodic seagull when crops exist on raft
+    const activeGulls = this.enemies.filter((e) => e.kind === 'seagull' && e.phase !== 'dead');
+    if (cropTiles.length > 0 && activeGulls.length < 2) {
+      this.seagullSpawnTimer -= dt;
+      if (this.seagullSpawnTimer <= 0) {
+        this.seagullSpawnTimer = randRange(24, 38);
+        const ang = Math.random() * Math.PI * 2;
+        const ed = ENEMIES.seagull;
+        this.enemies.push({
+          id: this.nextEnemyId++,
+          kind: 'seagull',
+          islandId: null,
+          x: Math.cos(ang) * 16,
+          z: Math.sin(ang) * 16,
+          hp: ed.hp,
+          maxHp: ed.hp,
+          phase: 'chase',
+          timer: 2.5,
+          facingX: Math.cos(ang) > 0 ? -1 : 1,
+          hitFlash: 0,
+          isBoss: false,
+          targetPlayerId: null,
+          submerged: false,
+        });
+        this.emitEvent({
+          kind: 'seagullSquawk',
+          x: Math.cos(ang) * 8,
+          z: Math.sin(ang) * 8,
+          text: '海鸥盘旋接近作物!',
+          color: '#e0d6be',
+        });
+      }
+    }
+
+    // Drive seagull targeting: prefer scarecrow distraction over crops!
+    for (const g of activeGulls) {
+      if (!diff.hostileEnemies && cropTiles.length === 0) continue;
+      let targetTile: TileState | null = null;
+      let targetIsScarecrow = false;
+
+      if (cropTiles.length > 0) {
+        // Check if any scarecrow protects crops within 6 tiles
+        const activeScarecrow = scarecrows.find((sc) =>
+          cropTiles.some((ct) => Math.hypot(ct.gx - sc.gx, ct.gz - sc.gz) <= 6)
+        );
+        if (activeScarecrow) {
+          targetTile = activeScarecrow;
+          targetIsScarecrow = true;
+        } else {
+          // Pick closest unprotected crop
+          let bestD = Infinity;
+          for (const ct of cropTiles) {
+            const wc = tileToWorld(ct.gx, ct.gz);
+            const d = Math.hypot(wc.x - g.x, wc.z - g.z);
+            if (d < bestD) {
+              bestD = d;
+              targetTile = ct;
+            }
+          }
+        }
+      }
+
+      if (!targetTile) continue;
+      const wc = tileToWorld(targetTile.gx, targetTile.gz);
+      const dx = wc.x - g.x;
+      const dz = wc.z - g.z;
+      const dist = Math.hypot(dx, dz) || 1;
+      g.facingX = dx >= 0 ? 1 : -1;
+      if (dist > 1.0) {
+        g.x += (dx / dist) * ENEMIES.seagull.speed * dt;
+        g.z += (dz / dist) * ENEMIES.seagull.speed * dt;
+        g.phase = 'chase';
+      } else {
+        g.phase = 'attack';
+        g.timer -= dt;
+        if (g.timer <= 0) {
+          g.timer = 3.2;
+          if (targetIsScarecrow) {
+            this.emitEvent({
+              kind: 'seagullSquawk',
+              x: wc.x,
+              z: wc.z,
+              text: '稻草人成功吸引海鸥!',
+              color: '#a3d17d',
+            });
+          } else if (targetTile.crop) {
+            targetTile.crop.peckedByGull = true;
+            targetTile.crop.growth = Math.max(0, targetTile.crop.growth - 0.35);
+            if (targetTile.crop.growth <= 0.02) {
+              targetTile.crop = null;
+            }
+            this.emitEvent({
+              kind: 'seagullSquawk',
+              x: wc.x,
+              z: wc.z,
+              text: '海鸥正在啄食作物!',
+              color: '#e07a68',
+            });
+          }
+        }
+      }
+    }
   }
 
   private consumeFuelForStation(p: InternalPlayer): 'wood' | 'leaf' | null {
@@ -1750,626 +3524,1806 @@ export class RaftSimulation {
   }
 
   private tryInteract(p: InternalPlayer): void {
-    let bestTile: TileState | null = null;
-    let bestDist = 2.65;
-    let bestPriority = -1;
+    // 0. If carrying a downed teammate, place them on nearby bed/hammock to revive (or set down)
+    if (p.carryingPlayerId !== null) {
+      this.tryDropCarriedPlayerOnBed(p);
+      return;
+    }
 
-    for (const tile of this.tiles.values()) {
-      if (!tile.station || tile.station === 'researchTable') continue;
-      const wc = tileToWorld(tile.gx, tile.gz);
-      const d = Math.hypot(wc.x - p.x, wc.z - p.z);
-      if (d > bestDist) continue;
-
-      let priority = 0;
-      if (tile.station === 'storageSmall') {
-        priority = 3;
-      } else if (tile.station === 'net' && tile.stationLoot.length > 0) {
-        priority = tile.stationLoot.length >= ECONOMY_CONFIG.NET_CAPACITY ? 4 : 3;
-      } else if (tile.stationState === 'ready') {
-        priority = 4;
-      } else if (
-        tile.station === 'grillAdv' &&
-        tile.stationState === 'working' &&
-        tile.stationCount < SURVIVAL_CONFIG.GRILL_ADV_CAPACITY &&
-        countItemInSlots(p.inventory, 'rawMeat') > 0
-      ) {
-        priority = 2;
-      } else if (
-        (tile.station === 'purifier' || tile.station === 'purifierAdv') &&
-        tile.stationState === 'idle' &&
-        findAvailableFuel(p.inventory) !== null
-      ) {
-        priority = 2;
-      } else if (
-        (tile.station === 'grill' || tile.station === 'grillAdv') &&
-        tile.stationState === 'idle' &&
-        countItemInSlots(p.inventory, 'rawMeat') > 0 &&
-        findAvailableFuel(p.inventory) !== null
-      ) {
-        priority = 2;
-      } else if (tile.station === 'smelter' && tile.stationState === 'idle') {
-        if (SMELTER_RECIPE_ORDER.some((rid) => canAffordSlots(p.inventory, SMELTER_RECIPES[rid].input))) {
-          priority = 2;
-        } else continue;
-      } else {
-        continue;
-      }
-
-      if (priority > bestPriority || (priority === bestPriority && d < bestDist)) {
-        bestPriority = priority;
-        bestTile = tile;
-        bestDist = d;
+    // 0b. Pick up nearby downed teammate (essential for zero-loss Hard mode bed rescue!)
+    for (const ally of this.players.values()) {
+      if (ally.id === p.id || !ally.downed) continue;
+      const alreadyCarried = Array.from(this.players.values()).some((o) => o.carryingPlayerId === ally.id);
+      if (!alreadyCarried && Math.hypot(ally.x - p.x, ally.z - p.z) <= 2.4) {
+        p.carryingPlayerId = ally.id;
+        ally.x = p.x;
+        ally.z = p.z;
+        ally.floor = p.floor;
+        this.emitEvent({
+          kind: 'pickup',
+          x: p.x,
+          z: p.z,
+          text: `抱起 ${ally.name} · 快搬到床上救援!`,
+          color: '#f0cf7d',
+          playerId: p.id,
+        });
+        return;
       }
     }
 
-    if (!bestTile) return;
-    const wc = tileToWorld(bestTile.gx, bestTile.gz);
-    const key = tileKey(bestTile.gx, bestTile.gz);
+    // 1. Drop carried animal onto raft
+    if (p.carryingAnimalId !== null) {
+      const a = this.animals.find((it) => it.id === p.carryingAnimalId);
+      if (a) {
+        a.carriedBy = null;
+        a.onRaft = !p.inWater;
+        a.x = p.x;
+        a.z = p.z;
+        a.targetX = p.x;
+        a.targetZ = p.z;
+      }
+      p.carryingAnimalId = null;
+      this.emitEvent({ kind: 'pickup', x: p.x, z: p.z, text: '已放下牲畜', color: '#a3d17d', playerId: p.id });
+      return;
+    }
 
-    switch (bestTile.station) {
-      case 'storageSmall': {
-        p.openChestKey = p.openChestKey === key ? null : key;
-        if (p.openChestKey) {
-          this.emitEvent({ kind: 'chestOpen', x: wc.x, z: wc.z, playerId: p.id });
-        }
-        break;
+    const held = this.getHeldItem(p);
+
+    // 1b. Feed redBerry near Mama Bear via E to distract her!
+    if (held?.itemId === 'redBerry') {
+      const mama = this.enemies.find(
+        (e) =>
+          e.kind === 'mamaBear' &&
+          e.phase !== 'dead' &&
+          Math.hypot(e.x - p.x, e.z - p.z) <= 12
+      );
+      if (mama) {
+        this.consumeOneFromSlot(p, p.selectedHotbar);
+        mama.phase = 'distracted';
+        mama.timer = 16;
+        this.emitEvent({
+          kind: 'pickup',
+          x: mama.x,
+          z: mama.z,
+          text: '投放红莓引开母熊 (16s)',
+          color: '#a3d17d',
+          playerId: p.id,
+        });
+        return;
       }
-      case 'net': {
-        const remaining: ResourceKind[] = [];
-        let collectedCount = 0;
-        for (const kind of bestTile.stationLoot) {
-          const items = this.debrisToItems(kind);
-          if (!canFitAllItems(p.inventory, items)) {
-            remaining.push(kind);
-            continue;
+    }
+
+    // 2. Interact with nearby animal (pickup captured, rename with nameTag, shear, milk, collect egg)
+    for (const a of this.animals) {
+      if (Math.hypot(a.x - p.x, a.z - p.z) > 2.3) continue;
+      if (a.captured && !a.carriedBy) {
+        a.captured = false;
+        a.carriedBy = p.id;
+        p.carryingAnimalId = a.id;
+        this.emitEvent({ kind: 'pickup', x: a.x, z: a.z, text: `抱起${a.name}`, color: '#e0c98a', playerId: p.id });
+        return;
+      }
+      if (held?.itemId === 'nameTag') {
+        p.openPanel = 'sign';
+        p.openStationKey = `animal:${a.id}`;
+        return;
+      }
+      if (a.readyProduce) {
+        const def = LIVESTOCK[a.kind];
+        if (def.harvestTool && held?.itemId !== def.harvestTool) {
+          this.emitDenied(p, `需要手持${ITEMS[def.harvestTool].name}`);
+          return;
+        }
+        if (def.harvestTool === 'bucketEmpty') {
+          p.inventory[p.selectedHotbar] = { itemId: 'bucketMilk', qty: 1, durability: 3, maxDurability: 3 };
+        } else {
+          if (def.harvestTool === 'shears') {
+            this.damageToolInSlot(p, p.selectedHotbar, 1);
           }
-          for (const [id, qty] of items) insertIntoSlots(p.inventory, id, qty);
-          collectedCount += 1;
+          insertIntoSlots(p.inventory, a.readyProduce, 1);
         }
-        bestTile.stationLoot = remaining;
-        bestTile.stationCount = remaining.length;
-        bestTile.stationState = remaining.length >= ECONOMY_CONFIG.NET_CAPACITY ? 'ready' : 'idle';
-        if (collectedCount > 0) {
-          this.emitEvent({
-            kind: 'netCollect',
-            x: wc.x,
-            z: wc.z,
-            text: `收网 ×${collectedCount}`,
-            color: '#a8d48c',
-            playerId: p.id,
-          });
-        } else if (remaining.length > 0) {
-          this.emitInvFull(p);
-        }
-        break;
+        a.readyProduce = null;
+        this.emitEvent({ kind: 'animalProduce', x: a.x, z: a.z, text: `收获 ${ITEMS[def.produceItem].name}`, color: '#a3d17d', playerId: p.id });
+        return;
       }
-      case 'grill': {
-        if (bestTile.stationState === 'ready') {
+    }
+
+    // 3. Scoop saltwater in water or at raft edge (unless standing beside a ready purifier to collect fresh water!)
+    if (held && this.isNearOceanEdge(p)) {
+      const nearReadyPurifier =
+        !p.inWater &&
+        Array.from(this.tiles.values()).some((t) => {
+          if (t.station !== 'purifier' && t.station !== 'purifierAdv' && t.station !== 'electricPurifier') {
+            return false;
+          }
+          if (t.stationState !== 'ready' && t.stationWater < 30) return false;
+          const twc = tileToWorld(t.gx, t.gz);
+          return Math.hypot(twc.x - p.x, twc.z - p.z) <= 2.6;
+        });
+      if (!nearReadyPurifier) {
+        const salt = getFilledContainer(held.itemId, 'salt');
+        if (salt) {
+          p.inventory[p.selectedHotbar] = { itemId: salt, qty: 1 };
+          this.emitEvent({ kind: 'splash', x: p.x, z: p.z, text: `装满${ITEMS[salt].name}`, color: '#70a4b8', playerId: p.id });
+          return;
+        }
+      }
+    }
+
+    // 4. Interact with nearest island node
+    for (const isl of this.islands) {
+      const { lx, lz } = oceanWorldToLocal(isl.wx, isl.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+      if (Math.hypot(lx - p.x, lz - p.z) > isl.radius + 9) continue;
+      if (isl.hasTradingPost && Math.hypot(lx - p.x, lz - p.z) <= 5.5) {
+        p.openPanel = 'trading';
+        p.openStationKey = isl.id;
+        return;
+      }
+      for (const node of isl.nodes) {
+        if (node.harvested) continue;
+        if (Math.hypot(lx + node.localX - p.x, lz + node.localZ - p.z) <= 3.0) {
+          this.tryHarvestIslandNode(p, isl.id, node.id);
+          return;
+        }
+      }
+    }
+
+    // 5. Interact with nearest raft station
+    let bestTile: TileState | null = null;
+    let bestD = 2.6;
+    for (const t of this.tiles.values()) {
+      if (!t.station) continue;
+      const wc = tileToWorld(t.gx, t.gz);
+      const d = Math.hypot(wc.x - p.x, wc.z - p.z);
+      if (d < bestD) {
+        bestD = d;
+        bestTile = t;
+      }
+    }
+    if (!bestTile || !bestTile.station) return;
+    const key = tileKey(bestTile.gx, bestTile.gz, bestTile.floor);
+    const wc = tileToWorld(bestTile.gx, bestTile.gz);
+    const st = bestTile.station;
+
+    // Handle battery insert / swap / recharge / eject on any powered station or charger
+    if (this.tryHandleBatterySwap(p, bestTile)) {
+      return;
+    }
+
+    if (st === 'storageSmall' || st === 'storageMedium' || st === 'locker') {
+      p.openChestKey = key;
+      this.emitEvent({ kind: 'chestOpen', x: wc.x, z: wc.z, playerId: p.id });
+      return;
+    }
+    if (st === 'receiver') {
+      p.openPanel = 'receiver';
+      p.openStationKey = key;
+      return;
+    }
+    if (st === 'cookingPot' || st === 'juicer') {
+      if (bestTile.stationState === 'ready' && bestTile.stationRecipe) {
+        const rec = COOKING_RECIPES.find((r) => r.id === bestTile.stationRecipe);
+        if (rec) {
+          insertIntoSlots(p.inventory, rec.output, 1);
+          this.emitEvent({ kind: 'eat', x: wc.x, z: wc.z, text: `盛出 ${rec.name}!`, color: '#f0cf6e', playerId: p.id });
+        }
+        bestTile.stationState = 'idle';
+        bestTile.stationRecipe = null;
+        bestTile.stationProgress = 0;
+        return;
+      }
+      p.openPanel = 'cooking';
+      p.openStationKey = key;
+      return;
+    }
+    if (st === 'engineControls') {
+      p.openPanel = 'engine';
+      p.openStationKey = key;
+      return;
+    }
+    if (st === 'sign') {
+      p.openPanel = 'sign';
+      p.openStationKey = key;
+      return;
+    }
+    if (st === 'sail') {
+      bestTile.stationRotation = (bestTile.stationRotation + Math.PI / 4) % (Math.PI * 2);
+      bestTile.stationToggle = true;
+      this.emitEvent({ kind: 'splash', x: wc.x, z: wc.z, text: `调整船帆角度 (${Math.round((bestTile.stationRotation * 180) / Math.PI)}°)`, color: '#d4c49a', playerId: p.id });
+      return;
+    }
+    if (st === 'steeringWheel') {
+      const islandPlayerIds = new Set<string>();
+      for (const pl of this.players.values()) {
+        if (pl.floor === 0 && !this.getTileAtWorld(pl.x, pl.z, 0) && this.getDryIslandUnder(pl.x, pl.z)) {
+          islandPlayerIds.add(pl.id);
+        }
+      }
+      rotateRaftGrid90(this.tiles, this.players, this.animals, this.nav, true, {
+        debris: this.debris,
+        sharks: [this.shark, ...this.extraSharks],
+        sharkBaits: this.sharkBaits,
+        projectiles: this.projectiles,
+        enemies: this.enemies,
+        islandPlayerIds,
+      });
+      // Immediately resolve any island intersection after rotating an asymmetric raft near shore
+      resolveRaftIslandCollisions(this.nav, this.tiles, this.islands, 0.05);
+      this.emitEvent({ kind: 'splash', x: p.x, z: p.z, text: '转动舵轮 · 整船转向 90°', color: '#e0c98a', playerId: p.id });
+      return;
+    }
+    if (st === 'anchorThrow') {
+      if (!bestTile.stationToggle) {
+        bestTile.stationToggle = true;
+        this.emitEvent({ kind: 'anchorToggle', x: wc.x, z: wc.z, text: '抛下石锚', color: '#c4b898', playerId: p.id });
+      } else {
+        bestTile.station = null;
+        bestTile.stationToggle = false;
+        this.emitEvent({ kind: 'anchorToggle', x: wc.x, z: wc.z, text: '起锚（石锚消耗）', color: '#c4b898', playerId: p.id });
+      }
+      return;
+    }
+    if (st === 'anchorStationary' || st === 'anchorAdv') {
+      bestTile.stationToggle = !bestTile.stationToggle;
+      this.emitEvent({ kind: 'anchorToggle', x: wc.x, z: wc.z, text: bestTile.stationToggle ? '已下锚锁定' : '已起锚启航', color: '#a3d1c4', playerId: p.id });
+      return;
+    }
+    if (st === 'engine') {
+      if (countItemInSlots(p.inventory, 'biofuel') > 0 && bestTile.stationFuel < 90) {
+        consumeFromSlots(p.inventory, { biofuel: 1 });
+        bestTile.stationFuel = Math.min(100, bestTile.stationFuel + 60);
+      } else if (countItemInSlots(p.inventory, 'wood') > 0 && bestTile.stationFuel < 90) {
+        consumeFromSlots(p.inventory, { wood: 1 });
+        bestTile.stationFuel = Math.min(100, bestTile.stationFuel + 20);
+      }
+      bestTile.stationToggle = !bestTile.stationToggle;
+      this.emitEvent({ kind: 'engineToggle', x: wc.x, z: wc.z, text: bestTile.stationToggle ? `引擎启动 (${Math.round(bestTile.stationFuel)}%)` : '引擎关闭', color: '#d4b56a', playerId: p.id });
+      return;
+    }
+    if (st === 'stairs') {
+      p.floor = p.floor === 0 ? 1 : 0;
+      return;
+    }
+    if (st === 'wallDoor') {
+      bestTile.stationToggle = !bestTile.stationToggle;
+      return;
+    }
+    if (st === 'ziplinePost' && bestTile.stationLinkKey) {
+      p.ziplineRide = { fromKey: key, toKey: bestTile.stationLinkKey, t: 0 };
+      return;
+    }
+    if (st === 'bedSimple' || st === 'hammock') {
+      this.skipNightIfAllowed(p);
+      return;
+    }
+    if (st === 'net' || st === 'netAdv') {
+      if (bestTile.stationLoot.length === 0) return;
+      let count = 0;
+      while (bestTile.stationLoot.length > 0) {
+        const rk = bestTile.stationLoot.shift()!;
+        for (const [id, q] of this.debrisToItems(rk)) {
+          insertIntoSlots(p.inventory, id, q);
+        }
+        count++;
+      }
+      bestTile.stationCount = 0;
+      bestTile.stationState = 'idle';
+      this.emitEvent({ kind: 'netCollect', x: wc.x, z: wc.z, text: `收取收集网 ×${count}`, color: '#a3d17d', playerId: p.id });
+      return;
+    }
+    if (st === 'grill' || st === 'grillAdv' || st === 'electricGrill') {
+      const maxSlots = st === 'grill' ? 1 : SURVIVAL_CONFIG.GRILL_ADV_CAPACITY;
+      if (bestTile.stationState === 'ready') {
+        const outQty = Math.max(1, bestTile.stationCount);
+        insertIntoSlots(p.inventory, 'cookedMeat', outQty);
+        bestTile.stationState = 'idle';
+        bestTile.stationCount = 0;
+        bestTile.stationProgress = 0;
+        this.emitEvent({ kind: 'eat', x: wc.x, z: wc.z, text: `取走烤肉 ×${outQty}!`, color: '#e8b45c', playerId: p.id });
+      } else if (bestTile.stationState === 'idle' || (bestTile.stationState === 'working' && bestTile.stationCount < maxSlots)) {
+        if (st === 'electricGrill' && bestTile.stationBattery <= 0) {
+          this.emitDenied(p, '电动烤架缺电，请先装入电池');
+          return;
+        }
+        if (countItemInSlots(p.inventory, 'rawMeat') <= 0) {
+          this.emitDenied(p, '缺少生肉');
+          return;
+        }
+        if (bestTile.stationState === 'idle' && st !== 'electricGrill' && !this.consumeFuelForStation(p)) {
+          this.emitDenied(p, '缺少木板/棕榈叶燃料');
+          return;
+        }
+        // Strictly 1 raw meat -> +1 cooked meat (zero meat duplication!)
+        consumeFromSlots(p.inventory, { rawMeat: 1 });
+        bestTile.stationCount = Math.min(maxSlots, bestTile.stationCount + 1);
+        if (bestTile.stationState === 'idle') {
+          bestTile.stationState = 'working';
+          bestTile.stationTimer =
+            st === 'electricGrill'
+              ? SURVIVAL_CONFIG.GRILL_ELECTRIC_COOK_TIME
+              : st === 'grillAdv'
+                ? SURVIVAL_CONFIG.GRILL_ADV_COOK_TIME
+                : SURVIVAL_CONFIG.GRILL_COOK_TIME;
+        }
+        this.emitEvent({
+          kind: 'cookStart',
+          x: wc.x,
+          z: wc.z,
+          text: maxSlots > 1 ? `放入生肉烤制 (${bestTile.stationCount}/${maxSlots})` : '开始烤肉',
+          color: '#e09a58',
+          playerId: p.id,
+        });
+      }
+      return;
+    }
+    if (st === 'purifier' || st === 'purifierAdv' || st === 'electricPurifier') {
+      if (bestTile.stationState === 'ready' || bestTile.stationWater >= 30) {
+        if (held) {
+          const fresh = getFilledContainer(held.itemId, 'fresh');
+          if (fresh) {
+            p.inventory[p.selectedHotbar] = {
+              itemId: fresh,
+              qty: 1,
+              durability: ITEMS[fresh].maxDurability,
+              maxDurability: ITEMS[fresh].maxDurability,
+            };
+            bestTile.stationWater = Math.max(0, bestTile.stationWater - 34);
+            if (bestTile.stationWater < 10) bestTile.stationState = 'idle';
+            this.emitEvent({ kind: 'drink', x: wc.x, z: wc.z, text: `装满${ITEMS[fresh].name}!`, color: '#8ac2d4', playerId: p.id });
+            return;
+          }
+        }
+        p.thirst = Math.min(SURVIVAL_CONFIG.PLAYER_MAX_THIRST, p.thirst + SURVIVAL_CONFIG.WATER_THIRST);
+        bestTile.stationWater = Math.max(0, bestTile.stationWater - 34);
+        if (bestTile.stationWater < 10) {
           bestTile.stationState = 'idle';
           bestTile.stationProgress = 0;
-          bestTile.stationTimer = 0;
-          bestTile.stationFuelType = null;
-          p.hunger = Math.min(
-            SURVIVAL_CONFIG.PLAYER_MAX_HUNGER,
-            p.hunger + SURVIVAL_CONFIG.COOKED_MEAT_HUNGER
+        }
+        p.drinkFlash = 0.55;
+        this.emitEvent({ kind: 'drink', x: wc.x, z: wc.z, text: '直接饮用淡水 +28', color: '#8ac2d4', playerId: p.id });
+      } else if (bestTile.stationState === 'idle' && st === 'purifier') {
+        // Basic purifier requires pouring seawater from a saltwater container + fuel!
+        const isSaltHeld =
+          held && (held.itemId === 'cupSalt' || held.itemId === 'bottleSalt' || held.itemId === 'canteenSalt');
+        const saltSlotIdx = isSaltHeld
+          ? p.selectedHotbar
+          : p.inventory.findIndex(
+              (s) => s && (s.itemId === 'cupSalt' || s.itemId === 'bottleSalt' || s.itemId === 'canteenSalt')
+            );
+        if (saltSlotIdx === -1) {
+          this.emitDenied(p, '请先用空杯/水瓶/水壶到海边装满海水再倒入净水器');
+          return;
+        }
+        if (!this.consumeFuelForStation(p)) {
+          this.emitDenied(p, '缺少燃料 (1木板/2叶)');
+          return;
+        }
+        const saltItem = p.inventory[saltSlotIdx]!;
+        const emptyId = getEmptiedContainer(saltItem.itemId);
+        p.inventory[saltSlotIdx] = emptyId ? { itemId: emptyId, qty: 1 } : null;
+        bestTile.stationState = 'working';
+        bestTile.stationTimer = SURVIVAL_CONFIG.PURIFIER_DISTILL_TIME;
+        this.emitEvent({ kind: 'purifyStart', x: wc.x, z: wc.z, text: '倒入海水 · 开始蒸馏', color: '#7dbbd4', playerId: p.id });
+      } else if (st === 'electricPurifier' && bestTile.stationBattery <= 0) {
+        this.emitDenied(p, '电动净水器缺电，请先手持电池按 E 装入');
+      }
+      return;
+    }
+    if (st === 'paintMill') {
+      const FLOWER_TO_PAINT: Partial<Record<ItemId, ItemId>> = {
+        flowerRed: 'paintRed',
+        flowerYellow: 'paintYellow',
+        flowerBlue: 'paintBlue',
+        flowerWhite: 'paintWhite',
+        flowerBlack: 'paintBlack',
+      };
+      if (bestTile.stationState === 'ready' && bestTile.stationLabel) {
+        const paintId = bestTile.stationLabel as ItemId;
+        const qty = Math.max(1, bestTile.stationCount);
+        insertIntoSlots(p.inventory, paintId, qty);
+        bestTile.stationState = 'idle';
+        bestTile.stationProgress = 0;
+        bestTile.stationCount = 0;
+        bestTile.stationLabel = '';
+        this.emitEvent({ kind: 'paint', x: wc.x, z: wc.z, text: `取出 ${ITEMS[paintId].name} ×${qty}`, color: ITEMS[paintId].color, playerId: p.id });
+        return;
+      }
+      if (bestTile.stationState === 'idle') {
+        const heldFlower = held && FLOWER_TO_PAINT[held.itemId] ? held.itemId : null;
+        const flowerId =
+          heldFlower ??
+          (['flowerRed', 'flowerYellow', 'flowerBlue', 'flowerWhite', 'flowerBlack'] as ItemId[]).find(
+            (fid) => countItemInSlots(p.inventory, fid) >= 1
           );
-          p.hp = Math.min(SURVIVAL_CONFIG.PLAYER_MAX_HP, p.hp + SURVIVAL_CONFIG.COOKED_MEAT_HP);
-          p.eatFlash = 0.6;
-          this.emitEvent({
-            kind: 'eat',
-            x: wc.x,
-            z: wc.z,
-            text: `+${SURVIVAL_CONFIG.COOKED_MEAT_HUNGER} 饱食`,
-            color: '#e6b15c',
-            playerId: p.id,
-          });
-        } else if (bestTile.stationState === 'idle') {
-          if (countItemInSlots(p.inventory, 'rawMeat') < 1) {
-            this.emitDenied(p, '缺少生肉!', wc.x, wc.z);
-            return;
-          }
-          const fuel = findAvailableFuel(p.inventory);
-          if (!fuel) {
-            this.emitDenied(p, `缺少燃料 (${formatFuelOptionsText()})!`, wc.x, wc.z);
-            return;
-          }
-          consumeFromSlots(p.inventory, { rawMeat: 1, [fuel.type]: fuel.qty });
-          bestTile.stationFuelType = fuel.type;
-          bestTile.stationState = 'working';
-          bestTile.stationProgress = 0;
-          bestTile.stationTimer = 0;
-          this.emitEvent({
-            kind: 'cookStart',
-            x: wc.x,
-            z: wc.z,
-            text: `生火烤肉 (-${fuel.qty}${ITEMS[fuel.type].shortName})`,
-            color: '#e08f4c',
-            playerId: p.id,
-          });
+        if (!flowerId) {
+          this.emitDenied(p, '需要任意鲜花才能研磨颜料');
+          return;
         }
-        break;
+        consumeFromSlots(p.inventory, { [flowerId]: 1 });
+        bestTile.stationLabel = FLOWER_TO_PAINT[flowerId]!;
+        bestTile.stationCount = 3;
+        bestTile.stationState = 'working';
+        bestTile.stationTimer = 10;
+        bestTile.stationProgress = 0;
+        this.emitEvent({
+          kind: 'paint',
+          x: wc.x,
+          z: wc.z,
+          text: `投入${ITEMS[flowerId].name}研磨颜料（航行中加速）`,
+          color: ITEMS[flowerId].color,
+          playerId: p.id,
+        });
       }
-      case 'grillAdv': {
-        if (bestTile.stationState === 'ready') {
-          p.hunger = Math.min(
-            SURVIVAL_CONFIG.PLAYER_MAX_HUNGER,
-            p.hunger + SURVIVAL_CONFIG.COOKED_MEAT_ADV_HUNGER
-          );
-          p.hp = Math.min(SURVIVAL_CONFIG.PLAYER_MAX_HP, p.hp + SURVIVAL_CONFIG.COOKED_MEAT_ADV_HP);
-          p.eatFlash = 0.65;
-          bestTile.stationCount = Math.max(0, bestTile.stationCount - 1);
-          if (bestTile.stationCount <= 0) {
-            bestTile.stationState = 'idle';
-            bestTile.stationProgress = 0;
-            bestTile.stationTimer = 0;
-            bestTile.stationFuelType = null;
-          }
-          this.emitEvent({
-            kind: 'eat',
-            x: wc.x,
-            z: wc.z,
-            text: `+${SURVIVAL_CONFIG.COOKED_MEAT_ADV_HUNGER} 饱食`,
-            color: '#f0c46c',
-            playerId: p.id,
-          });
-        } else if (bestTile.stationCount < SURVIVAL_CONFIG.GRILL_ADV_CAPACITY) {
-          if (countItemInSlots(p.inventory, 'rawMeat') < 1) return;
-          if (bestTile.stationState === 'idle') {
-            const fuel = this.consumeFuelForStation(p);
-            if (!fuel) return;
-            bestTile.stationFuelType = fuel;
-          }
-          consumeFromSlots(p.inventory, { rawMeat: 1 });
-          bestTile.stationCount += 1;
-          if (bestTile.stationState === 'idle') {
-            bestTile.stationState = 'working';
-            bestTile.stationProgress = 0;
-            bestTile.stationTimer = 0;
-          }
-          this.emitEvent({
-            kind: 'cookStart',
-            x: wc.x,
-            z: wc.z,
-            text: `加肉烤制 (${bestTile.stationCount}/2)`,
-            color: '#e08f4c',
-            playerId: p.id,
-          });
-        }
-        break;
-      }
-      case 'purifier':
-      case 'purifierAdv': {
-        const isAdv = bestTile.station === 'purifierAdv';
-        if (bestTile.stationState === 'ready') {
-          bestTile.stationState = 'idle';
-          bestTile.stationProgress = 0;
-          bestTile.stationTimer = 0;
-          bestTile.stationFuelType = null;
-          const thGain = isAdv ? SURVIVAL_CONFIG.WATER_ADV_THIRST : SURVIVAL_CONFIG.WATER_THIRST;
-          const hpGain = isAdv ? SURVIVAL_CONFIG.WATER_ADV_HP : SURVIVAL_CONFIG.WATER_HP;
-          p.thirst = Math.min(SURVIVAL_CONFIG.PLAYER_MAX_THIRST, p.thirst + thGain);
-          p.hp = Math.min(SURVIVAL_CONFIG.PLAYER_MAX_HP, p.hp + hpGain);
-          p.drinkFlash = 0.6;
-          this.emitEvent({
-            kind: 'drink',
-            x: wc.x,
-            z: wc.z,
-            text: `+${thGain} 水分`,
-            color: '#82c5db',
-            playerId: p.id,
-          });
-        } else if (bestTile.stationState === 'idle') {
-          const fuel = this.consumeFuelForStation(p);
-          if (!fuel) {
-            this.emitDenied(p, `缺少燃料 (${formatFuelOptionsText()})!`, wc.x, wc.z);
-            return;
-          }
-          bestTile.stationFuelType = fuel;
-          bestTile.stationState = 'working';
-          bestTile.stationProgress = 0;
-          bestTile.stationTimer = 0;
-          this.emitEvent({
-            kind: 'purifyStart',
-            x: wc.x,
-            z: wc.z,
-            text: `生火蒸馏 (-${fuel === 'wood' ? '1木' : '2叶'})`,
-            color: '#7dbad1',
-            playerId: p.id,
-          });
-        }
-        break;
-      }
-      case 'smelter': {
-        if (bestTile.stationState === 'ready') {
-          const rec = bestTile.stationRecipe
-            ? SMELTER_RECIPES[bestTile.stationRecipe]
-            : SMELTER_RECIPES.metalIngot;
-          if (!canFitInSlots(p.inventory, rec.outputKey, 1)) {
-            this.emitInvFull(p);
-            return;
-          }
+      return;
+    }
+    if (st === 'smelter' || st === 'electricSmelter') {
+      if (bestTile.stationState === 'ready' && bestTile.stationRecipe) {
+        const rec = SMELTER_RECIPES[bestTile.stationRecipe as SmelterRecipeId];
+        if (rec) {
           insertIntoSlots(p.inventory, rec.outputKey, 1);
-          bestTile.stationState = 'idle';
-          bestTile.stationProgress = 0;
-          bestTile.stationTimer = 0;
-          this.emitEvent({
-            kind: 'pickup',
-            x: wc.x,
-            z: wc.z,
-            text: `+1 ${rec.name}`,
-            color: '#e6deca',
-            playerId: p.id,
-          });
-        } else if (bestTile.stationState === 'idle') {
-          this.tryStartSmelter(p, bestTile, bestTile.stationRecipe ?? undefined);
+          this.emitEvent({ kind: 'smeltDone', x: wc.x, z: wc.z, text: `取出 ${rec.name}`, color: '#d9e3eb', playerId: p.id });
         }
-        break;
+        bestTile.stationState = 'idle';
+        bestTile.stationRecipe = null;
+        bestTile.stationProgress = 0;
+      } else if (bestTile.stationState === 'idle') {
+        this.tryStartSmelter(p, bestTile);
+      }
+      return;
+    }
+    if (st === 'beehive' && bestTile.stationCount > 0) {
+      insertIntoSlots(p.inventory, 'honeycomb', bestTile.stationCount);
+      this.emitEvent({ kind: 'pickup', x: wc.x, z: wc.z, text: `收获蜂巢 ×${bestTile.stationCount}`, color: '#e0b84c', playerId: p.id });
+      bestTile.stationCount = 0;
+      bestTile.stationState = 'idle';
+      return;
+    }
+    if (st === 'birdNest' && bestTile.stationCount > 0) {
+      insertIntoSlots(p.inventory, 'feather', bestTile.stationCount);
+      insertIntoSlots(p.inventory, 'egg', Math.max(1, Math.floor(bestTile.stationCount / 2)));
+      bestTile.stationCount = 0;
+      bestTile.stationState = 'idle';
+      this.emitEvent({ kind: 'pickup', x: wc.x, z: wc.z, text: '收获鸟蛋与羽毛', color: '#d9d0be', playerId: p.id });
+      return;
+    }
+    if (st === 'biofuelRefiner' || st === 'biofuelRefinerAdv') {
+      const isAdv = st === 'biofuelRefinerAdv';
+      if (bestTile.stationState === 'ready') {
+        const outQty = Math.max(1, bestTile.stationCount);
+        insertIntoSlots(p.inventory, 'biofuel', outQty);
+        bestTile.stationCount = 0;
+        bestTile.stationState = 'idle';
+        this.emitEvent({ kind: 'pickup', x: wc.x, z: wc.z, text: `取出生物燃料 ×${outQty}!`, color: '#c4a641', playerId: p.id });
+      } else if (bestTile.stationState === 'idle') {
+        if (isAdv && bestTile.stationBattery <= 0) {
+          this.emitDenied(p, '高级精炼器缺电，请先装入电池');
+          return;
+        }
+        if (countItemInSlots(p.inventory, 'honeyJar') <= 0) {
+          this.emitDenied(p, '需要 蜂蜜罐×1 + 任意生肉/鱼类/动物头骨');
+          return;
+        }
+        const RAW_FEEDSTOCK: ReadonlyArray<{ id: ItemId; yield: number }> = [
+          { id: 'sharkHead', yield: 2 },
+          { id: 'bearHead', yield: 2 },
+          { id: 'boarHead', yield: 2 },
+          { id: 'hyenaHead', yield: 2 },
+          { id: 'pufferHead', yield: 2 },
+          { id: 'rawMeat', yield: 1 },
+          { id: 'rawSalmon', yield: 1 },
+          { id: 'rawCatfish', yield: 1 },
+          { id: 'rawFish', yield: 1 },
+          { id: 'rawDrumstick', yield: 1 },
+          { id: 'rawPomfret', yield: 1 },
+          { id: 'rawTilapia', yield: 1 },
+          { id: 'rawMackerel', yield: 1 },
+          { id: 'rawPuffer', yield: 1 },
+          { id: 'rareFishT1', yield: 2 },
+          { id: 'rareFishT2', yield: 2 },
+          { id: 'rareFishT3', yield: 3 },
+        ];
+        const heldMatch = held ? RAW_FEEDSTOCK.find((f) => f.id === held.itemId) : undefined;
+        const chosen = heldMatch ?? RAW_FEEDSTOCK.find((f) => countItemInSlots(p.inventory, f.id) > 0);
+        if (!chosen) {
+          this.emitDenied(p, '需要任意生肉/鱼类/动物头骨作为原料');
+          return;
+        }
+        consumeFromSlots(p.inventory, { honeyJar: 1, [chosen.id]: 1 });
+        bestTile.stationCount = chosen.yield * (isAdv ? 2 : 1);
+        bestTile.stationState = 'working';
+        bestTile.stationTimer = 14;
+        this.emitEvent({
+          kind: 'cookStart',
+          x: wc.x,
+          z: wc.z,
+          text: `投入${ITEMS[chosen.id].name}提炼燃油 (预计 ×${bestTile.stationCount})`,
+          color: '#c4a641',
+          playerId: p.id,
+        });
+      }
+      return;
+    }
+    if (st === 'biofuelTank' && countItemInSlots(p.inventory, 'biofuel') > 0) {
+      consumeFromSlots(p.inventory, { biofuel: 1 });
+      bestTile.stationFuel = Math.min(100, bestTile.stationFuel + 50);
+      this.emitEvent({ kind: 'pickup', x: wc.x, z: wc.z, text: `注入燃料 (${Math.round(bestTile.stationFuel)}%)`, color: '#c4a641', playerId: p.id });
+      return;
+    }
+    if (st === 'waterTank' && held && (held.itemId === 'cupFresh' || held.itemId === 'bottleFresh' || held.itemId === 'canteenFresh')) {
+      if (this.consumeWaterContainerUse(p, p.selectedHotbar)) {
+        bestTile.stationWater = Math.min(100, bestTile.stationWater + 34);
+        this.emitEvent({ kind: 'drink', x: wc.x, z: wc.z, text: `注入淡水 (${Math.round(bestTile.stationWater)}%)`, color: '#8ac2d4', playerId: p.id });
+      }
+      return;
+    }
+    if (st === 'recycler') {
+      if (bestTile.stationState === 'ready' && bestTile.stationCount > 0) {
+        insertIntoSlots(p.inventory, 'trashCube', bestTile.stationCount);
+        bestTile.stationCount = 0;
+        bestTile.stationState = 'idle';
+        this.emitEvent({ kind: 'pickup', x: wc.x, z: wc.z, text: '取出垃圾方块!', color: '#9c9689', playerId: p.id });
+      } else if (bestTile.stationState === 'idle') {
+        if (bestTile.stationBattery <= 0) {
+          this.emitDenied(p, '回收机缺电，请先手持电池按 E 装入');
+          return;
+        }
+        const input = RECYCLER_INPUTS.find((id) => countItemInSlots(p.inventory, id) >= 5);
+        if (!input) {
+          this.emitDenied(p, '需要至少 5 份可回收材料');
+          return;
+        }
+        consumeFromSlots(p.inventory, { [input]: 5 });
+        bestTile.stationState = 'working';
+        bestTile.stationTimer = 12;
+      }
+      return;
+    }
+    if (st === 'plotSmall' || st === 'plotMedium' || st === 'plotLarge' || st === 'plotTree') {
+      if (bestTile.crop && bestTile.crop.growth >= 1) {
+        insertIntoSlots(p.inventory, bestTile.crop.cropId, bestTile.station === 'plotLarge' ? 3 : 2);
+        insertIntoSlots(p.inventory, bestTile.crop.seedId, 1);
+        bestTile.crop = null;
+        this.emitEvent({ kind: 'pickup', x: wc.x, z: wc.z, text: '收获作物!', color: '#a3d17d', playerId: p.id });
+        return;
+      }
+      if (bestTile.crop && held && (held.itemId === 'cupFresh' || held.itemId === 'bottleFresh' || held.itemId === 'canteenFresh')) {
+        if (this.consumeWaterContainerUse(p, p.selectedHotbar)) {
+          bestTile.crop.water = 1;
+          this.emitEvent({ kind: 'drink', x: wc.x, z: wc.z, text: '已浇水', color: '#8ac2d4', playerId: p.id });
+        }
+        return;
+      }
+      if (!bestTile.crop && held && SEED_TO_CROP[held.itemId]) {
+        const info = SEED_TO_CROP[held.itemId]!;
+        consumeFromSlots(p.inventory, { [held.itemId]: 1 });
+        bestTile.crop = {
+          seedId: held.itemId,
+          cropId: info.cropId,
+          growth: 0,
+          water: this.clock.weather === 'rain' ? 1 : 0.65,
+          isTree: info.isTree,
+          isFlower: info.isFlower,
+          peckedByGull: false,
+        };
+        this.emitEvent({ kind: 'build', x: wc.x, z: wc.z, text: '已播种', color: '#8cc46c', playerId: p.id });
+        return;
+      }
+    }
+    if (st === 'plotGrass' && held && (held.itemId === 'cupFresh' || held.itemId === 'bottleFresh' || held.itemId === 'canteenFresh')) {
+      if (this.consumeWaterContainerUse(p, p.selectedHotbar)) {
+        bestTile.stationWater = 100;
+        this.emitEvent({ kind: 'drink', x: wc.x, z: wc.z, text: '草地已浇水', color: '#8ac2d4', playerId: p.id });
       }
     }
   }
 
-  private trySpearAttack(
-    p: InternalPlayer,
-    spearId: 'spearWood' | 'spearMetal',
-    slotIdx: number
-  ): void {
-    const spStats = SPEAR_STATS[spearId];
-    if (p.spearCooldown > 0) return;
-    p.spearCooldown = spStats.cooldown;
+  private trySpearAttack(p: InternalPlayer, aimX: number, aimZ: number): void {
+    const spearId = this.getHeldSpearId(p);
+    if (!spearId || p.spearCooldown > 0) return;
+    const spec = SPEAR_STATS[spearId];
+    p.spearCooldown = spec.cooldown;
     p.spearSwing = 0.24;
+    const ang = Math.atan2(aimZ - p.z, aimX - p.x);
+    p.aimAngle = ang;
+    const hitX = p.x + Math.cos(ang) * Math.min(spec.range, 2.5);
+    const hitZ = p.z + Math.sin(ang) * Math.min(spec.range, 2.5);
 
-    const s = this.shark;
-    if (s.phase === 'dead') return;
-
-    const fwdX = Math.cos(p.aimAngle);
-    const fwdZ = Math.sin(p.aimAngle);
-    const rx = s.x - p.x;
-    const rz = s.z - p.z;
-    const along = rx * fwdX + rz * fwdZ;
-    const perp = Math.abs(rx * -fwdZ + rz * fwdX);
-
-    const hitRadiusBonus =
-      s.phase === 'biting' || s.phase === 'windup' || s.phase === 'approaching' ? 1.15 : 0.75;
-    if (
-      along >= -0.4 &&
-      along <= spStats.range + hitRadiusBonus &&
-      perp <= SPEAR_ARC_HALF_WIDTH + 0.65
-    ) {
-      s.hp -= spStats.damage;
-      s.hitFlash = SHARK_CONFIG.HIT_FLASH_TIME;
-      s.staggerHits += 1;
-      p.sharkHits += 1;
-
-      // Deduct durability ONLY on valid hit!
-      this.damageToolInSlot(p, slotIdx, 1);
-
-      if (s.hp <= 0) {
-        s.phase = 'dead';
-        s.deadY = 0;
-        s.targetTileKey = null;
-        s.targetPlayerId = null;
-        s.phaseTimer = randRange(SHARK_CONFIG.RESPAWN_MIN, SHARK_CONFIG.RESPAWN_MAX);
-        this.stats.sharksKilled += 1;
-
-        const drops = 3 + (Math.random() < 0.5 ? 1 : 0);
-        for (let i = 0; i < drops; i++) {
-          const ang = (i / drops) * Math.PI * 2 + Math.random() * 0.4;
-          const distToOrigin = Math.hypot(s.x, s.z) || 1;
-          const mx = s.x + (-s.x / distToOrigin) * 0.8 + Math.cos(ang) * 0.6;
-          const mz = s.z + (-s.z / distToOrigin) * 0.8 + Math.sin(ang) * 0.6;
-          const meat = this.spawnDebrisAt('sharkMeat', mx, mz);
-          meat.vz = 0.22 + Math.random() * 0.22;
+    // Hit enemies
+    for (const e of this.enemies) {
+      if (e.phase === 'dead') continue;
+      if (Math.hypot(e.x - hitX, e.z - hitZ) <= (e.isBoss ? 2.6 : 1.9)) {
+        const rawDmg = spec.damage * 2;
+        const dealt =
+          e.kind === 'rhinoShark' && !e.armorBroken
+            ? Math.max(1, Math.round(rawDmg * 0.4))
+            : rawDmg;
+        e.hp -= dealt;
+        e.hitFlash = 0.2;
+        this.damageToolInSlot(p, p.selectedHotbar, 1);
+        if (e.hp <= 0) {
+          e.phase = 'dead';
+          this.enemiesKilled += 1;
+          for (const l of ENEMIES[e.kind].loot) {
+            if (Math.random() <= l.chance) insertIntoSlots(p.inventory, l.itemId, l.qty);
+          }
+          this.emitEvent({ kind: 'bossDefeat', x: e.x, z: e.z, text: `击败 ${ENEMIES[e.kind].name}!`, color: '#f0cf6e', playerId: p.id });
+        } else {
+          this.emitEvent({
+            kind: 'sharkHit',
+            x: e.x,
+            z: e.z,
+            text: e.kind === 'rhinoShark' && !e.armorBroken ? `-${dealt} (重甲!引去撞柱)` : `-${dealt}`,
+            color: '#e8c48e',
+            playerId: p.id,
+          });
         }
+        return;
+      }
+    }
 
-        this.emitEvent({
-          kind: 'sharkKill',
-          x: s.x,
-          z: s.z,
-          text: `击杀鲨鱼! +${drops}鲨鱼肉`,
-          color: '#e8c476',
-          playerId: p.id,
-        });
-      } else {
-        this.emitEvent({
-          kind: 'sharkHit',
-          x: s.x,
-          z: s.z,
-          text: `-${spStats.damage}`,
-          color: spearId === 'spearMetal' ? '#f0cf7d' : '#f2ece1',
-          playerId: p.id,
-        });
-        // Strong knockback recoil when interrupting windup or biting!
-        if ((s.phase === 'biting' || s.phase === 'windup') && s.staggerHits >= spStats.staggerHits) {
-          s.staggerHits = 0;
-          s.phase = 'recoil';
-          s.phaseTimer = SHARK_CONFIG.RECOIL_TIME;
-          s.biteAnim = 0;
-          s.windupProgress = 0;
+    // Hit shark(s)
+    const sharks = [this.shark, ...this.extraSharks];
+    for (const s of sharks) {
+      if (s.phase === 'dead') continue;
+      const d = Math.hypot(s.x - hitX, s.z - hitZ);
+      if (d <= SPEAR_ARC_HALF_WIDTH + 0.7 || Math.hypot(s.x - p.x, s.z - p.z) <= spec.range + 0.6) {
+        s.hp -= spec.damage;
+        s.hitFlash = SHARK_CONFIG.HIT_FLASH_TIME;
+        p.sharkHits += 1;
+        this.damageToolInSlot(p, p.selectedHotbar, 1);
+        this.emitEvent({ kind: 'sharkHit', x: s.x, z: s.z, text: `-${spec.damage}`, color: '#f0d8a8', playerId: p.id });
+        if (s.phase === 'telegraph' || s.phase === 'bite') {
+          s.staggerHits += 1;
+          const interruptNeed =
+            s.phase === 'bite' ? 1 : Math.min(spec.staggerHits, SHARK_CONFIG.INTERRUPT_HITS_BASE);
+          if (s.staggerHits >= interruptNeed) {
+            s.staggerHits = 0;
+            const wasPlayerTarget = Boolean(s.targetPlayerId);
+            s.targetTileKey = null;
+            s.targetPlayerId = null;
+            s.biteResolved = true;
+            s.windupProgress = 0;
+            s.phase = 'retreat';
+            s.phaseTimer = SHARK_CONFIG.RETREAT_DURATION;
+            s.biteCooldown = wasPlayerTarget
+              ? randRange(SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MIN, SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MAX)
+              : randRange(SHARK_CONFIG.BITE_COOLDOWN_MIN, SHARK_CONFIG.BITE_COOLDOWN_MAX);
+            this.emitEvent({
+              kind: 'sharkHit',
+              x: s.x,
+              z: s.z,
+              text: '打断击退!',
+              color: '#a3d17d',
+              playerId: p.id,
+            });
+          }
         }
+        if (s.hp <= 0) {
+          s.hp = 0;
+          s.phase = 'dead';
+          s.phaseTimer = randRange(SHARK_CONFIG.RESPAWN_MIN, SHARK_CONFIG.RESPAWN_MAX);
+          this.sharksKilled += 1;
+          insertIntoSlots(p.inventory, 'rawMeat', 3);
+          if (Math.random() < 0.6) insertIntoSlots(p.inventory, 'sharkHead', 1);
+          this.emitEvent({ kind: 'sharkKill', x: s.x, z: s.z, text: '击杀鲨鱼! 生肉+3', color: '#f0cf6e', playerId: p.id });
+          // Hard mode multi-shark spawn chance
+          const diff = DIFFICULTY_CONFIGS[this.difficulty];
+          if (diff.multiSharkChance > 0 && this.extraSharks.length < 1 && Math.random() < diff.multiSharkChance) {
+            this.extraSharks.push(this.createInitialShark(this.players.size, Math.PI));
+          }
+        }
+        return;
       }
     }
   }
 
   private updateSharkLobby(dt: number): void {
     const s = this.shark;
-    s.orbitRadius = 6.2;
-    s.orbitAngle += dt * 0.42 * s.orbitDir;
-    const targetX = Math.cos(s.orbitAngle) * s.orbitRadius;
-    const targetZ = Math.sin(s.orbitAngle) * s.orbitRadius;
-    s.angle = Math.atan2(targetZ - s.z, targetX - s.x);
-    s.x = targetX;
-    s.z = targetZ;
+    s.orbitAngle += dt * 0.45 * s.orbitDir;
+    s.x = Math.cos(s.orbitAngle) * 7.8;
+    s.z = Math.sin(s.orbitAngle) * 7.8;
+    s.angle = s.orbitAngle + (s.orbitDir > 0 ? Math.PI * 0.5 : -Math.PI * 0.5);
   }
 
-  private updateShark(dt: number): void {
-    const s = this.shark;
+  private keepSharkOutOfIslands(s: SharkState): void {
+    const wp = localToOceanWorld(s.x, s.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+    for (let i = 0; i < this.islands.length; i++) {
+      const col = getIslandCollider(this.islands[i]);
+      if (!col.active) continue;
+      const dx = wp.wx - col.wx;
+      const dz = wp.wz - col.wz;
+      const lim = Math.max(col.coreRadius, col.visualRadius) + 1.25;
+      if (dx * dx + dz * dz < lim * lim) {
+        const d = Math.hypot(dx, dz) || 1;
+        const outWx = col.wx + (dx / d) * (lim + 0.15);
+        const outWz = col.wz + (dz / d) * (lim + 0.15);
+        const loc = oceanWorldToLocal(outWx, outWz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+        s.x = loc.lx;
+        s.z = loc.lz;
+      }
+    }
+  }
+
+  private enterSharkRetreat(s: SharkState, wasPlayerTarget: boolean): void {
+    s.phase = 'retreat';
+    s.phaseTimer = SHARK_CONFIG.RETREAT_DURATION;
+    s.biteCooldown = wasPlayerTarget
+      ? randRange(SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MIN, SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MAX)
+      : randRange(SHARK_CONFIG.BITE_COOLDOWN_MIN, SHARK_CONFIG.BITE_COOLDOWN_MAX);
+    s.targetTileKey = null;
+    s.targetPlayerId = null;
+    s.windupProgress = 0;
+    s.staggerHits = 0;
+    s.biteResolved = true;
+  }
+
+  /**
+   * Explicit Raft-like Shark State Machine:
+   * PATROL -> APPROACH -> TELEGRAPH -> BITE (strict single settlement) -> RETREAT -> COOLDOWN -> PATROL
+   */
+  private updateShark(s: SharkState, dt: number): void {
+    const diff = DIFFICULTY_CONFIGS[this.difficulty];
     if (s.hitFlash > 0) s.hitFlash = Math.max(0, s.hitFlash - dt);
-    if (s.biteAnim > 0) s.biteAnim = Math.max(0, s.biteAnim - dt * 2.8);
+    if (s.biteAnim > 0) s.biteAnim = Math.max(0, s.biteAnim - dt * 2.6);
 
     if (s.phase === 'dead') {
-      s.deadY = Math.max(-1.6, s.deadY - dt * 0.7);
       s.phaseTimer -= dt;
+      s.deadY = Math.max(-1.6, s.deadY - dt * 0.9);
       if (s.phaseTimer <= 0) {
-        const outerR = this.getRaftOuterRadius() + 3.2;
-        const maxHp = SHARK_CONFIG.getMaxHp(this.players.size);
-        s.phase = 'circling';
-        s.hp = maxHp;
-        s.maxHp = maxHp;
-        s.deadY = 0;
-        s.staggerHits = 0;
-        s.windupProgress = 0;
-        s.orbitAngle = Math.random() * Math.PI * 2;
-        s.orbitDir = Math.random() < 0.5 ? 1 : -1;
-        s.orbitRadius = outerR;
-        s.x = Math.cos(s.orbitAngle) * outerR;
-        s.z = Math.sin(s.orbitAngle) * outerR;
-        s.phaseTimer = randRange(SHARK_CONFIG.CIRCLE_DURATION_MIN, SHARK_CONFIG.CIRCLE_DURATION_MAX);
+        const next = this.createInitialShark(Math.max(1, this.players.size));
+        Object.assign(s, next);
       }
       return;
     }
 
-    for (const p of this.players.values()) {
-      if (p.inWater && !p.downed && p.sharkPlayerBiteCd <= 0) {
-        if (Math.hypot(p.x - s.x, p.z - s.z) < 1.55) {
-          p.hp = Math.max(0, p.hp - SHARK_CONFIG.PLAYER_BITE_DAMAGE);
-          p.hitFlash = 0.25;
-          p.sharkPlayerBiteCd = 1.9;
-          s.biteAnim = 1;
-          this.emitEvent({
-            kind: 'playerHurt',
-            x: p.x,
-            z: p.z,
-            text: `-${SHARK_CONFIG.PLAYER_BITE_DAMAGE}`,
-            color: '#d9574a',
-            playerId: p.id,
-          });
+    // Shark bait overrides aggression for 60s
+    if (this.sharkBaits.length > 0) {
+      const bait = this.sharkBaits[0];
+      const dx = bait.x - s.x;
+      const dz = bait.z - s.z;
+      const d = Math.hypot(dx, dz) || 1;
+      s.phase = 'bait';
+      s.targetTileKey = null;
+      s.targetPlayerId = null;
+      s.aggroSuppressed = true;
+      if (d > 1.0) {
+        s.x += (dx / d) * 4.5 * dt;
+        s.z += (dz / d) * 4.5 * dt;
+      }
+      s.angle = Math.atan2(dz, dx);
+      this.keepSharkOutOfIslands(s);
+      return;
+    }
+    if (s.phase === 'bait') {
+      s.phase = 'cooldown';
+      s.biteCooldown = Math.max(s.biteCooldown, 12);
+      s.phaseTimer = s.biteCooldown;
+    }
+
+    if (!diff.hostileEnemies) {
+      s.phase = 'patrol';
+      s.aggroSuppressed = true;
+      s.orbitAngle += dt * 0.4 * s.orbitDir;
+      const r = this.getRaftOuterRadius() + 3.5;
+      s.x = Math.cos(s.orbitAngle) * r;
+      s.z = Math.sin(s.orbitAngle) * r;
+      s.angle = s.orbitAngle + (s.orbitDir > 0 ? Math.PI * 0.5 : -Math.PI * 0.5);
+      this.keepSharkOutOfIslands(s);
+      return;
+    }
+
+    // Evaluate aggro suppression rules:
+    // - If all active players are ashore / far from raft (> 18m), suppress unattended raft biting
+    // - If raft is anchored or docked near an island, slow down bite cooldown tick rate
+    const activePlayers = Array.from(this.players.values()).filter((p) => !p.downed);
+    const raftOuterR = this.getRaftOuterRadius();
+    const allPlayersAwayFromRaft =
+      activePlayers.length > 0 &&
+      activePlayers.every(
+        (p) => !this.getTileAtWorld(p.x, p.z, p.floor) && (Boolean(this.getDryIslandUnder(p.x, p.z)) || Math.hypot(p.x, p.z) > raftOuterR + 14)
+      );
+    const nearIslandOrAnchored =
+      this.nav.anchored || this.nearestIslandClearance < SHARK_CONFIG.ISLAND_SAFE_DIST;
+    s.aggroSuppressed = allPlayersAwayFromRaft;
+
+    const findValidSwimmer = (): InternalPlayer | undefined => {
+      let best: InternalPlayer | undefined;
+      let bestD = Infinity;
+      for (const p of activePlayers) {
+        if (!p.inWater || this.debugFlags.godMode) continue;
+        if (Math.hypot(p.x, p.z) > raftOuterR + SHARK_CONFIG.PLAYER_AGGRO_MAX_DIST) continue;
+        const wp = localToOceanWorld(p.x, p.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+        if (isPointInsideIslandCore(wp.wx, wp.wz, this.islands, 0.8)) continue;
+        const d = Math.hypot(p.x - s.x, p.z - s.z);
+        if (d < bestD) {
+          bestD = d;
+          best = p;
         }
       }
-    }
+      return best;
+    };
 
-    if (s.phase === 'circling') {
-      s.windupProgress = 0;
-      const targetR = this.getRaftOuterRadius() + 2.55;
-      s.orbitRadius += (targetR - s.orbitRadius) * dt * 1.5;
-      const wobble = Math.sin(this.time * 1.4) * 0.45;
-      s.orbitAngle += (2.5 / Math.max(3, s.orbitRadius)) * dt * s.orbitDir;
-      const nx = Math.cos(s.orbitAngle) * (s.orbitRadius + wobble);
-      const nz = Math.sin(s.orbitAngle) * (s.orbitRadius + wobble);
-      s.angle = Math.atan2(nz - s.z, nx - s.x);
-      s.x = nx;
-      s.z = nz;
-
+    // 1. RETREAT: actively swim away from raft/player after bite or spear interrupt
+    if (s.phase === 'retreat') {
       s.phaseTimer -= dt;
-      if (s.phaseTimer <= 0 && this.tiles.size > 0) {
-        const exposed = this.getExposedEdgeTiles();
-        const chosen = exposed[Math.floor(Math.random() * exposed.length)];
-        s.targetTileKey = tileKey(chosen.gx, chosen.gz);
-        s.phase = 'approaching';
-        s.staggerHits = 0;
+      s.x -= Math.cos(s.angle) * SHARK_CONFIG.RETREAT_SPEED * dt;
+      s.z -= Math.sin(s.angle) * SHARK_CONFIG.RETREAT_SPEED * dt;
+      this.keepSharkOutOfIslands(s);
+      if (s.phaseTimer <= 0) {
+        s.orbitAngle = Math.atan2(s.z, s.x);
+        s.phase = 'cooldown';
+        s.phaseTimer = Math.max(1, s.biteCooldown);
       }
       return;
     }
 
-    const targetTile = s.targetTileKey ? this.tiles.get(s.targetTileKey) : undefined;
-    if (!targetTile) {
-      s.phase = 'circling';
-      s.targetTileKey = null;
-      s.windupProgress = 0;
-      s.phaseTimer = 10 + Math.random() * 6;
+    // 2. COOLDOWN / PATROL: orbit smoothly while ticking independent biteCooldown
+    if (s.phase === 'cooldown' || s.phase === 'patrol') {
+      const cdRate = allPlayersAwayFromRaft
+        ? 0
+        : nearIslandOrAnchored
+          ? SHARK_CONFIG.ANCHORED_COOLDOWN_RATE
+          : 1.0;
+
+      if (s.biteCooldown > 0) {
+        s.biteCooldown = Math.max(0, s.biteCooldown - dt * cdRate);
+      }
+      s.phaseTimer = s.biteCooldown;
+      if (s.phase === 'cooldown' && s.biteCooldown <= 6) {
+        s.phase = 'patrol';
+      }
+
+      const r = raftOuterR + 3.4;
+      s.orbitAngle += dt * 0.44 * s.orbitDir;
+      const targetOx = Math.cos(s.orbitAngle) * r;
+      const targetOz = Math.sin(s.orbitAngle) * r;
+      const orbitBlend = Math.min(1, dt * 3.5);
+      s.x += (targetOx - s.x) * orbitBlend;
+      s.z += (targetOz - s.z) * orbitBlend;
+      s.angle = s.orbitAngle + (s.orbitDir > 0 ? Math.PI * 0.5 : -Math.PI * 0.5);
+      this.keepSharkOutOfIslands(s);
+
+      // Only initiate player chase when not in active post-bite retreat cooldown (< player cooldown window)
+      const swimmer = findValidSwimmer();
+      if (swimmer && s.biteCooldown <= Math.max(0, SHARK_CONFIG.BITE_COOLDOWN_MIN - 6)) {
+        // If shark just bit a player, wait full player cooldown (biteCooldown <= 0 when triggered by player bite)
+        const playerReady = s.phase === 'patrol' || s.biteCooldown <= 0;
+        if (playerReady) {
+          s.targetPlayerId = swimmer.id;
+          s.targetTileKey = null;
+          s.biteResolved = false;
+          s.staggerHits = 0;
+          s.phase = 'approach';
+          return;
+        }
+      }
+
+      // Raft attack strictly gated by independent biteCooldown <= 0 & non-suppressed aggro
+      if (s.biteCooldown <= 0 && !allPlayersAwayFromRaft) {
+        const edges = this.getExposedEdgeTiles();
+        if (edges.length > 0) {
+          const t = edges[Math.floor(Math.random() * edges.length)];
+          s.targetTileKey = tileKey(t.gx, t.gz, 0);
+          s.targetPlayerId = null;
+          s.biteResolved = false;
+          s.staggerHits = 0;
+          s.phase = 'approach';
+        } else {
+          // All outer foundations armored: reset a brief patrol check cooldown
+          s.biteCooldown = 14;
+          s.phaseTimer = 14;
+        }
+      }
       return;
     }
 
-    const wc = tileToWorld(targetTile.gx, targetTile.gz);
-    const dirLen = Math.hypot(wc.x, wc.z) || 1;
-    let outX = wc.x / dirLen;
-    let outZ = wc.z / dirLen;
-    const dirs: Array<[number, number]> = [
-      [1, 0],
-      [-1, 0],
-      [0, 1],
-      [0, -1],
-    ];
-    let bestDot = -2;
-    for (const [dx, dz] of dirs) {
-      if (this.tiles.has(tileKey(targetTile.gx + dx, targetTile.gz + dz))) continue;
-      const dot = dx * outX + dz * outZ;
-      if (dot > bestDot) {
-        bestDot = dot;
-        outX = dx;
-        outZ = dz;
-      }
-    }
-    const biteX = wc.x + outX * (TILE_SIZE * 0.56);
-    const biteZ = wc.z + outZ * (TILE_SIZE * 0.56);
-
-    if (s.phase === 'approaching') {
-      const dx = biteX - s.x;
-      const dz = biteZ - s.z;
-      const d = Math.hypot(dx, dz);
-      s.angle = Math.atan2(dz, dx);
-      if (d <= SHARK_CONFIG.APPROACH_SPEED * dt + 0.25) {
-        s.x = biteX + outX * 0.4;
-        s.z = biteZ + outZ * 0.4;
-        s.phase = 'windup';
-        s.phaseTimer = SHARK_CONFIG.WINDUP_DURATION;
-        s.windupProgress = 0;
-        targetTile.shakeTimer = SHARK_CONFIG.WINDUP_DURATION;
-        this.emitEvent({
-          kind: 'windup',
-          x: biteX,
-          z: biteZ,
-          text: '鲨鱼扑咬前摇!',
-          color: '#e8a84e',
-        });
+    // 3. APPROACH: swim toward validated target tile or swimming player
+    if (s.phase === 'approach') {
+      let tx = 0;
+      let tz = 0;
+      if (s.targetPlayerId) {
+        const tp = this.players.get(s.targetPlayerId);
+        const wp = tp ? localToOceanWorld(tp.x, tp.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading) : null;
+        if (
+          !tp ||
+          !tp.inWater ||
+          tp.downed ||
+          this.debugFlags.godMode ||
+          Math.hypot(tp.x, tp.z) > raftOuterR + SHARK_CONFIG.PLAYER_AGGRO_MAX_DIST ||
+          (wp && isPointInsideIslandCore(wp.wx, wp.wz, this.islands, 0.8))
+        ) {
+          s.targetPlayerId = null;
+          s.phase = 'patrol';
+          s.biteCooldown = Math.max(s.biteCooldown, 5);
+          return;
+        }
+        tx = tp.x;
+        tz = tp.z;
+      } else if (s.targetTileKey) {
+        if (allPlayersAwayFromRaft) {
+          s.targetTileKey = null;
+          s.phase = 'patrol';
+          s.biteCooldown = Math.max(s.biteCooldown, 10);
+          return;
+        }
+        const t = this.tiles.get(s.targetTileKey);
+        if (!t || isTileSharkProof(t)) {
+          s.targetTileKey = null;
+          s.phase = 'patrol';
+          s.biteCooldown = Math.max(s.biteCooldown, 10);
+          return;
+        }
+        const wc = tileToWorld(t.gx, t.gz);
+        tx = wc.x;
+        tz = wc.z;
       } else {
+        s.phase = 'patrol';
+        return;
+      }
+
+      const dx = tx - s.x;
+      const dz = tz - s.z;
+      const d = Math.hypot(dx, dz) || 1;
+      s.angle = Math.atan2(dz, dx);
+      if (d > 1.85) {
         s.x += (dx / d) * SHARK_CONFIG.APPROACH_SPEED * dt;
         s.z += (dz / d) * SHARK_CONFIG.APPROACH_SPEED * dt;
+        this.keepSharkOutOfIslands(s);
+      } else {
+        s.phase = 'telegraph';
+        s.windupProgress = 0;
+        s.staggerHits = 0;
+        s.biteResolved = false;
+        this.emitEvent({
+          kind: 'windup',
+          x: tx,
+          z: tz,
+          text: s.targetPlayerId ? '⚠ 鲨鱼扑咬!' : '⚠ 鲨鱼准备啃船!',
+          color: '#e0895c',
+        });
       }
       return;
     }
 
-    if (s.phase === 'windup') {
-      s.phaseTimer -= dt;
-      s.windupProgress = Math.max(0, Math.min(1, 1 - s.phaseTimer / SHARK_CONFIG.WINDUP_DURATION));
-      s.angle = Math.atan2(wc.z - s.z, wc.x - s.x);
-      // Slight tense pull-back before chomping
-      s.x = biteX + outX * (0.45 * (1 - s.windupProgress * 0.5));
-      s.z = biteZ + outZ * (0.45 * (1 - s.windupProgress * 0.5));
-      targetTile.shakeTimer = Math.max(targetTile.shakeTimer, 0.2);
+    // 4. TELEGRAPH: explicit windup window (interruptible by spear!)
+    if (s.phase === 'telegraph') {
+      // Re-validate target during telegraph
+      if (s.targetPlayerId) {
+        const tp = this.players.get(s.targetPlayerId);
+        if (!tp || !tp.inWater || tp.downed || Math.hypot(tp.x - s.x, tp.z - s.z) > 4.2) {
+          s.targetPlayerId = null;
+          s.phase = 'patrol';
+          s.windupProgress = 0;
+          s.biteCooldown = Math.max(s.biteCooldown, 4);
+          return;
+        }
+        s.angle = Math.atan2(tp.z - s.z, tp.x - s.x);
+      } else if (s.targetTileKey) {
+        const t = this.tiles.get(s.targetTileKey);
+        if (!t || isTileSharkProof(t)) {
+          s.targetTileKey = null;
+          s.phase = 'patrol';
+          s.windupProgress = 0;
+          s.biteCooldown = Math.max(s.biteCooldown, 12);
+          return;
+        }
+      }
 
-      if (s.phaseTimer <= 0) {
-        s.phase = 'biting';
-        s.biteTimer = 0.05;
-        s.windupProgress = 1;
+      s.windupProgress = Math.min(1, s.windupProgress + dt / SHARK_CONFIG.TELEGRAPH_DURATION);
+      if (s.windupProgress >= 1) {
+        s.phase = 'bite';
+        s.biteTimer = SHARK_CONFIG.BITE_ANIM_DURATION;
+        s.biteAnim = 1;
+        s.biteResolved = false;
       }
       return;
     }
 
-    if (s.phase === 'recoil') {
-      s.phaseTimer -= dt;
-      s.x += outX * SHARK_CONFIG.RECOIL_SPEED * dt;
-      s.z += outZ * SHARK_CONFIG.RECOIL_SPEED * dt;
-      if (s.phaseTimer <= 0) {
-        s.phase = 'approaching';
+    // 5. BITE: strict single-settlement strike -> mandatory RETREAT + independent COOLDOWN
+    if (s.phase === 'bite') {
+      if (!s.biteResolved) {
+        s.biteResolved = true;
+        if (s.targetPlayerId) {
+          const tp = this.players.get(s.targetPlayerId);
+          if (tp && !tp.downed && tp.inWater && !this.debugFlags.godMode && Math.hypot(tp.x - s.x, tp.z - s.z) <= 3.6) {
+            const dmg =
+              SHARK_CONFIG.PLAYER_BITE_DAMAGE *
+              diff.enemyDamageMult *
+              (1 - getPlayerArmorReduction(tp.equipment));
+            tp.hp = Math.max(0, tp.hp - dmg);
+            tp.hitFlash = 0.28;
+            this.emitEvent({
+              kind: 'playerHurt',
+              x: tp.x,
+              z: tp.z,
+              text: `鲨鱼咬伤 -${Math.round(dmg)}`,
+              color: '#e05a4c',
+              playerId: tp.id,
+            });
+          }
+        } else if (s.targetTileKey) {
+          const t = this.tiles.get(s.targetTileKey);
+          if (t && !isTileSharkProof(t)) {
+            t.hp -= SHARK_CONFIG.BITE_DAMAGE * diff.enemyDamageMult;
+            t.hitFlash = 0.25;
+            t.shakeTimer = 0.35;
+            const wc = tileToWorld(t.gx, t.gz);
+            this.emitEvent({ kind: 'bite', x: wc.x, z: wc.z, text: '鲨鱼啃咬!', color: '#e07a68' });
+            if (t.hp <= 0) {
+              this.tiles.delete(s.targetTileKey);
+              this.emitEvent({ kind: 'break', x: wc.x, z: wc.z, text: '地基被咬碎!' });
+            }
+          }
+        }
       }
-      return;
-    }
 
-    if (s.phase === 'biting') {
-      s.x = biteX;
-      s.z = biteZ;
-      s.angle = Math.atan2(wc.z - s.z, wc.x - s.x);
       s.biteTimer -= dt;
       if (s.biteTimer <= 0) {
-        s.biteTimer = SHARK_CONFIG.BITE_INTERVAL;
-        s.biteAnim = 1.0;
-        targetTile.hp -= SHARK_CONFIG.BITE_DAMAGE;
-        targetTile.hitFlash = 0.28;
-        targetTile.shakeTimer = 0.4;
-        this.emitEvent({
-          kind: 'bite',
-          x: biteX,
-          z: biteZ,
-          text: `-${SHARK_CONFIG.BITE_DAMAGE}`,
-          color: '#d96357',
-        });
-
-        if (targetTile.hp <= 0) {
-          this.tiles.delete(s.targetTileKey!);
-          this.emitEvent({
-            kind: 'break',
-            x: wc.x,
-            z: wc.z,
-            text: '木板被咬碎!',
-            color: '#c94c40',
-          });
-          s.targetTileKey = null;
-          s.phase = 'circling';
-          s.phaseTimer = 10 + Math.random() * 6;
-          s.orbitAngle = Math.atan2(s.z, s.x);
-        }
+        const wasPlayer = Boolean(s.targetPlayerId);
+        this.enterSharkRetreat(s, wasPlayer);
       }
     }
   }
 
-  private checkGameOver(): void {
-    if (this.tiles.size === 0) {
-      this.phase = 'gameover';
-      this.gameoverReason = '木筏被鲨鱼啃碎，沉入深海了！';
-      return;
+  // -------------------------------------------------------------------------
+  // Built-in Debug Modifier Commands (guarded by server env / dev / host gate)
+  // -------------------------------------------------------------------------
+  handleDebugCommand(playerId: string, cmd: DebugCommand): { ok: boolean; message: string } {
+    const p = this.players.get(playerId);
+    const px = p?.x ?? 0;
+    const pz = p?.z ?? 0;
+
+    if (cmd.kind === 'toggleGodMode') {
+      this.debugFlags.godMode = !this.debugFlags.godMode;
+      if (this.debugFlags.godMode) {
+        for (const pl of this.players.values()) {
+          pl.hp = pl.maxHp;
+          pl.downed = false;
+        }
+      }
+      this.invalidateDeltaCache();
+      return { ok: true, message: `无敌模式已${this.debugFlags.godMode ? '开启' : '关闭'}` };
     }
-    if (this.players.size > 0) {
-      let anyAlive = false;
-      for (const p of this.players.values()) {
-        if (!p.downed) {
-          anyAlive = true;
+
+    if (cmd.kind === 'toggleLockVitals') {
+      this.debugFlags.lockVitals = !this.debugFlags.lockVitals;
+      if (this.debugFlags.lockVitals) {
+        for (const pl of this.players.values()) {
+          pl.hunger = SURVIVAL_CONFIG.PLAYER_MAX_HUNGER;
+          pl.thirst = SURVIVAL_CONFIG.PLAYER_MAX_THIRST;
+          pl.oxygen = pl.maxOxygen;
+        }
+      }
+      this.invalidateDeltaCache();
+      return { ok: true, message: `锁饥渴/氧气已${this.debugFlags.lockVitals ? '开启' : '关闭'}` };
+    }
+
+    if (cmd.kind === 'toggleAnchor') {
+      let existingAnchor: TileState | undefined;
+      for (const t of this.tiles.values()) {
+        if (
+          t.station === 'anchorThrow' ||
+          t.station === 'anchorStationary' ||
+          t.station === 'anchorAdv'
+        ) {
+          existingAnchor = t;
           break;
         }
       }
-      if (!anyAlive) {
-        this.phase = 'gameover';
-        this.gameoverReason = '全体幸存者筋疲力尽，倒在木筏上了！';
+      if (existingAnchor) {
+        existingAnchor.stationToggle = !existingAnchor.stationToggle;
+        this.debugAnchorOverride = false;
+        if (existingAnchor.stationToggle) {
+          this.nav.anchored = true;
+          this.nav.raftVx = 0;
+          this.nav.raftVz = 0;
+          this.nav.raftSpeed = 0;
+        }
+        this.invalidateDeltaCache();
+        return { ok: true, message: existingAnchor.stationToggle ? '已一键抛锚锁定' : '已起锚启航' };
       }
+      this.debugAnchorOverride = !this.debugAnchorOverride;
+      this.nav.anchored = this.debugAnchorOverride;
+      if (this.debugAnchorOverride) {
+        this.nav.raftVx = 0;
+        this.nav.raftVz = 0;
+        this.nav.raftSpeed = 0;
+      }
+      this.invalidateDeltaCache();
+      return { ok: true, message: this.debugAnchorOverride ? '已一键抛锚锁定' : '已解除调试抛锚' };
     }
+
+    if (cmd.kind === 'resetSharkCooldown') {
+      const sharks = [this.shark, ...this.extraSharks];
+      for (const s of sharks) {
+        if (s.phase === 'dead') {
+          Object.assign(s, this.createInitialShark(Math.max(1, this.players.size)));
+        }
+        const cd = randRange(SHARK_CONFIG.BITE_COOLDOWN_MIN, SHARK_CONFIG.BITE_COOLDOWN_MAX);
+        s.phase = 'cooldown';
+        s.biteCooldown = cd;
+        s.phaseTimer = cd;
+        s.targetTileKey = null;
+        s.targetPlayerId = null;
+        s.windupProgress = 0;
+        s.biteResolved = true;
+      }
+      return { ok: true, message: `已重置鲨鱼冷却 (${Math.round(this.shark.biteCooldown)}s)` };
+    }
+
+    if (cmd.kind === 'triggerSharkAttack') {
+      if (this.shark.phase === 'dead') {
+        Object.assign(this.shark, this.createInitialShark(Math.max(1, this.players.size)));
+      }
+      this.shark.phase = 'patrol';
+      this.shark.biteCooldown = 0;
+      this.shark.phaseTimer = 0;
+      this.shark.biteResolved = false;
+      return { ok: true, message: '已触发鲨鱼立即发起一次靠近/前摇/单次啃咬周期' };
+    }
+
+    if (cmd.kind === 'giveStarterMats') {
+      if (!p) return { ok: false, message: '未找到玩家' };
+      const kit: Array<[ItemId, number]> = [
+        ['wood', 20],
+        ['plastic', 20],
+        ['leaf', 15],
+        ['rope', 10],
+        ['scrap', 10],
+        ['metalIngot', 6],
+        ['spearMetal', 1],
+        ['cookedMeat', 4],
+      ];
+      for (const [itemId, qty] of kit) {
+        insertIntoSlots(p.inventory, itemId, qty);
+      }
+      this.emitEvent({
+        kind: 'pickup',
+        x: px,
+        z: pz,
+        text: '🛠 已发放测试物资包',
+        color: '#f0cf6e',
+        playerId: p.id,
+      });
+      this.invalidateDeltaCache();
+      return { ok: true, message: '已发放基础测试材料与金属矛' };
+    }
+
+    if (cmd.kind === 'spawnDebrisWave') {
+      const flow = this.computeDebrisFlowLocal();
+      const mag = Math.hypot(flow.fx, flow.fz) || 1;
+      const ux = flow.fx / mag;
+      const uz = flow.fz / mag;
+      const perpX = -uz;
+      const perpZ = ux;
+      let spawned = 0;
+      for (let i = 0; i < 8; i++) {
+        const spread = (i - 3.5) * 2.2;
+        const sx = -ux * 14 + perpX * spread;
+        const sz = -uz * 14 + perpZ * spread;
+        const wp = localToOceanWorld(sx, sz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+        if (!isPointInsideIslandCore(wp.wx, wp.wz, this.islands, 1.2)) {
+          this.spawnDebrisAt(this.rollDebrisKind(), sx, sz);
+          spawned++;
+        }
+      }
+      return { ok: true, message: `已生成 ${spawned} 个上游漂浮物用于碰撞/绕流测试` };
+    }
+
+    if (cmd.kind === 'warpNearIsland') {
+      const dist = clamp(Number(cmd.distance ?? 35) || 35, 16, 80);
+      const islandType = cmd.islandType ?? 'nearest';
+
+      // Align heading straight North (-Z) and wind blowing North (-Z) directly toward target island
+      this.nav.raftHeading = 0;
+      this.nav.windAngle = -Math.PI / 2;
+      this.nav.windSpeed = 2.4;
+
+      let target: IslandEntity | undefined;
+      if (islandType === 'story') {
+        target =
+          this.islands.find((i) => i.storyId && !i.completed) ??
+          this.islands.find((i) => Boolean(i.storyId));
+      } else if (islandType === 'nearest') {
+        let bestD = Infinity;
+        for (const isl of this.islands) {
+          if ((isl.sinkProgress ?? 0) >= 0.85) continue;
+          const d = Math.hypot(isl.wx - this.nav.raftX, isl.wz - this.nav.raftZ);
+          if (d < bestD) {
+            bestD = d;
+            target = isl;
+          }
+        }
+      }
+
+      const forwardX = Math.sin(this.nav.raftHeading);
+      const forwardZ = -Math.cos(this.nav.raftHeading);
+
+      if (target && (islandType === 'nearest' || islandType === 'story')) {
+        // Position raft strictly `dist` meters upstream of the island shore along heading
+        const col = getIslandCollider(target);
+        const raftR = this.getRaftOuterRadius();
+        const centerDist = col.coreRadius + raftR + dist;
+        this.nav.raftX = target.wx - forwardX * centerDist;
+        this.nav.raftZ = target.wz - forwardZ * centerDist;
+      } else {
+        // Spawn a fresh aligned debug island directly ahead of the raft at exact shore distance `dist`
+        const isRaft = islandType === 'abandonedRaft';
+        const rad = isRaft ? 5.5 : 14;
+        const coreR = rad * 0.92;
+        const raftR = this.getRaftOuterRadius();
+        const centerDist = coreR + raftR + dist;
+        const wx = this.nav.raftX + forwardX * centerDist;
+        const wz = this.nav.raftZ + forwardZ * centerDist;
+        const dbgId = `dbg_isl_${this.tick}`;
+        const isl: IslandEntity = {
+          id: dbgId,
+          name: isRaft ? '调试废弃木筏' : '调试热带大岛',
+          biome: isRaft ? 'ocean' : 'tropicalLarge',
+          wx,
+          wz,
+          radius: rad,
+          seed: this.tick + 777,
+          hasTradingPost: !isRaft,
+          sinking: isRaft ? false : undefined,
+          sinkProgress: isRaft ? 0 : undefined,
+          nodes: [
+            { id: this.tick * 100 + 1, kind: isRaft ? 'crate' : 'palm', localX: -3, localZ: -2, submerged: false, hp: 3, maxHp: 3, harvested: false },
+            { id: this.tick * 100 + 2, kind: isRaft ? 'scrap' : 'mango', localX: 3.5, localZ: 1.5, submerged: false, hp: 3, maxHp: 3, harvested: false },
+            { id: this.tick * 100 + 3, kind: isRaft ? 'crate' : 'pineapple', localX: 0, localZ: 3.2, submerged: false, hp: 2, maxHp: 2, harvested: false },
+            { id: this.tick * 100 + 4, kind: 'sand', localX: 0, localZ: rad + 3.2, submerged: true, hp: 2, maxHp: 2, harvested: false },
+          ],
+          puzzleProgress: 0,
+          completed: false,
+          bossSpawned: false,
+          visited: false,
+        };
+        this.islands.push(isl);
+        target = isl;
+      }
+
+      // Snap any off-raft players cleanly back onto the raft deck during warp
+      const deckPos = tileToWorld(0, 0);
+      for (const pl of this.players.values()) {
+        if (!this.getTileAtWorld(pl.x, pl.z, pl.floor)) {
+          pl.x = deckPos.x;
+          pl.z = deckPos.z;
+          pl.floor = 0;
+          pl.inWater = false;
+          pl.diving = false;
+        }
+      }
+
+      // Optional anchor or forward drift calibration
+      if (cmd.autoAnchor) {
+        this.debugAnchorOverride = true;
+        this.nav.anchored = true;
+        this.nav.raftVx = 0;
+        this.nav.raftVz = 0;
+        this.nav.raftSpeed = 0;
+      } else {
+        this.debugAnchorOverride = false;
+        for (const t of this.tiles.values()) {
+          if (t.station === 'anchorThrow' || t.station === 'anchorStationary' || t.station === 'anchorAdv') {
+            t.stationToggle = false;
+          }
+        }
+        this.nav.anchored = false;
+        this.nav.raftVx = forwardX * 2.4;
+        this.nav.raftVz = forwardZ * 2.4;
+        this.nav.raftSpeed = 2.4;
+      }
+
+      // Clear any debris overlapping the target island
+      for (let i = this.debris.length - 1; i >= 0; i--) {
+        const d = this.debris[i];
+        const wp = localToOceanWorld(d.x, d.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+        if (isPointInsideIslandCore(wp.wx, wp.wz, this.islands, 1.5)) {
+          this.debris.splice(i, 1);
+        }
+      }
+
+      if (cmd.resetShark) {
+        const cd = randRange(SHARK_CONFIG.BITE_COOLDOWN_MIN, SHARK_CONFIG.BITE_COOLDOWN_MAX);
+        this.shark.phase = 'cooldown';
+        this.shark.biteCooldown = cd;
+        this.shark.phaseTimer = cd;
+        this.shark.targetTileKey = null;
+        this.shark.targetPlayerId = null;
+      }
+
+      this.ensureNearbyChunks(false);
+      this.invalidateDeltaCache();
+      this.emitEvent({
+        kind: 'radarPing',
+        x: px,
+        z: pz,
+        text: `🏝 已对齐「${target?.name ?? '目标岛屿'}」(${dist}m 前方)`,
+        color: '#8fd4c4',
+        playerId,
+      });
+      return {
+        ok: true,
+        message: `已跳至「${target?.name ?? '目标岛屿'}」前方 ${dist}m${cmd.autoAnchor ? '（已抛锚）' : '（顺流接近中）'}`,
+      };
+    }
+
+    return { ok: false, message: '未知调试指令' };
   }
 
-  snapshot(): GameSnapshot {
-    const players: PlayerState[] = [];
+  invalidateDeltaCache(): void {
+    this.lastTileSigs.clear();
+    this.lastIslandsSig = '';
+    this.lastMetaSig = '';
+    this.lastStatsSig = '';
+    this.lastAnimalsSig = '';
+    this.lastEnemiesSig = '';
+    this.lastBaitsSig = '';
+    this.lastProjSig = '';
+    this.lastExtraSharksSig = '';
+    this.lastPlayerInvSigs.clear();
+    this.lastPlayerHookIdle.clear();
+    this.lastPlayerFishIdle.clear();
+  }
+
+  private getVisibleIslands(): IslandEntity[] {
+    const out: IslandEntity[] = [];
+    for (let i = 0; i < this.islands.length; i++) {
+      const isl = this.islands[i];
+      const { lx, lz } = oceanWorldToLocal(isl.wx, isl.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+      const d = Math.hypot(lx, lz);
+      if (d < 120 || (isl.storyId && d < 155)) {
+        out.push(d - isl.radius < 85 ? isl : { ...isl, nodes: [] });
+      }
+    }
+    return out;
+  }
+
+  private getVisibleAnimals(): AnimalEntity[] {
+    const out: AnimalEntity[] = [];
+    for (let i = 0; i < this.animals.length; i++) {
+      const a = this.animals[i];
+      if (a.onRaft || a.captured || a.carriedBy !== null) {
+        out.push(a);
+        continue;
+      }
+      const { lx, lz } = oceanWorldToLocal(a.wx, a.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+      if (Math.hypot(lx, lz) < 85) out.push(a);
+    }
+    return out;
+  }
+
+  /**
+   * Compact dirty-gated delta state for 10Hz online broadcast.
+   * - Per-tile incremental patches (tilePatches + removedTileKeys) avoid re-sending whole rafts
+   * - Quantizes hot floats directly (eliminates slow JSON.stringify replacer!)
+   * - Omits unchanged static islands, inventories, idle hooks/fishing, and stationary/empty collections
+   */
+  buildDelta(perf?: ServerPerfMetrics): StateDelta {
+    this.deltaTickCounter++;
+    const forcePeriodicSync = this.deltaTickCounter % 50 === 0; // safety heartbeat every 5s
+    const events = this.eventsBuffer.splice(0, this.eventsBuffer.length);
+
+    // 1. Per-tile dirty signature diffing
+    const firstTileSync = this.lastTileSigs.size === 0 || forcePeriodicSync;
+    const tilePatches: TileState[] = [];
+    const removedTileKeys: string[] = [];
+    const seenTileKeys = new Set<string>();
+
+    for (const [k, t] of this.tiles.entries()) {
+      seenTileKeys.add(k);
+      const sig = `${t.gx},${t.gz},${t.floor},${t.hp},${t.armored ? 1 : 0},${t.paintColor ?? ''},${t.station ?? ''},${t.stationState},${Math.round(t.stationProgress * 20)},${t.stationCount},${t.stationToggle ? 1 : 0},${Math.round(t.stationFuel)},${Math.round(t.stationWater)},${Math.round(t.stationBattery)},${t.stationLabel},${t.crop ? Math.round(t.crop.growth * 20) + ':' + Math.round(t.crop.water * 10) : ''},${t.hitFlash > 0 ? 1 : 0},${t.shakeTimer > 0 ? 1 : 0},${t.chestSlots.reduce((acc, s) => acc + (s ? s.qty : 0), 0)}`;
+      if (this.lastTileSigs.get(k) !== sig) {
+        this.lastTileSigs.set(k, sig);
+        if (!firstTileSync) {
+          tilePatches.push(t);
+        }
+      }
+    }
+    for (const oldKey of this.lastTileSigs.keys()) {
+      if (!seenTileKeys.has(oldKey)) {
+        this.lastTileSigs.delete(oldKey);
+        if (!firstTileSync) removedTileKeys.push(oldKey);
+      }
+    }
+
+    // 2. Check visible islands dirty signature
+    const visibleIslands = this.getVisibleIslands();
+    let islSig = `${visibleIslands.length}|`;
+    for (const isl of visibleIslands) {
+      let harvestedCount = 0;
+      for (let i = 0; i < isl.nodes.length; i++) {
+        if (isl.nodes[i].harvested) harvestedCount++;
+      }
+      islSig += `${isl.id}:${isl.nodes.length}:${harvestedCount}:${Math.round((isl.sinkProgress ?? 0) * 50)}:${isl.puzzleProgress}:${isl.completed ? 1 : 0};`;
+    }
+    const islandsDirty = forcePeriodicSync || islSig !== this.lastIslandsSig;
+    if (islandsDirty) this.lastIslandsSig = islSig;
+
+    // 3. Check meta (researched, blueprints, trading, story, radar) dirty signature
+    const metaSig = `${this.researched.size}|${this.unlockedBlueprints.size}|${this.trading.reputation}|${this.trading.tier}|${this.story.currentChapter}|${this.story.completedIslands.length}|${this.story.victoryAchieved ? 1 : 0}|${this.nav.receiverReady ? 1 : 0}|${this.nav.targetFrequency}|${Math.round(this.nav.raftX / 4)}|${Math.round(this.nav.raftZ / 4)}|${Math.round(this.nav.raftHeading * 10)}|${this.debugFlags.godMode ? 1 : 0}|${this.debugFlags.lockVitals ? 1 : 0}`;
+    const metaDirty = forcePeriodicSync || metaSig !== this.lastMetaSig;
+    if (metaDirty) this.lastMetaSig = metaSig;
+
+    const statsObj = {
+      elapsed: r2(this.elapsed),
+      maxTiles: this.maxTiles,
+      totalCaught: this.totalCaught,
+      sharksKilled: this.sharksKilled,
+      enemiesKilled: this.enemiesKilled,
+      islandsVisited: this.islands.filter((i) => i.visited).length,
+      distanceSailed: Math.round(this.distanceSailed),
+    };
+    const statsSig = `${statsObj.maxTiles}|${statsObj.totalCaught}|${statsObj.sharksKilled}|${statsObj.enemiesKilled}|${statsObj.islandsVisited}|${statsObj.distanceSailed}`;
+    const statsDirty = forcePeriodicSync || statsSig !== this.lastStatsSig;
+    if (statsDirty) this.lastStatsSig = statsSig;
+
+    // 4. Compact rounded players (inventory, equipment, idle hook & idle fishing omitted when unchanged!)
+    const playersDelta: PlayerDeltaState[] = [];
     for (const p of this.players.values()) {
-      players.push({
+      let invSig = `${p.inventory.length}|`;
+      for (let i = 0; i < p.inventory.length; i++) {
+        const s = p.inventory[i];
+        if (s) invSig += `${i}:${s.itemId}:${s.qty}:${s.durability ?? ''}:${s.charge ?? ''},`;
+      }
+      invSig += `|${p.equipment.head?.itemId ?? ''},${p.equipment.body?.itemId ?? ''},${p.equipment.legs?.itemId ?? ''},${p.equipment.back?.itemId ?? ''},${p.equipment.feet?.itemId ?? ''},${p.equipment.accessory?.itemId ?? ''}`;
+      const invDirty = forcePeriodicSync || this.lastPlayerInvSigs.get(p.id) !== invSig;
+      if (invDirty) this.lastPlayerInvSigs.set(p.id, invSig);
+
+      const hookIsIdle = p.hook.phase === 'idle';
+      const sendHook = forcePeriodicSync || !hookIsIdle || this.lastPlayerHookIdle.get(p.id) !== true;
+      this.lastPlayerHookIdle.set(p.id, hookIsIdle);
+
+      const fishIsIdle = !p.fishing.active;
+      const sendFish = forcePeriodicSync || !fishIsIdle || this.lastPlayerFishIdle.get(p.id) !== true;
+      this.lastPlayerFishIdle.set(p.id, fishIsIdle);
+
+      const pd: PlayerDeltaState = {
         id: p.id,
         name: p.name,
         charIndex: p.charIndex,
         connected: p.connected,
-        x: p.x,
-        z: p.z,
-        vx: p.vx,
-        vz: p.vz,
-        aimAngle: p.aimAngle,
+        x: r2(p.x),
+        z: r2(p.z),
+        floor: p.floor,
+        vx: r2(p.vx),
+        vz: r2(p.vz),
+        aimAngle: r2(p.aimAngle),
         facingX: p.facingX,
         inWater: p.inWater,
-        hp: p.hp,
-        hunger: p.hunger,
-        thirst: p.thirst,
+        diving: p.diving,
+        oxygen: r2(p.oxygen),
+        maxOxygen: p.maxOxygen,
+        hp: r2(p.hp),
+        maxHp: p.maxHp,
+        hunger: r2(p.hunger),
+        bonusHunger: r2(p.bonusHunger),
+        thirst: r2(p.thirst),
+        bonusThirst: r2(p.bonusThirst),
         downed: p.downed,
-        reviveProgress: p.reviveProgress,
-        inventory: p.inventory.map((s) => (s ? { ...s } : null)),
+        carryingPlayerId: p.carryingPlayerId,
+        carryingAnimalId: p.carryingAnimalId,
+        sleeping: p.sleeping,
+        reviveProgress: r2(p.reviveProgress),
         selectedHotbar: p.selectedHotbar,
         buildMode: p.buildMode,
+        selectedPaint: p.selectedPaint,
         openChestKey: p.openChestKey,
-        hitFlash: p.hitFlash,
-        spearSwing: p.spearSwing,
-        spearCooldown: p.spearCooldown,
+        openPanel: p.openPanel,
+        openStationKey: p.openStationKey,
+        hitFlash: r2(p.hitFlash),
+        spearSwing: r2(p.spearSwing),
+        spearCooldown: r2(p.spearCooldown),
         caughtCount: p.caughtCount,
         sharkHits: p.sharkHits,
-        hook: {
+        walkPhase: r2(p.walkPhase),
+        eatFlash: r2(p.eatFlash),
+        drinkFlash: r2(p.drinkFlash),
+        detectorSignal: r2(p.detectorSignal),
+        detectorBeepTimer: r2(p.detectorBeepTimer),
+        ziplineRide: p.ziplineRide,
+        lastProcessedInput: p.lastProcessedInput ?? 0,
+      };
+      if (sendHook) {
+        pd.hook = {
           ...p.hook,
-          snaggedIds: [...p.hook.snaggedIds],
-        },
-        walkPhase: p.walkPhase,
-        eatFlash: p.eatFlash,
-        drinkFlash: p.drinkFlash,
-      });
+          charge: r2(p.hook.charge),
+          x: r2(p.hook.x),
+          y: r2(p.hook.y),
+          z: r2(p.hook.z),
+          flightT: r2(p.hook.flightT),
+        };
+      }
+      if (sendFish) {
+        pd.fishing = {
+          ...p.fishing,
+          bobberX: r2(p.fishing.bobberX),
+          bobberZ: r2(p.fishing.bobberZ),
+          timer: r2(p.fishing.timer),
+          biteWindow: r2(p.fishing.biteWindow),
+        };
+      }
+      if (invDirty) {
+        pd.inventory = p.inventory;
+        pd.equipment = p.equipment;
+      }
+      playersDelta.push(pd);
     }
+
+    const roundShark = (sh: SharkState): SharkState => ({
+      ...sh,
+      x: r2(sh.x),
+      z: r2(sh.z),
+      angle: r2(sh.angle),
+      orbitAngle: r2(sh.orbitAngle),
+      orbitRadius: r2(sh.orbitRadius),
+      phaseTimer: r2(sh.phaseTimer),
+      biteCooldown: r2(sh.biteCooldown),
+      biteTimer: r2(sh.biteTimer),
+      hitFlash: r2(sh.hitFlash),
+      biteAnim: r2(sh.biteAnim),
+      windupProgress: r2(sh.windupProgress),
+      deadY: r2(sh.deadY),
+    });
+
+    const delta: StateDelta = {
+      phase: this.phase,
+      difficulty: this.difficulty,
+      time: r2(this.time),
+      elapsed: r2(this.elapsed),
+      tick: this.tick,
+      nav: {
+        ...this.nav,
+        raftX: r2(this.nav.raftX),
+        raftZ: r2(this.nav.raftZ),
+        raftHeading: r2(this.nav.raftHeading),
+        raftVx: r2(this.nav.raftVx),
+        raftVz: r2(this.nav.raftVz),
+        raftSpeed: r2(this.nav.raftSpeed),
+        windAngle: r2(this.nav.windAngle),
+        windSpeed: r2(this.nav.windSpeed),
+        engineLoadRatio: r2(this.nav.engineLoadRatio),
+        sailBoost: r2(this.nav.sailBoost),
+      },
+      clock: {
+        ...this.clock,
+        timeOfDay: Math.round(this.clock.timeOfDay * 1000) / 1000,
+        weatherTimer: r2(this.clock.weatherTimer),
+        rainIntensity: r2(this.clock.rainIntensity),
+        fogIntensity: r2(this.clock.fogIntensity),
+      },
+      shark: roundShark(this.shark),
+      debris: this.debris.map((d) => ({
+        ...d,
+        x: r2(d.x),
+        z: r2(d.z),
+        vx: r2(d.vx),
+        vz: r2(d.vz),
+        rot: r2(d.rot),
+        swayPhase: r2(d.swayPhase),
+        scale: r2(d.scale),
+        spawnBounce: r2(d.spawnBounce),
+      })),
+      players: playersDelta,
+      events,
+      gameoverReason: this.gameoverReason,
+      perf,
+      debug: { ...this.debugFlags },
+    };
+
+    // Dirty-gated collections (omit when empty & unchanged)
+    const extraSharksSig = this.extraSharks.length > 0 ? `${this.extraSharks.length}:${this.tick}` : '0';
+    if (forcePeriodicSync || extraSharksSig !== this.lastExtraSharksSig) {
+      this.lastExtraSharksSig = extraSharksSig;
+      delta.extraSharks = this.extraSharks.map(roundShark);
+    }
+
+    const baitsSig = this.sharkBaits.length > 0 ? `${this.sharkBaits.length}:${this.tick}` : '0';
+    if (forcePeriodicSync || baitsSig !== this.lastBaitsSig) {
+      this.lastBaitsSig = baitsSig;
+      delta.sharkBaits = this.sharkBaits.map((b) => ({ ...b, x: r2(b.x), z: r2(b.z), ttl: r2(b.ttl) }));
+    }
+
+    const projSig = this.projectiles.length > 0 ? `${this.projectiles.length}:${this.tick}` : '0';
+    if (forcePeriodicSync || projSig !== this.lastProjSig) {
+      this.lastProjSig = projSig;
+      delta.projectiles = this.projectiles.map((pr) => ({
+        ...pr,
+        x: r2(pr.x),
+        y: r2(pr.y),
+        z: r2(pr.z),
+        vx: r2(pr.vx),
+        vy: r2(pr.vy),
+        vz: r2(pr.vz),
+        ttl: r2(pr.ttl),
+      }));
+    }
+
+    const visAnimals = this.getVisibleAnimals();
+    const animalsSig =
+      visAnimals.length > 0
+        ? visAnimals.map((a) => `${a.id}:${Math.round(a.x * 10)},${Math.round(a.z * 10)},${a.captured ? 1 : 0},${a.carriedBy ?? ''},${a.readyProduce ?? ''}`).join(';')
+        : '0';
+    if (forcePeriodicSync || animalsSig !== this.lastAnimalsSig) {
+      this.lastAnimalsSig = animalsSig;
+      delta.animals = visAnimals.map((a) => ({
+        ...a,
+        x: r2(a.x),
+        z: r2(a.z),
+        wx: r2(a.wx),
+        wz: r2(a.wz),
+        hunger: r2(a.hunger),
+        produceTimer: r2(a.produceTimer),
+        walkPhase: r2(a.walkPhase),
+        targetX: r2(a.targetX),
+        targetZ: r2(a.targetZ),
+        idleTimer: r2(a.idleTimer),
+      }));
+    }
+
+    const enemiesSig =
+      this.enemies.length > 0
+        ? this.enemies.map((e) => `${e.id}:${Math.round(e.x * 10)},${Math.round(e.z * 10)},${e.hp},${e.phase}`).join(';')
+        : '0';
+    if (forcePeriodicSync || enemiesSig !== this.lastEnemiesSig) {
+      this.lastEnemiesSig = enemiesSig;
+      delta.enemies = this.enemies.map((e) => ({
+        ...e,
+        x: r2(e.x),
+        z: r2(e.z),
+        timer: r2(e.timer),
+        hitFlash: r2(e.hitFlash),
+      }));
+    }
+
+    if (firstTileSync) {
+      delta.tiles = Array.from(this.tiles.values());
+    } else {
+      if (tilePatches.length > 0) delta.tilePatches = tilePatches;
+      if (removedTileKeys.length > 0) delta.removedTileKeys = removedTileKeys;
+    }
+
+    if (islandsDirty) delta.islands = visibleIslands;
+    if (metaDirty) {
+      delta.researched = Array.from(this.researched);
+      delta.unlockedBlueprints = Array.from(this.unlockedBlueprints);
+      delta.trading = this.trading;
+      delta.story = this.story;
+      // Original Raft rule: NEVER leak radar blips before receiver + antennas are powered and ready!
+      delta.radarBlips = this.nav.receiverReady
+        ? computeRadarBlips(this.nav, this.islands, this.story)
+        : [];
+    }
+    if (statsDirty) delta.stats = statsObj;
+
+    return delta;
+  }
+
+  private checkGameOver(): void {
+    const aliveTiles = Array.from(this.tiles.values()).filter((t) => t.floor === 0).length;
+    if (aliveTiles === 0) {
+      this.phase = 'gameover';
+      this.gameoverReason = '木筏地基全部损毁';
+      return;
+    }
+    if (this.players.size > 0 && Array.from(this.players.values()).every((p) => p.downed)) {
+      this.phase = 'gameover';
+      this.gameoverReason = this.difficulty === 'hard' ? '全员倒地 · 困难模式团灭' : '所有船员都倒下了';
+    }
+  }
+
+  snapshot(): GameSnapshot {
+    const events = this.eventsBuffer.splice(0, this.eventsBuffer.length);
+    const radarBlips = this.nav.receiverReady
+      ? computeRadarBlips(this.nav, this.islands, this.story)
+      : [];
+
+    // Filter islands to camera-visible set for lean bandwidth (camera far=160)
+    const visibleIslands = this.islands
+      .map((isl) => {
+        const { lx, lz } = oceanWorldToLocal(isl.wx, isl.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+        return { isl, d: Math.hypot(lx, lz) };
+      })
+      .filter(({ isl, d }) => d < 120 || Boolean(isl.storyId && d < 155))
+      .map(({ isl, d }) => (d - isl.radius < 85 ? isl : { ...isl, nodes: [] }));
+
+    // Only transmit animals on/near the raft or being carried
+    const visibleAnimals = this.animals.filter((a) => {
+      if (a.onRaft || a.captured || a.carriedBy !== null) return true;
+      const { lx, lz } = oceanWorldToLocal(a.wx, a.wz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+      return Math.hypot(lx, lz) < 85;
+    });
+
+    const players: PlayerState[] = Array.from(this.players.values()).map((p) => ({
+      id: p.id,
+      name: p.name,
+      charIndex: p.charIndex,
+      connected: p.connected,
+      x: p.x,
+      z: p.z,
+      floor: p.floor,
+      vx: p.vx,
+      vz: p.vz,
+      aimAngle: p.aimAngle,
+      facingX: p.facingX,
+      inWater: p.inWater,
+      diving: p.diving,
+      oxygen: p.oxygen,
+      maxOxygen: p.maxOxygen,
+      hp: p.hp,
+      maxHp: p.maxHp,
+      hunger: p.hunger,
+      bonusHunger: p.bonusHunger,
+      thirst: p.thirst,
+      bonusThirst: p.bonusThirst,
+      downed: p.downed,
+      carryingPlayerId: p.carryingPlayerId,
+      carryingAnimalId: p.carryingAnimalId,
+      sleeping: p.sleeping,
+      reviveProgress: p.reviveProgress,
+      inventory: p.inventory,
+      equipment: p.equipment,
+      selectedHotbar: p.selectedHotbar,
+      buildMode: p.buildMode,
+      selectedPaint: p.selectedPaint,
+      openChestKey: p.openChestKey,
+      openPanel: p.openPanel,
+      openStationKey: p.openStationKey,
+      hitFlash: p.hitFlash,
+      spearSwing: p.spearSwing,
+      spearCooldown: p.spearCooldown,
+      caughtCount: p.caughtCount,
+      sharkHits: p.sharkHits,
+      hook: p.hook,
+      fishing: p.fishing,
+      walkPhase: p.walkPhase,
+      eatFlash: p.eatFlash,
+      drinkFlash: p.drinkFlash,
+      detectorSignal: p.detectorSignal,
+      detectorBeepTimer: p.detectorBeepTimer,
+      ziplineRide: p.ziplineRide,
+      lastProcessedInput: p.lastProcessedInput ?? 0,
+    }));
 
     return {
       roomCode: this.roomCode,
+      seed: this.seed,
+      difficulty: this.difficulty,
       phase: this.phase,
       time: this.time,
       elapsed: this.elapsed,
       tick: this.tick,
       researched: Array.from(this.researched),
-      tiles: Array.from(this.tiles.values()).map((t) => ({
-        ...t,
-        stationLoot: [...t.stationLoot],
-        chestSlots: t.chestSlots.map((s) => (s ? { ...s } : null)),
-      })),
-      debris: this.debris.map((d) => ({ ...d })),
+      unlockedBlueprints: Array.from(this.unlockedBlueprints),
+      tiles: Array.from(this.tiles.values()),
+      debris: this.debris,
       players,
-      shark: { ...this.shark },
-      events: this.events,
-      stats: { ...this.stats },
+      shark: this.shark,
+      extraSharks: this.extraSharks,
+      sharkBaits: this.sharkBaits,
+      projectiles: this.projectiles,
+      islands: visibleIslands,
+      animals: visibleAnimals,
+      enemies: this.enemies,
+      nav: this.nav,
+      clock: this.clock,
+      trading: this.trading,
+      story: this.story,
+      radarBlips,
+      events,
+      stats: {
+        elapsed: this.elapsed,
+        maxTiles: this.maxTiles,
+        totalCaught: this.totalCaught,
+        sharksKilled: this.sharksKilled,
+        enemiesKilled: this.enemiesKilled,
+        islandsVisited: this.islands.filter((i) => i.visited).length,
+        distanceSailed: Math.round(this.distanceSailed),
+      },
       gameoverReason: this.gameoverReason,
+      debug: { ...this.debugFlags },
     };
   }
 }
+
+export { distToRect, localToOceanWorld, oceanWorldToLocal, PLAYER_RADIUS, MAX_RAFT_RADIUS };

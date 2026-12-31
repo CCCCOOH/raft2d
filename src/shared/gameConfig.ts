@@ -1,23 +1,125 @@
-import type { ContainerSlot } from './types.js';
-import { ITEMS, STATION_FUEL_OPTIONS } from './recipes.js';
+import type { ContainerSlot, DifficultyId, PlayerEquipment } from './types.js';
+import { ITEMS, STATION_FUEL_OPTIONS } from './data/index.js';
 
-export * from './recipes.js';
+export * from './data/index.js';
 
 // ---------------------------------------------------------------------------
-// 1. Container & Stack Limits
+// 1. 5 Official Raft Difficulties
+// ---------------------------------------------------------------------------
+export interface DifficultyConfig {
+  id: DifficultyId;
+  label: string;
+  desc: string;
+  hungerDrainMult: number;
+  thirstDrainMult: number;
+  enemyDamageMult: number;
+  hostileEnemies: boolean;
+  freeBuild: boolean;
+  allBlueprints: boolean;
+  keepInvOnGiveUp: boolean;
+  allowSelfRespawn: boolean; // false on Hard: must be rescued on bed by teammate
+  multiSharkChance: number; // chance to spawn extra shark on Hard
+}
+
+export const DIFFICULTY_CONFIGS: Record<DifficultyId, DifficultyConfig> = {
+  creative: {
+    id: 'creative',
+    label: '创意',
+    desc: '无饥饿口渴伤害 · 全配方免费无限建造 · 和平无袭击',
+    hungerDrainMult: 0,
+    thirstDrainMult: 0,
+    enemyDamageMult: 0,
+    hostileEnemies: false,
+    freeBuild: true,
+    allBlueprints: true,
+    keepInvOnGiveUp: true,
+    allowSelfRespawn: true,
+    multiSharkChance: 0,
+  },
+  peaceful: {
+    id: 'peaceful',
+    label: '和平',
+    desc: '正常生存与经济 · 所有野生生物与鲨鱼不主动攻击',
+    hungerDrainMult: 0.8,
+    thirstDrainMult: 0.8,
+    enemyDamageMult: 0,
+    hostileEnemies: false,
+    freeBuild: false,
+    allBlueprints: false,
+    keepInvOnGiveUp: true,
+    allowSelfRespawn: true,
+    multiSharkChance: 0,
+  },
+  easy: {
+    id: 'easy',
+    label: '简单',
+    desc: '标准消耗 · 放弃救援复活保留全部背包物品',
+    hungerDrainMult: 0.85,
+    thirstDrainMult: 0.85,
+    enemyDamageMult: 0.75,
+    hostileEnemies: true,
+    freeBuild: false,
+    allBlueprints: false,
+    keepInvOnGiveUp: true,
+    allowSelfRespawn: true,
+    multiSharkChance: 0,
+  },
+  normal: {
+    id: 'normal',
+    label: '普通',
+    desc: '队友抬上床无损救起；放弃自救则扣除随身背包物品',
+    hungerDrainMult: 1.0,
+    thirstDrainMult: 1.0,
+    enemyDamageMult: 1.0,
+    hostileEnemies: true,
+    freeBuild: false,
+    allBlueprints: false,
+    keepInvOnGiveUp: false,
+    allowSelfRespawn: true,
+    multiSharkChance: 0,
+  },
+  hard: {
+    id: 'hard',
+    label: '困难',
+    desc: '高消耗高伤害 · 概率双鲨鱼协同 · 仅能由队友搬到床上救援',
+    hungerDrainMult: 1.35,
+    thirstDrainMult: 1.35,
+    enemyDamageMult: 1.45,
+    hostileEnemies: true,
+    freeBuild: false,
+    allBlueprints: false,
+    keepInvOnGiveUp: false,
+    allowSelfRespawn: false,
+    multiSharkChance: 0.45,
+  },
+};
+
+export const DIFFICULTY_ORDER: ReadonlyArray<DifficultyId> = [
+  'creative',
+  'peaceful',
+  'easy',
+  'normal',
+  'hard',
+];
+
+// ---------------------------------------------------------------------------
+// 2. Container & Stack Limits
 // ---------------------------------------------------------------------------
 export const CONTAINER_CONFIG = {
-  HOTBAR_SLOTS: 10, // indices 0..9
-  BACKPACK_SLOTS: 20, // indices 10..29
+  HOTBAR_SLOTS: 10,
+  BACKPACK_SLOTS: 20,
   PLAYER_TOTAL_SLOTS: 30,
-  CHEST_SMALL_SLOTS: 12, // 3x4 grid
+  MAX_PLAYER_SLOTS_WITH_BACKPACK: 45, // +15 max with Large Titanium Backpack
+  CHEST_SMALL_SLOTS: 12,
+  CHEST_MEDIUM_SLOTS: 20,
+  LOCKER_SLOTS: 32,
   DEFAULT_MATERIAL_STACK: 20,
   DEFAULT_FOOD_STACK: 20,
   TOOL_STACK: 1,
 } as const;
 
 // ---------------------------------------------------------------------------
-// 2. Tool & Weapon Performance
+// 3. Tool & Weapon Performance
 // ---------------------------------------------------------------------------
 export const HOOK_STATS = {
   hookPlastic: {
@@ -44,6 +146,18 @@ export const HOOK_STATS = {
     maxSnag: 5,
     maxDurability: ITEMS.hookScrap.maxDurability!,
   },
+  hookTitanium: {
+    name: ITEMS.hookTitanium.name,
+    minDist: 2.4,
+    maxDist: 21.5,
+    chargeRate: 24.0,
+    flySpeed: 26.5,
+    reelSpeed: 19.5,
+    fastReelSpeed: 28.0,
+    snagRadius: 1.4,
+    maxSnag: 8,
+    maxDurability: ITEMS.hookTitanium.maxDurability!,
+  },
 } as const;
 
 export const SPEAR_STATS = {
@@ -58,21 +172,48 @@ export const SPEAR_STATS = {
   spearMetal: {
     name: ITEMS.spearMetal.name,
     damage: 2,
-    cooldown: 0.30,
+    cooldown: 0.3,
     range: 3.7,
     staggerHits: 3,
     maxDurability: ITEMS.spearMetal.maxDurability!,
   },
+  spearTitanium: {
+    name: ITEMS.spearTitanium.name,
+    damage: 4,
+    cooldown: 0.25,
+    range: 4.1,
+    staggerHits: 2,
+    maxDurability: ITEMS.spearTitanium.maxDurability!,
+  },
+  machete: {
+    name: ITEMS.machete.name,
+    damage: 3,
+    cooldown: 0.28,
+    range: 2.9,
+    staggerHits: 3,
+    maxDurability: ITEMS.machete.maxDurability!,
+  },
+} as const;
+
+export const BOW_STATS = {
+  bowWood: { damageMult: 1.0, speed: 22 },
+  bowTitanium: { damageMult: 1.55, speed: 28 },
+} as const;
+
+export const ARROW_DAMAGE = {
+  arrowStone: 3,
+  arrowMetal: 5,
+  arrowTitanium: 9,
 } as const;
 
 // ---------------------------------------------------------------------------
-// 3. Ocean Spawn & Economy Tuning (Strict Raft-like Scarcity)
+// 4. Ocean Spawn & Economy Tuning
 // ---------------------------------------------------------------------------
 export const ECONOMY_CONFIG = {
-  MAX_DEBRIS_ON_SCREEN: 10,
-  INITIAL_SEED_DEBRIS: 7,
-  SPAWN_INTERVAL_MIN: 2.5,
-  SPAWN_INTERVAL_MAX: 4.0,
+  MAX_DEBRIS_ON_SCREEN: 12,
+  INITIAL_SEED_DEBRIS: 8,
+  SPAWN_INTERVAL_MIN: 2.2,
+  SPAWN_INTERVAL_MAX: 3.8,
   SPAWN_BATCH_MIN: 1,
   SPAWN_BATCH_MAX: 2,
   getSpawnRateScale(playerCount: number): number {
@@ -81,27 +222,33 @@ export const ECONOMY_CONFIG = {
   WEIGHTS: {
     wood: 0.35,
     plastic: 0.35,
-    leaf: 0.20,
-    barrel: 0.10,
+    leaf: 0.2,
+    barrel: 0.1,
   },
   DRIFT_SPEED_MIN: 0.85,
   DRIFT_SPEED_MAX: 1.25,
-  DRIFT_SPAWN_Z: -20,
-  DRIFT_DESPAWN_Z: 21,
-  DRIFT_SPREAD_X: 11.5,
+  DRIFT_SPAWN_Z: -22,
+  DRIFT_DESPAWN_Z: 23,
+  DRIFT_SPREAD_X: 13.5,
   OCEAN_DRIFT_SCROLL: 1.05,
   STATION_FUEL_OPTIONS,
   NET_CAPACITY: 10,
-  NET_INTERCEPT_RADIUS: 1.35,
+  NET_ADV_CAPACITY: 25,
+  NET_INTERCEPT_RADIUS: 1.45,
 } as const;
 
 // ---------------------------------------------------------------------------
-// 4. Survival Pacing
+// 5. Survival Pacing
 // ---------------------------------------------------------------------------
 export const SURVIVAL_CONFIG = {
   PLAYER_MAX_HP: 100,
   PLAYER_MAX_HUNGER: 100,
   PLAYER_MAX_THIRST: 100,
+  PLAYER_MAX_BONUS_SAT: 100,
+  BASE_MAX_OXYGEN: 100,
+  OXYGEN_DRAIN_PER_SEC: 4.5, // ~22s base underwater, ~50s with Oxygen Bottle
+  OXYGEN_REFILL_PER_SEC: 30,
+  DROWN_HP_DRAIN_PER_SEC: 8.5,
   THIRST_DRAIN_PER_SEC: 100 / 420,
   HUNGER_DRAIN_PER_SEC: 100 / 660,
   STARVE_HP_DRAIN_PER_SEC: 1.5,
@@ -119,35 +266,136 @@ export const SURVIVAL_CONFIG = {
   RAW_FOOD_HUNGER: 12,
   GRILL_COOK_TIME: 8.0,
   GRILL_ADV_COOK_TIME: 6.0,
+  GRILL_ELECTRIC_COOK_TIME: 4.0,
   GRILL_ADV_CAPACITY: 2,
   PURIFIER_DISTILL_TIME: 8.0,
   PURIFIER_ADV_DISTILL_TIME: 5.5,
+  PURIFIER_ELECTRIC_TIME: 3.5,
+  SHARK_BAIT_DURATION: 60.0,
 } as const;
 
 // ---------------------------------------------------------------------------
-// 5. Shark AI & Combat Tuning
+// 6. Island Authoritative Collision Tuning
+// ---------------------------------------------------------------------------
+export const ISLAND_COLLISION_CONFIG = {
+  /** Solid land core ratio matching walkable island terrain & visual disc edge */
+  LAND_CORE_SCALE: 0.96,
+  /** Extra shallow-water buffer outside land core for smooth docking & debris deflection */
+  SHOAL_BUFFER: 3.0,
+  /** Per-tile collision radius (slightly larger than half of TILE_SIZE=2.0) */
+  TILE_COLLISION_RADIUS: 1.08,
+  /** Visual island disc top height (matches WorldRenderExtension island cylinder top) */
+  ISLAND_GROUND_TOP_Y: 0.45,
+  /** Gentle drag applied to raft inside shoal buffer */
+  SHOAL_DRAG_RATE: 0.9,
+  /** Fraction of tangential velocity preserved when sliding along an island shore */
+  TANGENTIAL_SLIDE_KEEP: 0.72,
+  /** Extra outward separation epsilon to prevent repeated micro-penetration */
+  PUSH_OUT_EPS: 0.03,
+  /** Velocity lock threshold when anchored or gently pinned against an island shore */
+  DOCKED_SPEED_LOCK: 0.14,
+  /** Debris collision radius against island shore */
+  DEBRIS_RADIUS: 0.58,
+  /** Debris tangential deflection zone outside solid core */
+  DEBRIS_SHOAL_MARGIN: 2.4,
+  /** Strength of flow deflection guiding debris around islands */
+  DEBRIS_DEFLECT_SPEED: 1.45,
+  /** Seconds before debris pinned head-on against a windward shore is recycled */
+  DEBRIS_STRAND_TIMEOUT: 5.5,
+} as const;
+
+// ---------------------------------------------------------------------------
+// 7. Shark AI & Combat Tuning (Aligned with Official Raft Rhythm)
 // ---------------------------------------------------------------------------
 export const SHARK_CONFIG = {
   getMaxHp(playerCount: number): number {
     return Math.min(30, 14 + Math.max(1, playerCount) * 4);
   },
-  CIRCLE_DURATION_MIN: 18,
-  CIRCLE_DURATION_MAX: 26,
-  RESPAWN_MIN: 28,
-  RESPAWN_MAX: 38,
-  APPROACH_SPEED: 5.2,
-  WINDUP_DURATION: 0.95,
-  BITE_DAMAGE: 18,
+  /** Initial grace patrol period before first raft attack (seconds) */
+  PATROL_INITIAL_MIN: 24,
+  PATROL_INITIAL_MAX: 34,
+  /** Independent post-bite / post-retreat cooldown before next raft attack (35-60s Raft rhythm) */
+  BITE_COOLDOWN_MIN: 38,
+  BITE_COOLDOWN_MAX: 58,
+  /** Separate cooldown after biting a swimming player (prevents rapid combo deaths) */
+  PLAYER_BITE_COOLDOWN_MIN: 5.5,
+  PLAYER_BITE_COOLDOWN_MAX: 7.5,
+  /** Slower cooldown tick rate when raft is anchored or docked near an island */
+  ANCHORED_COOLDOWN_RATE: 0.55,
+  /** Distance from island boundary considered docked near island */
+  ISLAND_SAFE_DIST: 18.0,
+  /** Max distance from raft where shark will chase swimming players */
+  PLAYER_AGGRO_MAX_DIST: 28.0,
+  RESPAWN_MIN: 45,
+  RESPAWN_MAX: 65,
+  APPROACH_SPEED: 5.0,
+  /** Clear telegraph windup before single-settlement bite (seconds) */
+  TELEGRAPH_DURATION: 1.35,
+  /** Single-bite animation window; strictly 1 damage settlement per bite cycle */
+  BITE_ANIM_DURATION: 0.38,
+  BITE_DAMAGE: 22,
   PLAYER_BITE_DAMAGE: 18,
-  BITE_INTERVAL: 2.2,
   HIT_FLASH_TIME: 0.18,
-  RECOIL_TIME: 0.42,
-  RECOIL_SPEED: 3.4,
+  /** Explicit retreat/knockback duration after biting or being interrupted */
+  RETREAT_DURATION: 1.15,
+  RETREAT_SPEED: 5.4,
+  /** Default spear hits needed during telegraph/bite to interrupt & force full cooldown */
+  INTERRUPT_HITS_BASE: 2,
 } as const;
 
 // ---------------------------------------------------------------------------
-// 6. Starter Player Kit
+// 8. Server & Client Performance / Low-Spec Tuning
 // ---------------------------------------------------------------------------
+export const PERF_CONFIG = {
+  /** Radius around raft where procedural islands stay active in physics/AI */
+  ISLAND_ACTIVE_RADIUS: 95,
+  /** Distance beyond which unvisited procedural islands & wild animals are culled */
+  ISLAND_CULL_RADIUS: 360,
+  /** Ocean mesh segments for normal vs low-spec rendering */
+  OCEAN_SEGMENTS_NORMAL: 64,
+  OCEAN_SEGMENTS_LOW_SPEC: 36,
+  /** Particle caps for normal vs low-spec rendering */
+  MAX_PARTICLES_NORMAL: 96,
+  MAX_PARTICLES_LOW_SPEC: 36,
+  /** Max devicePixelRatio for normal vs low-spec rendering */
+  MAX_DPR_NORMAL: 1.5,
+  MAX_DPR_LOW_SPEC: 1.0,
+} as const;
+
+export function createEmptyEquipment(): PlayerEquipment {
+  return {
+    head: null,
+    body: null,
+    legs: null,
+    back: null,
+    feet: null,
+    accessory: null,
+  };
+}
+
+export function getPlayerMaxSlots(eq: PlayerEquipment): number {
+  const bonus = eq.back ? ITEMS[eq.back.itemId].backpackBonus ?? 0 : 0;
+  return CONTAINER_CONFIG.PLAYER_TOTAL_SLOTS + bonus;
+}
+
+export function getPlayerArmorReduction(eq: PlayerEquipment): number {
+  let def = 0;
+  for (const k of ['head', 'body', 'legs'] as const) {
+    const slot = eq[k];
+    if (slot) def += ITEMS[slot.itemId].armorDefense ?? 0;
+  }
+  return Math.min(0.75, def);
+}
+
+export function getPlayerMaxOxygen(eq: PlayerEquipment): number {
+  const bonus = eq.accessory ? ITEMS[eq.accessory.itemId].oxygenBonus ?? 0 : 0;
+  return SURVIVAL_CONFIG.BASE_MAX_OXYGEN + bonus;
+}
+
+export function getPlayerSwimBonus(eq: PlayerEquipment): number {
+  return eq.feet ? ITEMS[eq.feet.itemId].swimSpeedBonus ?? 0 : 0;
+}
+
 export function createStarterInventory(): ContainerSlot[] {
   const slots: ContainerSlot[] = Array(CONTAINER_CONFIG.PLAYER_TOTAL_SLOTS).fill(null);
   slots[0] = {
@@ -156,9 +404,10 @@ export function createStarterInventory(): ContainerSlot[] {
     durability: ITEMS.hookPlastic.maxDurability,
     maxDurability: ITEMS.hookPlastic.maxDurability,
   };
-  slots[1] = { itemId: 'wood', qty: 4 };
-  slots[2] = { itemId: 'plastic', qty: 4 };
-  slots[3] = { itemId: 'leaf', qty: 3 };
-  slots[4] = { itemId: 'rawMeat', qty: 1 };
+  slots[1] = { itemId: 'cupEmpty', qty: 1 };
+  slots[2] = { itemId: 'wood', qty: 6 };
+  slots[3] = { itemId: 'plastic', qty: 6 };
+  slots[4] = { itemId: 'leaf', qty: 4 };
+  slots[5] = { itemId: 'rawMeat', qty: 1 };
   return slots;
 }

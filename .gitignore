@@ -4,6 +4,11 @@ node_modules/
 # Build outputs
 dist/
 dist-server/
+dist-tests/
+
+# Local runtime saves & deploy config
+data/saves/
+.deploy.env
 
 # Logs & temp
 *.log

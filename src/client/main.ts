@@ -1,10 +1,12 @@
-import { CONTAINER_CONFIG, tileToWorld } from '../shared/constants';
+import { CONTAINER_CONFIG, DT_FIXED, tileToWorld } from '../shared/constants';
+import { HOTBAR_ACTION_IDS, keybindings, normalizeKeyToken } from '../shared/keybindings';
 import type { BuildMode, GameSnapshot } from '../shared/types';
 import { GameNetwork } from './network';
-import { GameRenderer, type HoverInfo } from './renderer';
+import { LocalPlayerPredictor } from './prediction';
+import { GameRenderer, type HoverInfo } from './render';
 import { sound } from './sound';
 import './styles.css';
-import { GameUI } from './ui';
+import { DebugModifierPanel, ExtendedUIPanels, GameUI, RoomChatUI } from './ui';
 
 function readOrCreateRoomCode(): string {
   const params = new URLSearchParams(window.location.search);
@@ -27,6 +29,10 @@ function setUrlRoomCode(code: string): void {
   window.history.replaceState({}, '', url.toString());
 }
 
+const urlParams = new URLSearchParams(window.location.search);
+const urlDebugRequested = urlParams.get('debug') === '1' || urlParams.get('debug') === 'true';
+const urlLowSpecRequested = urlParams.get('lowspec') === '1' || urlParams.get('lowspec') === 'true';
+
 const sceneCanvas = document.getElementById('scene-canvas') as HTMLCanvasElement;
 const grainCanvas = document.getElementById('grain-overlay') as HTMLCanvasElement;
 const worldLabels = document.getElementById('world-labels') as HTMLDivElement;
@@ -34,6 +40,10 @@ const uiRoot = document.getElementById('ui-root') as HTMLDivElement;
 
 const initialRoom = readOrCreateRoomCode();
 const renderer = new GameRenderer(sceneCanvas, grainCanvas, worldLabels);
+const predictor = new LocalPlayerPredictor();
+if (urlLowSpecRequested) {
+  renderer.setLowSpecMode(true);
+}
 
 let latestSnapshot: GameSnapshot | null = null;
 let inLobbyModal = true;
@@ -42,18 +52,70 @@ let buildMode: BuildMode = 'none';
 let pointerX = window.innerWidth * 0.5;
 let pointerY = window.innerHeight * 0.4;
 let leftHeld = false;
+let uiDirty = true;
+let lastUiTick = -1;
 const keys = new Set<string>();
 
+const debugPanel = new DebugModifierPanel({
+  onSendDebug: (cmd) => network.sendDebug(cmd),
+  onToggleLowSpec: (enabled) => renderer.setLowSpecMode(enabled),
+  isLowSpec: () => renderer.isLowSpecMode(),
+});
+if (import.meta.env.DEV || urlDebugRequested) {
+  debugPanel.setEnabled(true);
+}
+
+const roomChat = new RoomChatUI({
+  onSend: (text) => {
+    // Allow host / client command `/debug` to toggle debug panel when server permits
+    if (text === '/debug' || text === '/debug on' || text === '/debug off') {
+      if (!network.debugAllowed && !import.meta.env.DEV) {
+        ui.showToast('服务端未开启调试工具（需 ENABLE_DEBUG_TOOLS=true）', 'error');
+        return;
+      }
+      const next = text === '/debug off' ? false : text === '/debug on' ? true : !debugPanel.isEnabled();
+      debugPanel.setEnabled(next);
+      ui.showToast(`Debug 面板已${next ? '显示（左上角）' : '隐藏'}`, 'info');
+      return;
+    }
+    network.sendChat(text);
+  },
+  onFocusChange: (open) => {
+    if (open) {
+      keys.clear();
+      leftHeld = false;
+      sendCurrentInput(true);
+    }
+  },
+});
+
 const network = new GameNetwork({
-  onWelcome: (playerId, roomCode) => {
+  onWelcome: ({ playerId, roomCode, debugAllowed, chatHistory }) => {
     network.playerId = playerId;
+    predictor.reset();
     setUrlRoomCode(roomCode);
+    if (debugAllowed && (import.meta.env.DEV || urlDebugRequested)) {
+      debugPanel.setEnabled(true);
+    } else if (!debugAllowed && !import.meta.env.DEV) {
+      debugPanel.setEnabled(false);
+    }
+    if (chatHistory.length > 0) {
+      roomChat.setHistory(chatHistory);
+    }
+    uiDirty = true;
   },
   onState: (state) => {
     latestSnapshot = state;
   },
+  onChat: (msg) => {
+    roomChat.addMessage(msg);
+  },
+  onPing: (pingMs) => {
+    ui.updateNetTelemetry(renderer.getPerfStats().fps, pingMs);
+  },
   onError: (msg) => {
     ui.showError(msg);
+    ui.showToast(msg, 'error');
   },
   onStatusChange: (connected) => {
     ui.setConnectionStatus(connected);
@@ -63,13 +125,36 @@ const network = new GameNetwork({
 function selectHotbar(idx: number): void {
   selectedHotbar = Math.max(0, Math.min(CONTAINER_CONFIG.HOTBAR_SLOTS - 1, idx));
   buildMode = 'none';
+  predictor.cancelLocalHook();
+  uiDirty = true;
   network.sendSelectHotbar(selectedHotbar);
 }
 
 function setBuildMode(mode: BuildMode): void {
   buildMode = mode;
+  if (mode !== 'none') predictor.cancelLocalHook();
+  uiDirty = true;
   network.sendSetBuildMode(mode);
 }
+
+const extPanels = new ExtendedUIPanels(network, {
+  onPickBuildMode: (mode) => {
+    setBuildMode(mode);
+    ui.closeAllModals();
+  },
+  onToast: (msg, kind) => {
+    ui.showToast(msg, kind);
+  },
+  onSaveImported: (roomCode) => {
+    if (inLobbyModal) {
+      inLobbyModal = false;
+      ui.enterPlayMode();
+      roomChat.setVisible(true);
+    }
+    uiDirty = true;
+    setUrlRoomCode(roomCode);
+  },
+});
 
 const ui = new GameUI(
   uiRoot,
@@ -80,8 +165,10 @@ const ui = new GameUI(
       const code = roomCode || initialRoom;
       setUrlRoomCode(code);
       inLobbyModal = false;
+      uiDirty = true;
       ui.enterPlayMode();
-      network.connectAndJoin(code, name, charIndex, true);
+      roomChat.setVisible(true);
+      network.connectAndJoin(code, name, charIndex, true, extPanels.getSelectedDifficulty());
     },
     onProfileChange: (name, charIndex) => {
       if (network.connected) {
@@ -104,11 +191,18 @@ const ui = new GameUI(
     onInvMove: (from, fromIdx, to, toIdx) => network.sendInvMove(from, fromIdx, to, toIdx),
     onInvSplit: (from, fromIdx) => network.sendInvSplit(from, fromIdx),
     onInvQuickTransfer: (from, fromIdx) => network.sendInvQuickTransfer(from, fromIdx),
-    onCloseChest: () => network.sendCloseChest(),
+    onEquipItem: (slotIdx) => network.sendAction('equipItem', { slotIndex: slotIdx }),
+    onUnequipItem: (equipSlot) => network.sendAction('unequipItem', { equipSlot }),
+    onCloseChest: () => {
+      uiDirty = true;
+      network.sendCloseChest();
+    },
     onRestart: () => {
       sound.unlock();
       selectedHotbar = 0;
       buildMode = 'none';
+      predictor.reset();
+      uiDirty = true;
       network.restartGame();
     },
     onCopyInvite: (roomCode) => {
@@ -126,73 +220,207 @@ const ui = new GameUI(
 const initProf = ui.getProfile();
 network.connectAndJoin(initialRoom, initProf.name, initProf.charIndex, false);
 
-function isHoldingHook(): boolean {
-  if (buildMode !== 'none' || !latestSnapshot || !network.playerId) return false;
+function getHeldHookId(): 'hookPlastic' | 'hookScrap' | 'hookTitanium' | null {
+  if (buildMode !== 'none' || !latestSnapshot || !network.playerId) return null;
   const me = latestSnapshot.players.find((p) => p.id === network.playerId);
   const slot = me?.inventory[selectedHotbar];
-  return Boolean(slot && (slot.itemId === 'hookPlastic' || slot.itemId === 'hookScrap'));
+  if (
+    slot &&
+    (slot.itemId === 'hookPlastic' ||
+      slot.itemId === 'hookScrap' ||
+      slot.itemId === 'hookTitanium')
+  ) {
+    return slot.itemId;
+  }
+  return null;
 }
 
-function sendCurrentInput(): void {
-  if (inLobbyModal || !latestSnapshot || latestSnapshot.phase !== 'playing') return;
-  const blocking = ui.isModalOpen(latestSnapshot, network.playerId);
+function getHeldSpearId(): 'spearWood' | 'spearMetal' | 'spearTitanium' | 'machete' | null {
+  if (buildMode !== 'none' || !latestSnapshot || !network.playerId) return null;
+  const me = latestSnapshot.players.find((p) => p.id === network.playerId);
+  const slot = me?.inventory[selectedHotbar];
+  if (
+    slot &&
+    (slot.itemId === 'spearWood' ||
+      slot.itemId === 'spearMetal' ||
+      slot.itemId === 'spearTitanium' ||
+      slot.itemId === 'machete')
+  ) {
+    return slot.itemId;
+  }
+  return null;
+}
+
+function isHoldingHook(): boolean {
+  return getHeldHookId() !== null;
+}
+
+function getLocalMoveIntent(): { mx: number; mz: number; blocking: boolean } {
+  const blocking =
+    inLobbyModal ||
+    roomChat.isOpen() ||
+    ui.isModalOpen(latestSnapshot, network.playerId) ||
+    extPanels.isAnyOpen(latestSnapshot, network.playerId);
   let mx = 0;
   let mz = 0;
   if (!blocking) {
-    if (keys.has('w') || keys.has('arrowup')) mz -= 1;
-    if (keys.has('s') || keys.has('arrowdown')) mz += 1;
-    if (keys.has('a') || keys.has('arrowleft')) mx -= 1;
-    if (keys.has('d') || keys.has('arrowright')) mx += 1;
+    if (keybindings.matches('moveUp', keys)) mz -= 1;
+    if (keybindings.matches('moveDown', keys)) mz += 1;
+    if (keybindings.matches('moveLeft', keys)) mx -= 1;
+    if (keybindings.matches('moveRight', keys)) mx += 1;
   }
-  const aim = renderer.screenToWorld(pointerX, pointerY);
-  network.sendInput({
-    mx,
-    mz,
-    aimX: aim.x,
-    aimZ: aim.z,
-    selectedHotbar,
-    buildMode,
-    hookHeld: !blocking && isHoldingHook() && leftHeld,
-    interactHeld: !blocking && keys.has('e'),
-  });
+  return { mx, mz, blocking };
 }
 
-// Keyboard input
+function sendCurrentInput(force = false): void {
+  if (inLobbyModal || !latestSnapshot || latestSnapshot.phase !== 'playing') return;
+  const { mx, mz, blocking } = getLocalMoveIntent();
+  const aim = renderer.screenToWorld(pointerX, pointerY);
+  const diveHeld = !blocking && keybindings.matches('dive', keys);
+  const seq = network.sendInput(
+    {
+      mx,
+      mz,
+      aimX: aim.x,
+      aimZ: aim.z,
+      selectedHotbar,
+      buildMode,
+      hookHeld: !blocking && isHoldingHook() && leftHeld,
+      interactHeld: !blocking && keybindings.matches('interact', keys),
+      diveHeld,
+    },
+    force
+  );
+  if (seq !== null) {
+    predictor.recordInput(seq, mx, mz, diveHeld, DT_FIXED);
+  }
+}
+
+// Keyboard input routed exclusively through keybindings SSOT + Enter room chat
 window.addEventListener('keydown', (e) => {
+  if (ui.handleKeyCapture(e)) {
+    keys.clear();
+    return;
+  }
+
   const tag = (e.target as HTMLElement | null)?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+  // Enter opens multiplayer room chat input when in gameplay!
+  if (e.key === 'Enter' && !inLobbyModal && !roomChat.isOpen()) {
+    const anyModal =
+      ui.isModalOpen(latestSnapshot, network.playerId) ||
+      extPanels.isAnyOpen(latestSnapshot, network.playerId);
+    if (!anyModal) {
+      e.preventDefault();
+      roomChat.openInput();
+      return;
+    }
+  }
+
+  if (roomChat.isOpen()) return;
 
   sound.unlock();
-  const k = e.key.toLowerCase();
+  const k = normalizeKeyToken(e.key);
+  if (!k) return;
+  const wasPressed = keys.has(k);
   keys.add(k);
 
   if (inLobbyModal) return;
 
-  if (k >= '1' && k <= '9') {
-    selectHotbar(Number(k) - 1);
-  } else if (k === '0') {
-    selectHotbar(9);
-  } else if (k === 'tab') {
-    e.preventDefault();
-    ui.toggleInventory();
-  } else if (k === 'c' || k === 'b') {
-    e.preventDefault();
-    ui.toggleHandbook();
-  } else if (k === 'escape') {
-    if (ui.isModalOpen(latestSnapshot, network.playerId)) {
+  // Flush immediate input packet on movement keydown (eliminates 0-50ms polling wait!)
+  if (
+    !wasPressed &&
+    (k === keybindings.get('moveUp') ||
+      k === keybindings.get('moveDown') ||
+      k === keybindings.get('moveLeft') ||
+      k === keybindings.get('moveRight'))
+  ) {
+    sendCurrentInput(true);
+  }
+
+  const cancelKey = keybindings.get('cancel');
+  if (k === cancelKey || k === 'escape') {
+    if (extPanels.isAnyOpen(latestSnapshot, network.playerId)) {
+      extPanels.closeAll();
+      uiDirty = true;
+    } else if (ui.isModalOpen(latestSnapshot, network.playerId)) {
       ui.closeAllModals();
       network.sendCloseChest();
+      uiDirty = true;
+    } else if (ui.isHelpOpen()) {
+      ui.closeHelp();
+      uiDirty = true;
     } else if (buildMode !== 'none') {
       setBuildMode('none');
     }
-  } else if (k === 'e') {
+    return;
+  }
+
+  // Hotbar 1-0
+  const hbIdx = HOTBAR_ACTION_IDS.findIndex((id) => keybindings.get(id) === k);
+  if (hbIdx !== -1) {
+    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+      selectHotbar(hbIdx);
+    }
+    return;
+  }
+
+  if (k === keybindings.get('inventory')) {
+    e.preventDefault();
+    ui.toggleInventory();
+    uiDirty = true;
+  } else if (k === keybindings.get('handbook')) {
+    e.preventDefault();
+    ui.toggleHandbook();
+    uiDirty = true;
+  } else if (k === keybindings.get('notebook')) {
+    e.preventDefault();
+    extPanels.toggleNotebook();
+    uiDirty = true;
+  } else if (k === keybindings.get('dive')) {
+    if (!ui.isModalOpen(latestSnapshot, network.playerId) && !extPanels.isAnyOpen(latestSnapshot, network.playerId)) {
+      predictor.toggleLocalDive();
+      network.sendAction('toggleDive');
+    }
+  } else if (k === keybindings.get('floorToggle')) {
+    if (!ui.isModalOpen(latestSnapshot, network.playerId) && !extPanels.isAnyOpen(latestSnapshot, network.playerId)) {
+      network.sendAction('toggleFloor');
+    }
+  } else if (k === keybindings.get('settings')) {
+    e.preventDefault();
+    ui.toggleSettings();
+    uiDirty = true;
+  } else if (k === keybindings.get('help')) {
+    e.preventDefault();
+    ui.toggleHelp();
+    uiDirty = true;
+  } else if (k === keybindings.get('buildTile')) {
+    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+      e.preventDefault();
+      setBuildMode(buildMode === 'tile' ? 'none' : 'tile');
+    }
+  } else if (k === keybindings.get('demolish')) {
+    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+      e.preventDefault();
+      setBuildMode(buildMode === 'demolish' ? 'none' : 'demolish');
+    }
+  } else if (k === keybindings.get('zoomIn')) {
+    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+      renderer.adjustZoom(-140);
+    }
+  } else if (k === keybindings.get('zoomOut')) {
+    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+      renderer.adjustZoom(140);
+    }
+  } else if (k === keybindings.get('interact')) {
     if (latestSnapshot && network.playerId) {
       const me = latestSnapshot.players.find((p) => p.id === network.playerId);
       if (me?.openChestKey) {
         network.sendCloseChest();
         return;
       }
-      if (me && !me.downed) {
+      if (me && !me.downed && !ui.isModalOpen(latestSnapshot, network.playerId)) {
         const nearRT = latestSnapshot.tiles.some((t) => {
           if (t.station !== 'researchTable') return false;
           const wc = tileToWorld(t.gx, t.gz);
@@ -205,21 +433,34 @@ window.addEventListener('keydown', (e) => {
         });
         if (nearRT && !nearOther) {
           ui.openHandbook('research');
+          uiDirty = true;
           return;
         }
       }
     }
-    sendCurrentInput();
-  } else if (k === 'f') {
-    network.sendAction('eatFood');
-  } else if (k === ' ') {
-    e.preventDefault();
-    network.sendAction('cancelHook');
+    sendCurrentInput(true);
+  } else if (k === keybindings.get('eatFood')) {
+    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+      network.sendAction('eatFood');
+    }
+  } else if (k === keybindings.get('cancelHook')) {
+    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+      e.preventDefault();
+      predictor.cancelLocalHook();
+      network.sendAction('cancelHook');
+    }
   }
 });
 
 window.addEventListener('keyup', (e) => {
-  keys.delete(e.key.toLowerCase());
+  keys.delete(normalizeKeyToken(e.key));
+  sendCurrentInput(true);
+});
+
+window.addEventListener('blur', () => {
+  keys.clear();
+  leftHeld = false;
+  sendCurrentInput(true);
 });
 
 sceneCanvas.addEventListener('pointermove', (e) => {
@@ -231,6 +472,7 @@ sceneCanvas.addEventListener('pointerdown', (e) => {
   sound.unlock();
   if (
     inLobbyModal ||
+    roomChat.isOpen() ||
     ui.isModalOpen(latestSnapshot, network.playerId) ||
     !latestSnapshot ||
     latestSnapshot.phase !== 'playing'
@@ -244,6 +486,7 @@ sceneCanvas.addEventListener('pointerdown', (e) => {
     if (buildMode !== 'none') {
       setBuildMode('none');
     } else {
+      predictor.cancelLocalHook();
       network.sendAction('cancelHook');
     }
     return;
@@ -263,7 +506,6 @@ sceneCanvas.addEventListener('pointerdown', (e) => {
         network.sendBuild(hover.gx, hover.gz, buildMode, wp.x, wp.z);
       }
     } else {
-      // Never swallow failed clicks silently!
       sound.playReject();
       renderer.triggerHoverShake();
       ui.triggerBuildBarShake();
@@ -273,23 +515,33 @@ sceneCanvas.addEventListener('pointerdown', (e) => {
   }
 
   const held = me?.inventory[selectedHotbar];
-  if (held && (held.itemId === 'spearWood' || held.itemId === 'spearMetal')) {
-    network.sendAction('primary', { aimX: wp.x, aimZ: wp.z });
-  } else if (held && (held.itemId === 'cookedMeat' || held.itemId === 'rawMeat')) {
-    network.sendAction('primary', { aimX: wp.x, aimZ: wp.z });
-  } else if (isHoldingHook()) {
-    if (me && me.hook.phase === 'reeling') {
+  const hookId = getHeldHookId();
+  const spearId = getHeldSpearId();
+  if (hookId) {
+    if (me && (me.hook.phase === 'reeling' || me.diving)) {
       network.sendAction('primary', { aimX: wp.x, aimZ: wp.z });
     } else {
-      sendCurrentInput();
+      const aimAng = me ? Math.atan2(wp.z - me.z, wp.x - me.x) : 0;
+      predictor.startLocalHookCharge(hookId, aimAng);
+      sendCurrentInput(true);
     }
+  } else if (spearId && me && !me.downed) {
+    const aimAng = Math.atan2(wp.z - me.z, wp.x - me.x);
+    predictor.triggerLocalSpearSwing(spearId, aimAng);
+    network.sendAction('primary', { aimX: wp.x, aimZ: wp.z });
+  } else if (held) {
+    network.sendAction('primary', { aimX: wp.x, aimZ: wp.z });
   }
 });
 
 window.addEventListener('pointerup', (e) => {
   if (e.button === 0 && leftHeld) {
     leftHeld = false;
-    if (isHoldingHook()) sendCurrentInput();
+    if (isHoldingHook()) {
+      const wp = renderer.screenToWorld(pointerX, pointerY);
+      predictor.releaseLocalHook(wp.x, wp.z);
+      sendCurrentInput(true);
+    }
   }
 });
 
@@ -298,7 +550,7 @@ sceneCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
 sceneCanvas.addEventListener(
   'wheel',
   (e) => {
-    if (inLobbyModal || ui.isModalOpen(latestSnapshot, network.playerId)) return;
+    if (inLobbyModal || roomChat.isOpen() || ui.isModalOpen(latestSnapshot, network.playerId)) return;
     if (e.ctrlKey || e.shiftKey) {
       const next =
         (selectedHotbar + (e.deltaY > 0 ? 1 : CONTAINER_CONFIG.HOTBAR_SLOTS - 1)) %
@@ -313,6 +565,8 @@ sceneCanvas.addEventListener(
 
 let lastTime = performance.now();
 let inputAccum = 0;
+let perfAccum = 0;
+let hudNetAccum = 0;
 
 function frame(now: number): void {
   const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
@@ -320,28 +574,104 @@ function frame(now: number): void {
 
   if (latestSnapshot) {
     const me = latestSnapshot.players.find((p) => p.id === network.playerId);
+    const moveIntent = getLocalMoveIntent();
 
     inputAccum += dt;
-    if (inputAccum >= 0.045 && !inLobbyModal && latestSnapshot.phase === 'playing') {
+    if (inputAccum >= 0.05 && !inLobbyModal && latestSnapshot.phase === 'playing') {
       inputAccum = 0;
       sendCurrentInput();
     }
 
+    const modalOpen =
+      roomChat.isOpen() ||
+      ui.isModalOpen(latestSnapshot, network.playerId) ||
+      extPanels.isAnyOpen(latestSnapshot, network.playerId);
     let hover: HoverInfo | null = null;
     if (
       !inLobbyModal &&
       latestSnapshot.phase === 'playing' &&
-      !ui.isModalOpen(latestSnapshot, network.playerId) &&
+      !modalOpen &&
       buildMode !== 'none'
     ) {
       hover = renderer.computeHover(latestSnapshot, me, pointerX, pointerY, buildMode);
     }
 
-    renderer.render(latestSnapshot, network.playerId, buildMode, hover, dt);
-    ui.update(latestSnapshot, network.playerId, selectedHotbar, buildMode, inLobbyModal);
+    const aimWorld = renderer.screenToWorld(pointerX, pointerY);
+    const predictedLocal =
+      !inLobbyModal && latestSnapshot.phase === 'playing' && me
+        ? predictor.stepAndReconcile(
+            latestSnapshot,
+            me,
+            {
+              mx: moveIntent.mx,
+              mz: moveIntent.mz,
+              aimX: aimWorld.x,
+              aimZ: aimWorld.z,
+              hookHeld: !moveIntent.blocking && isHoldingHook() && leftHeld,
+              diveHeld: !moveIntent.blocking && keybindings.matches('dive', keys),
+              blocked: moveIntent.blocking,
+            },
+            dt
+          )
+        : undefined;
+
+    const pointerNdc = {
+      x: (pointerX / Math.max(1, window.innerWidth)) * 2 - 1,
+      y: -((pointerY / Math.max(1, window.innerHeight)) * 2 - 1),
+    };
+
+    renderer.render(
+      latestSnapshot,
+      network.playerId,
+      buildMode,
+      hover,
+      dt,
+      modalOpen,
+      { mx: moveIntent.mx, mz: moveIntent.mz },
+      predictedLocal,
+      pointerNdc
+    );
+
+    // Throttle DOM UI updates to snapshot changes or local UI interaction (saves ~80% DOM CPU!)
+    if (latestSnapshot.tick !== lastUiTick || uiDirty) {
+      lastUiTick = latestSnapshot.tick;
+      uiDirty = false;
+      extPanels.update(latestSnapshot, network.playerId, inLobbyModal);
+      ui.update(latestSnapshot, network.playerId, selectedHotbar, buildMode, inLobbyModal);
+    }
+
+    // Smooth ~15fps 2D radar sweep canvas update (only active when receiver is built & online)
+    extPanels.tickRadar(latestSnapshot, inLobbyModal);
+
+    hudNetAccum += dt;
+    if (hudNetAccum >= 0.45) {
+      hudNetAccum = 0;
+      const perf = renderer.getPerfStats();
+      ui.updateNetTelemetry(perf.fps, network.pingMs);
+      debugPanel.update(latestSnapshot, perf, network.pingMs, inLobbyModal);
+    }
+
+    perfAccum += dt;
+    if (perfAccum >= 1.0) {
+      perfAccum = 0;
+      sceneCanvas.dataset.raftPerf = JSON.stringify(renderer.getPerfStats());
+    }
   }
 
   requestAnimationFrame(frame);
 }
+
+// Expose lightweight diagnostics hook for long-run heap/drawcall/pool checks
+(window as unknown as { __raftPerf?: () => ReturnType<GameRenderer['getPerfStats']> }).__raftPerf =
+  () => renderer.getPerfStats();
+
+window.addEventListener('pagehide', () => {
+  debugPanel.dispose();
+  roomChat.dispose();
+  extPanels.dispose();
+  ui.dispose();
+  renderer.dispose();
+  network.close();
+});
 
 requestAnimationFrame(frame);

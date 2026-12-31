@@ -24,12 +24,13 @@ import {
   formatRefundText,
   isBlueprintUnlocked,
   tileToWorld,
-} from '../shared/constants';
+} from '../../shared/constants';
 import type {
   BuildMode,
   ContainerRef,
   ContainerSlot,
   CraftRecipeId,
+  EquipSlot,
   GameSnapshot,
   ItemId,
   PlayerState,
@@ -37,13 +38,31 @@ import type {
   ResourceCost,
   SmelterRecipeId,
   StationKind,
-} from '../shared/types';
-import { PALETTE } from './palette';
-import { sound } from './sound';
-import type { IconKind, SpriteLibrary } from './sprites';
+} from '../../shared/types';
+import {
+  HOTBAR_ACTION_IDS,
+  KEY_ACTIONS,
+  KEY_ACTION_GROUP_LABELS,
+  KEY_ACTION_MAP,
+  formatKeyLabel,
+  isModifierOnlyKey,
+  keybindings,
+  normalizeKeyToken,
+  type KeyActionGroup,
+  type KeyActionId,
+} from '../../shared/keybindings';
+import { PALETTE } from '../palette';
+import { sound } from '../sound';
+import { getItemIconCanvas, type IconKind, type SpriteLibrary } from '../sprites';
 
-function cloneCanvas(src: HTMLCanvasElement, className = 'pixel-icon'): HTMLCanvasElement {
+function cloneCanvas(src: HTMLCanvasElement | undefined, className = 'pixel-icon'): HTMLCanvasElement {
   const c = document.createElement('canvas');
+  if (!src) {
+    c.width = 24;
+    c.height = 24;
+    c.className = className;
+    return c;
+  }
   c.width = src.width;
   c.height = src.height;
   c.className = className;
@@ -78,6 +97,8 @@ export interface UIActions {
   onInvMove: (from: ContainerRef, fromIdx: number, to: ContainerRef, toIdx: number) => void;
   onInvSplit: (from: ContainerRef, fromIdx: number) => void;
   onInvQuickTransfer: (from: ContainerRef, fromIdx: number) => void;
+  onEquipItem: (slotIndex: number) => void;
+  onUnequipItem: (equipSlot: EquipSlot) => void;
   onCloseChest: () => void;
   onRestart: () => void;
   onCopyInvite: (roomCode: string) => void;
@@ -112,6 +133,15 @@ export class GameUI {
   private inventoryOpen = false;
   private handbookOpen = false;
   private handbookTab: HandbookTab = 'craft';
+  private settingsOpen = false;
+  private helpOpen = false;
+  private capturingAction: KeyActionId | null = null;
+  private pendingConflict: {
+    action: KeyActionId;
+    conflictAction: KeyActionId;
+    key: string;
+  } | null = null;
+  private unsubscribeKeys: (() => void) | null = null;
 
   // Drag / click-to-move state
   private dragSource: { ref: ContainerRef; index: number } | null = null;
@@ -121,6 +151,27 @@ export class GameUI {
   private lastInvHash = '';
   private lastHandbookHash = '';
   private lastSmelterBarHash = '';
+  private lastTopStatsHash = '';
+  private lastLobbyHash = '';
+  private lastGameoverHash = '';
+  private lastContextText = '';
+  private lastContextVisible = false;
+  private lastCanResearch = false;
+  private lastVitalVals: Record<'hunger' | 'thirst' | 'hp', number> = {
+    hunger: -1,
+    thirst: -1,
+    hp: -1,
+  };
+  private lastVitalBonus: Record<'hunger' | 'thirst' | 'hp', number> = {
+    hunger: -1,
+    thirst: -1,
+    hp: -1,
+  };
+  private lastVitalLow: Record<'hunger' | 'thirst' | 'hp', boolean> = {
+    hunger: false,
+    thirst: false,
+    hp: false,
+  };
 
   // Lobby elements
   private lobbyOverlay!: HTMLDivElement;
@@ -141,9 +192,13 @@ export class GameUI {
   private timerBadge!: HTMLSpanElement;
   private tileBadge!: HTMLSpanElement;
   private sharkBadge!: HTMLSpanElement;
+  private fpsBadge!: HTMLSpanElement;
+  private pingBadge!: HTMLSpanElement;
+  private lastFpsText = '';
+  private lastPingText = '';
   private vitalRows!: Record<
     'hunger' | 'thirst' | 'hp',
-    { row: HTMLDivElement; fill: HTMLDivElement; num: HTMLDivElement }
+    { row: HTMLDivElement; fill: HTMLDivElement; bonusFill: HTMLDivElement; num: HTMLDivElement }
   >;
   private buildModePill!: HTMLDivElement;
   private toastEl!: HTMLDivElement;
@@ -156,15 +211,31 @@ export class GameUI {
   private handbookDot!: HTMLSpanElement;
   private quickTileBtn!: HTMLButtonElement;
   private quickDemolishBtn!: HTMLButtonElement;
+  private settingsBtn!: HTMLButtonElement;
+  private helpBtn!: HTMLButtonElement;
+  private helpPopover!: HTMLDivElement;
+  private helpBody!: HTMLDivElement;
+  private invCloseBtn!: HTMLButtonElement;
+  private hbCloseBtn!: HTMLButtonElement;
+  private settingsCloseBtn!: HTMLButtonElement;
   private lastBuildBarHash = '';
 
-  // Inventory & Dual-pane Chest Modal
+  // Keybinding Settings Modal
+  private settingsOverlay!: HTMLDivElement;
+  private settingsBody!: HTMLDivElement;
+  private conflictBanner!: HTMLDivElement;
+
+  // Inventory, Equipment & Dual-pane Chest Modal
   private invOverlay!: HTMLDivElement;
   private invCard!: HTMLDivElement;
   private invTitle!: HTMLDivElement;
   private invPanes!: HTMLDivElement;
   private invPlayerPane!: HTMLDivElement;
+  private invBpLabel!: HTMLDivElement;
+  private invEquipPane!: HTMLDivElement;
+  private invEquipGrid!: HTMLDivElement;
   private invChestPane!: HTMLDivElement;
+  private invChestLabel!: HTMLDivElement;
   private invBackpackGrid!: HTMLDivElement;
   private invHotbarGrid!: HTMLDivElement;
   private invChestGrid!: HTMLDivElement;
@@ -188,6 +259,23 @@ export class GameUI {
     this.actions = actions;
     this.currentRoom = initialRoom;
     this.buildDom();
+    this.refreshKeyLabels();
+    this.unsubscribeKeys = keybindings.subscribe(() => {
+      this.refreshKeyLabels();
+      this.lastHotbarHash = '';
+      this.lastInvHash = '';
+      this.lastBuildBarHash = '';
+      this.lastContextText = '';
+      if (this.settingsOpen) this.renderSettingsBody();
+      if (this.helpOpen) this.renderHelpPopover();
+    });
+  }
+
+  dispose(): void {
+    this.unsubscribeKeys?.();
+    this.unsubscribeKeys = null;
+    if (this.toastHideTimer !== null) window.clearTimeout(this.toastHideTimer);
+    if (this.toastTimeout !== null) window.clearTimeout(this.toastTimeout);
   }
 
   getProfile(): { name: string; charIndex: number; roomCode: string } {
@@ -200,14 +288,65 @@ export class GameUI {
     };
   }
 
+  isCapturingKey(): boolean {
+    return this.settingsOpen && this.capturingAction !== null;
+  }
+
+  handleKeyCapture(e: KeyboardEvent): boolean {
+    if (!this.settingsOpen || !this.capturingAction) return false;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const token = normalizeKeyToken(e.key);
+    if (token === 'escape') {
+      this.capturingAction = null;
+      this.renderSettingsBody();
+      return true;
+    }
+    if (isModifierOnlyKey(token)) return true;
+
+    const action = this.capturingAction;
+    const res = keybindings.setBinding(action, token, 'reject');
+    if (res.ok) {
+      this.capturingAction = null;
+      this.pendingConflict = null;
+      this.showToast(`已将「${KEY_ACTION_MAP[action].label}」设为 ${formatKeyLabel(token)}`, 'info');
+    } else {
+      this.capturingAction = null;
+      this.pendingConflict = {
+        action,
+        conflictAction: res.conflictAction,
+        key: res.key,
+      };
+      sound.playReject();
+    }
+    this.renderSettingsBody();
+    return true;
+  }
+
   isModalOpen(snapshot: GameSnapshot | null, localPlayerId: string | null): boolean {
     const me = snapshot?.players.find((p) => p.id === localPlayerId);
-    return this.inventoryOpen || this.handbookOpen || Boolean(me?.openChestKey);
+    return (
+      this.inventoryOpen ||
+      this.handbookOpen ||
+      this.settingsOpen ||
+      Boolean(me?.openChestKey)
+    );
+  }
+
+  isHelpOpen(): boolean {
+    return this.helpOpen;
   }
 
   toggleInventory(): void {
     this.handbookOpen = false;
+    this.settingsOpen = false;
+    this.helpOpen = false;
+    this.capturingAction = null;
+    this.pendingConflict = null;
     this.handbookOverlay.classList.add('hidden');
+    this.settingsOverlay.classList.add('hidden');
+    this.helpPopover.classList.add('hidden');
     this.inventoryOpen = !this.inventoryOpen;
     this.pickedSource = null;
     this.lastInvHash = '';
@@ -216,30 +355,122 @@ export class GameUI {
 
   toggleHandbook(): void {
     this.inventoryOpen = false;
+    this.settingsOpen = false;
+    this.helpOpen = false;
+    this.capturingAction = null;
+    this.pendingConflict = null;
     this.pickedSource = null;
     this.actions.onCloseChest();
     this.handbookOpen = !this.handbookOpen;
     this.lastHandbookHash = '';
+    this.settingsOverlay.classList.add('hidden');
+    this.helpPopover.classList.add('hidden');
     this.handbookOverlay.classList.toggle('hidden', !this.handbookOpen);
   }
 
   openHandbook(tab: HandbookTab): void {
     this.inventoryOpen = false;
+    this.settingsOpen = false;
+    this.helpOpen = false;
+    this.capturingAction = null;
+    this.pendingConflict = null;
     this.pickedSource = null;
     this.actions.onCloseChest();
     this.handbookTab = tab;
     this.handbookOpen = true;
     this.lastHandbookHash = '';
     this.hbTabBtns.forEach((b, t) => b.classList.toggle('active', t === tab));
+    this.settingsOverlay.classList.add('hidden');
+    this.helpPopover.classList.add('hidden');
     this.handbookOverlay.classList.remove('hidden');
+  }
+
+  toggleSettings(): void {
+    this.inventoryOpen = false;
+    this.handbookOpen = false;
+    this.helpOpen = false;
+    this.pickedSource = null;
+    this.actions.onCloseChest();
+    this.settingsOpen = !this.settingsOpen;
+    this.capturingAction = null;
+    this.pendingConflict = null;
+    this.invOverlay.classList.add('hidden');
+    this.handbookOverlay.classList.add('hidden');
+    this.helpPopover.classList.add('hidden');
+    this.settingsOverlay.classList.toggle('hidden', !this.settingsOpen);
+    if (this.settingsOpen) this.renderSettingsBody();
+  }
+
+  toggleHelp(): void {
+    this.helpOpen = !this.helpOpen;
+    if (this.helpOpen) this.renderHelpPopover();
+    this.helpPopover.classList.toggle('hidden', !this.helpOpen);
+  }
+
+  closeHelp(): void {
+    this.helpOpen = false;
+    this.helpPopover.classList.add('hidden');
   }
 
   closeAllModals(): void {
     this.inventoryOpen = false;
     this.handbookOpen = false;
+    this.settingsOpen = false;
+    this.helpOpen = false;
+    this.capturingAction = null;
+    this.pendingConflict = null;
     this.pickedSource = null;
     this.invOverlay.classList.add('hidden');
     this.handbookOverlay.classList.add('hidden');
+    this.settingsOverlay.classList.add('hidden');
+    this.helpPopover.classList.add('hidden');
+  }
+
+  private setSideBtnContent(btn: HTMLButtonElement, keyLabel: string, text: string, extra?: Node): void {
+    const keySpan = btn.querySelector('.side-key-cap') as HTMLSpanElement | null;
+    const textEl = btn.querySelector('strong') as HTMLElement | null;
+    if (keySpan && textEl) {
+      if (keySpan.textContent !== keyLabel) keySpan.textContent = keyLabel;
+      if (textEl.textContent !== text) textEl.textContent = text;
+      return;
+    }
+    btn.innerHTML = '';
+    const ks = document.createElement('span');
+    ks.className = 'side-key-cap';
+    ks.textContent = keyLabel;
+    const st = document.createElement('strong');
+    st.textContent = text;
+    btn.append(ks, st);
+    if (extra) btn.appendChild(extra);
+  }
+
+  private refreshKeyLabels(): void {
+    const invKey = keybindings.getLabel('inventory');
+    const hbKey = keybindings.getLabel('handbook');
+    const tileKey = keybindings.getLabel('buildTile');
+    const demKey = keybindings.getLabel('demolish');
+    const cancelKey = keybindings.getLabel('cancel');
+    const setKey = keybindings.getLabel('settings');
+    const helpKey = keybindings.getLabel('help');
+
+    this.setSideBtnContent(this.invBtn, invKey, '背包');
+    this.invBtn.title = `背包 [${invKey}]`;
+
+    this.setSideBtnContent(this.handbookBtn, hbKey, '制作', this.handbookDot);
+    this.handbookBtn.title = `制作 / 建造 / 研究 [${hbKey}]`;
+
+    this.setSideBtnContent(this.quickTileBtn, tileKey, '扩建');
+    this.quickTileBtn.title = `扩建 / 修复木筏 [${tileKey}]`;
+
+    this.setSideBtnContent(this.quickDemolishBtn, demKey, '拆除');
+    this.quickDemolishBtn.title = `拆除模式 [${demKey}]`;
+
+    this.settingsBtn.title = `键位设置 [${setKey}]`;
+    this.helpBtn.title = `按键帮助 [${helpKey}]`;
+
+    this.invCloseBtn.textContent = `关闭 [${cancelKey}]`;
+    this.hbCloseBtn.textContent = `关闭 [${cancelKey}]`;
+    this.settingsCloseBtn.textContent = `关闭 [${cancelKey}]`;
   }
 
   private buildDom(): void {
@@ -283,15 +514,64 @@ export class GameUI {
       this.flashCopyBtn(this.copyMiniBtn);
     });
 
+    this.settingsBtn = document.createElement('button');
+    this.settingsBtn.type = 'button';
+    this.settingsBtn.className = 'ink-btn icon-mini-btn';
+    this.settingsBtn.setAttribute('aria-label', '键位设置');
+    this.settingsBtn.textContent = '⚙';
+    this.settingsBtn.addEventListener('click', () => {
+      this.settingsBtn.blur();
+      this.toggleSettings();
+    });
+
+    this.helpBtn = document.createElement('button');
+    this.helpBtn.type = 'button';
+    this.helpBtn.className = 'ink-btn icon-mini-btn';
+    this.helpBtn.setAttribute('aria-label', '按键帮助');
+    this.helpBtn.textContent = '?';
+    this.helpBtn.addEventListener('click', () => {
+      this.helpBtn.blur();
+      this.toggleHelp();
+    });
+
+    this.fpsBadge = document.createElement('span');
+    this.fpsBadge.className = 'net-stat-badge fps-good';
+    this.fpsBadge.textContent = '60 FPS';
+
+    this.pingBadge = document.createElement('span');
+    this.pingBadge.className = 'net-stat-badge ping-good';
+    this.pingBadge.textContent = '--ms';
+
     roomStrip.append(
       this.roomBadge,
       this.playerCountBadge,
       this.timerBadge,
       tileStat,
       sharkStat,
-      this.copyMiniBtn
+      this.fpsBadge,
+      this.pingBadge,
+      this.copyMiniBtn,
+      this.settingsBtn,
+      this.helpBtn
     );
     hudTop.appendChild(roomStrip);
+
+    // Collapsible help popover (hidden by default, never permanently occupies screen!)
+    this.helpPopover = document.createElement('div');
+    this.helpPopover.className = 'ink-box help-popover hidden';
+    const helpHead = document.createElement('div');
+    helpHead.className = 'help-popover-head';
+    const helpTitle = document.createElement('strong');
+    helpTitle.textContent = '当前键位速查';
+    const helpClose = document.createElement('button');
+    helpClose.type = 'button';
+    helpClose.className = 'ink-btn copy-mini';
+    helpClose.textContent = '×';
+    helpClose.addEventListener('click', () => this.closeHelp());
+    helpHead.append(helpTitle, helpClose);
+    this.helpBody = document.createElement('div');
+    this.helpBody.className = 'help-popover-body';
+    this.helpPopover.append(helpHead, this.helpBody);
 
     // Vitals bottom-left
     const vitalsBox = document.createElement('div');
@@ -312,13 +592,16 @@ export class GameUI {
       fill.className = 'vital-bar-fill';
       fill.style.background = v.color;
       fill.style.width = '100%';
+      const bonusFill = document.createElement('div');
+      bonusFill.className = 'vital-bonus-fill';
+      bonusFill.style.width = '0%';
       const num = document.createElement('div');
       num.className = 'vital-num';
       num.textContent = '100';
-      outer.append(fill, num);
+      outer.append(fill, bonusFill, num);
       row.appendChild(outer);
       vitalsBox.appendChild(row);
-      this.vitalRows[v.key] = { row, fill, num };
+      this.vitalRows[v.key] = { row, fill, bonusFill, num };
     }
 
     // Bottom center: active build pill + smelter quickbar + context prompt + 10-slot REAL item hotbar
@@ -349,7 +632,6 @@ export class GameUI {
 
     this.invBtn = document.createElement('button');
     this.invBtn.className = 'ink-btn side-mini-btn';
-    this.invBtn.innerHTML = '<span>Tab</span><strong>背包</strong>';
     this.invBtn.addEventListener('click', () => {
       this.invBtn.blur();
       this.toggleInventory();
@@ -357,10 +639,8 @@ export class GameUI {
 
     this.handbookBtn = document.createElement('button');
     this.handbookBtn.className = 'ink-btn side-mini-btn handbook-accent';
-    this.handbookBtn.innerHTML = '<span>C</span><strong>制作</strong>';
     this.handbookDot = document.createElement('span');
     this.handbookDot.className = 'hb-dot hidden';
-    this.handbookBtn.appendChild(this.handbookDot);
     this.handbookBtn.addEventListener('click', () => {
       this.handbookBtn.blur();
       this.toggleHandbook();
@@ -368,7 +648,6 @@ export class GameUI {
 
     this.quickTileBtn = document.createElement('button');
     this.quickTileBtn.className = 'ink-btn side-mini-btn';
-    this.quickTileBtn.innerHTML = '<span>造</span><strong>扩建</strong>';
     this.quickTileBtn.addEventListener('click', () => {
       this.quickTileBtn.blur();
       this.actions.onPickBuildMode('tile');
@@ -376,7 +655,6 @@ export class GameUI {
 
     this.quickDemolishBtn = document.createElement('button');
     this.quickDemolishBtn.className = 'ink-btn side-mini-btn demolish-accent';
-    this.quickDemolishBtn.innerHTML = '<span>拆</span><strong>拆除</strong>';
     this.quickDemolishBtn.addEventListener('click', () => {
       this.quickDemolishBtn.blur();
       this.actions.onPickBuildMode('demolish');
@@ -386,12 +664,7 @@ export class GameUI {
     hotbarRow.append(hotbarWrap, sideBtns);
     bottomCenter.append(this.toastEl, this.buildModePill, this.smelterQuickBar, this.contextPill, hotbarRow);
 
-    const hints = document.createElement('div');
-    hints.className = 'ink-box hud-hints';
-    hints.innerHTML =
-      '1-9/0 切换快捷栏 · Tab 背包<br>C 制作/建造/研究 · E 交互·开箱<br>左键 甩钩/刺矛/放置 · F 吃肉<br>右键 取消建造/快收钩子';
-
-    this.hudWrap.append(hudTop, vitalsBox, bottomCenter, hints);
+    this.hudWrap.append(hudTop, this.helpPopover, vitalsBox, bottomCenter);
 
     // 2. Inventory & Dual-pane Storage Chest Modal
     this.invOverlay = document.createElement('div');
@@ -418,20 +691,21 @@ export class GameUI {
       this.closeAllModals();
       this.actions.onCloseChest();
     });
+    this.invCloseBtn = invClose;
     invHead.append(this.invTitle, invClose);
 
     const invHint = document.createElement('div');
     invHint.className = 'inv-hint';
-    invHint.textContent = '左键点击/拖拽移动与交换 · 右键对半拆分 · Shift+点击 或 双击 快速转移';
+    invHint.textContent = '左键点击/拖拽移动与交换 · 右键拆分 · Shift+点击或双击快速转移/穿戴装备 · 点击装备槽卸下';
 
     this.invPanes = document.createElement('div');
     this.invPanes.className = 'inv-panes';
 
     this.invPlayerPane = document.createElement('div');
     this.invPlayerPane.className = 'inv-pane';
-    const bpLabel = document.createElement('div');
-    bpLabel.className = 'inv-pane-label';
-    bpLabel.textContent = '背包 (20格)';
+    this.invBpLabel = document.createElement('div');
+    this.invBpLabel.className = 'inv-pane-label';
+    this.invBpLabel.textContent = '背包 (20格)';
     this.invBackpackGrid = document.createElement('div');
     this.invBackpackGrid.className = 'inv-grid grid-5';
     const hbLabel = document.createElement('div');
@@ -440,18 +714,27 @@ export class GameUI {
     hbLabel.textContent = '快捷栏 (10格)';
     this.invHotbarGrid = document.createElement('div');
     this.invHotbarGrid.className = 'inv-grid grid-5';
-    this.invPlayerPane.append(bpLabel, this.invBackpackGrid, hbLabel, this.invHotbarGrid);
+    this.invPlayerPane.append(this.invBpLabel, this.invBackpackGrid, hbLabel, this.invHotbarGrid);
+
+    this.invEquipPane = document.createElement('div');
+    this.invEquipPane.className = 'inv-pane inv-equip-pane';
+    const eqLabel = document.createElement('div');
+    eqLabel.className = 'inv-pane-label';
+    eqLabel.textContent = '装备栏 (6格 · 点击卸下)';
+    this.invEquipGrid = document.createElement('div');
+    this.invEquipGrid.className = 'equip-grid';
+    this.invEquipPane.append(eqLabel, this.invEquipGrid);
 
     this.invChestPane = document.createElement('div');
     this.invChestPane.className = 'inv-pane inv-chest-pane';
-    const chLabel = document.createElement('div');
-    chLabel.className = 'inv-pane-label';
-    chLabel.textContent = '小型储物箱 (12格 · 联机实时同步)';
+    this.invChestLabel = document.createElement('div');
+    this.invChestLabel.className = 'inv-pane-label';
+    this.invChestLabel.textContent = '储物箱 (联机实时同步)';
     this.invChestGrid = document.createElement('div');
     this.invChestGrid.className = 'inv-grid grid-4';
-    this.invChestPane.append(chLabel, this.invChestGrid);
+    this.invChestPane.append(this.invChestLabel, this.invChestGrid);
 
-    this.invPanes.append(this.invPlayerPane, this.invChestPane);
+    this.invPanes.append(this.invPlayerPane, this.invEquipPane, this.invChestPane);
     this.invCard.append(invHead, invHint, this.invPanes);
     this.invOverlay.appendChild(this.invCard);
 
@@ -491,6 +774,7 @@ export class GameUI {
     hbClose.className = 'ink-btn copy-mini';
     hbClose.textContent = '关闭 [Esc]';
     hbClose.addEventListener('click', () => this.closeAllModals());
+    this.hbCloseBtn = hbClose;
     hbHead.append(hbTabs, hbClose);
 
     const scopeNote = document.createElement('div');
@@ -645,9 +929,198 @@ export class GameUI {
       this.hudWrap,
       this.invOverlay,
       this.handbookOverlay,
+      this.buildSettingsOverlay(),
       this.lobbyOverlay,
       this.gameoverOverlay
     );
+  }
+
+  private buildSettingsOverlay(): HTMLDivElement {
+    this.settingsOverlay = document.createElement('div');
+    this.settingsOverlay.className = 'overlay-backdrop hidden';
+    this.settingsOverlay.addEventListener('click', (e) => {
+      if (e.target === this.settingsOverlay) this.closeAllModals();
+    });
+
+    const card = document.createElement('div');
+    card.className = 'handbook-card settings-card';
+
+    const head = document.createElement('div');
+    head.className = 'hb-header';
+    const title = document.createElement('div');
+    title.className = 'inv-title';
+    title.textContent = '键位设置 · 自定义映射';
+
+    const headBtns = document.createElement('div');
+    headBtns.className = 'settings-head-btns';
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'ink-btn copy-mini demolish-accent';
+    resetBtn.textContent = '恢复默认';
+    resetBtn.addEventListener('click', () => {
+      this.capturingAction = null;
+      this.pendingConflict = null;
+      keybindings.resetAll();
+      this.showToast('已恢复默认键位', 'info');
+      this.renderSettingsBody();
+    });
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'ink-btn copy-mini';
+    closeBtn.textContent = '关闭 [Esc]';
+    closeBtn.addEventListener('click', () => this.closeAllModals());
+    this.settingsCloseBtn = closeBtn;
+    headBtns.append(resetBtn, closeBtn);
+    head.append(title, headBtns);
+
+    const note = document.createElement('div');
+    note.className = 'hb-scope-note';
+    note.textContent =
+      '点击任意按键录入新键（Esc 取消录入）· 自动检测冲突并保存至本地浏览器，底部角标与悬浮提示实时同步。';
+
+    this.conflictBanner = document.createElement('div');
+    this.conflictBanner.className = 'kb-conflict-banner hidden';
+
+    this.settingsBody = document.createElement('div');
+    this.settingsBody.className = 'settings-body';
+
+    card.append(head, note, this.conflictBanner, this.settingsBody);
+    this.settingsOverlay.appendChild(card);
+    return this.settingsOverlay;
+  }
+
+  private renderSettingsBody(): void {
+    // Conflict banner
+    if (this.pendingConflict) {
+      const c = this.pendingConflict;
+      this.conflictBanner.innerHTML = '';
+      this.conflictBanner.classList.remove('hidden');
+
+      const msg = document.createElement('span');
+      msg.className = 'kb-conflict-text';
+      msg.textContent = `键位 [${formatKeyLabel(c.key)}] 已被「${KEY_ACTION_MAP[c.conflictAction].label}」占用：`;
+
+      const btns = document.createElement('div');
+      btns.className = 'kb-conflict-btns';
+
+      const swapBtn = document.createElement('button');
+      swapBtn.type = 'button';
+      swapBtn.className = 'ink-btn copy-mini primary';
+      swapBtn.textContent = '交换';
+      swapBtn.addEventListener('click', () => {
+        keybindings.setBinding(c.action, c.key, 'swap');
+        this.pendingConflict = null;
+        this.showToast(`已交换「${KEY_ACTION_MAP[c.action].label}」与「${KEY_ACTION_MAP[c.conflictAction].label}」`, 'info');
+        this.renderSettingsBody();
+      });
+
+      const overwriteBtn = document.createElement('button');
+      overwriteBtn.type = 'button';
+      overwriteBtn.className = 'ink-btn copy-mini demolish-accent';
+      overwriteBtn.textContent = '覆盖';
+      overwriteBtn.addEventListener('click', () => {
+        keybindings.setBinding(c.action, c.key, 'overwrite');
+        this.pendingConflict = null;
+        this.showToast(`已覆盖，「${KEY_ACTION_MAP[c.conflictAction].label}」现为未绑定`, 'info');
+        this.renderSettingsBody();
+      });
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'ink-btn copy-mini';
+      cancelBtn.textContent = '取消';
+      cancelBtn.addEventListener('click', () => {
+        this.pendingConflict = null;
+        this.renderSettingsBody();
+      });
+
+      btns.append(swapBtn, overwriteBtn, cancelBtn);
+      this.conflictBanner.append(msg, btns);
+    } else {
+      this.conflictBanner.classList.add('hidden');
+    }
+
+    this.settingsBody.innerHTML = '';
+    const groups: KeyActionGroup[] = ['movement', 'actions', 'hotbar'];
+    for (const grp of groups) {
+      const section = document.createElement('div');
+      section.className = 'kb-section';
+      const secTitle = document.createElement('div');
+      secTitle.className = 'kb-section-title';
+      secTitle.textContent = KEY_ACTION_GROUP_LABELS[grp];
+      section.appendChild(secTitle);
+
+      const grid = document.createElement('div');
+      grid.className = 'kb-grid';
+      for (const def of KEY_ACTIONS) {
+        if (def.group !== grp) continue;
+        const row = document.createElement('div');
+        row.className = 'kb-row';
+
+        const lblWrap = document.createElement('div');
+        lblWrap.className = 'kb-label-wrap';
+        const lbl = document.createElement('span');
+        lbl.className = 'kb-label';
+        lbl.textContent = def.label;
+        lblWrap.appendChild(lbl);
+        if (def.secondaryHint) {
+          const hint = document.createElement('span');
+          hint.className = 'kb-secondary';
+          hint.textContent = `(${def.secondaryHint})`;
+          lblWrap.appendChild(hint);
+        }
+
+        const keyBtn = document.createElement('button');
+        keyBtn.type = 'button';
+        const isCap = this.capturingAction === def.id;
+        const curKey = keybindings.get(def.id);
+        keyBtn.className = `ink-btn kb-key-btn${isCap ? ' capturing' : ''}${!curKey ? ' unbound' : ''}`;
+        keyBtn.textContent = isCap ? '请按键…' : curKey ? formatKeyLabel(curKey) : '未绑定';
+        keyBtn.addEventListener('click', () => {
+          keyBtn.blur();
+          this.pendingConflict = null;
+          this.capturingAction = this.capturingAction === def.id ? null : def.id;
+          this.renderSettingsBody();
+        });
+
+        row.append(lblWrap, keyBtn);
+        grid.appendChild(row);
+      }
+      section.appendChild(grid);
+      this.settingsBody.appendChild(section);
+    }
+  }
+
+  private renderHelpPopover(): void {
+    this.helpBody.innerHTML = '';
+    const rows: Array<[string, string]> = [
+      [
+        `${keybindings.getLabel('moveUp')}${keybindings.getLabel('moveLeft')}${keybindings.getLabel('moveDown')}${keybindings.getLabel('moveRight')}`,
+        '移动',
+      ],
+      [`滚轮 / ${keybindings.getLabel('zoomIn')}${keybindings.getLabel('zoomOut')}`, '视角缩放'],
+      [`${keybindings.getLabel('hotbar1')}–${keybindings.getLabel('hotbar0')}`, '切换快捷栏'],
+      [keybindings.getLabel('interact'), '交互 / 开箱 / 救援'],
+      [keybindings.getLabel('eatFood'), '快捷吃肉'],
+      [keybindings.getLabel('inventory'), '背包'],
+      [keybindings.getLabel('handbook'), '制作 / 建造 / 研究'],
+      [keybindings.getLabel('buildTile'), '扩建 / 修复模式'],
+      [keybindings.getLabel('demolish'), '拆除模式'],
+      [`左键 / 右键`, '使用工具·放置 / 取消·快收'],
+      [keybindings.getLabel('settings'), '自定义改键'],
+    ];
+    for (const [k, desc] of rows) {
+      const r = document.createElement('div');
+      r.className = 'help-row';
+      const kEl = document.createElement('span');
+      kEl.className = 'help-key';
+      kEl.textContent = k;
+      const dEl = document.createElement('span');
+      dEl.className = 'help-desc';
+      dEl.textContent = desc;
+      r.append(kEl, dEl);
+      this.helpBody.appendChild(r);
+    }
   }
 
   private flashCopyBtn(btn: HTMLButtonElement): void {
@@ -691,6 +1164,38 @@ export class GameUI {
 
   setConnectionStatus(connected: boolean): void {
     this.lobbyStatus.textContent = connected ? '已连接 · 随时起航' : '正在重连服务器...';
+    if (!connected) {
+      this.updateNetTelemetry(null, null);
+    }
+  }
+
+  updateNetTelemetry(fps: number | null, pingMs: number | null): void {
+    if (fps !== null) {
+      const fTxt = `${fps} FPS`;
+      if (fTxt !== this.lastFpsText) {
+        this.lastFpsText = fTxt;
+        this.fpsBadge.textContent = fTxt;
+        this.fpsBadge.className =
+          fps >= 48
+            ? 'net-stat-badge fps-good'
+            : fps >= 28
+              ? 'net-stat-badge fps-warn'
+              : 'net-stat-badge fps-bad';
+      }
+    }
+    const pTxt = pingMs === null ? '--ms' : `${pingMs}ms`;
+    if (pTxt !== this.lastPingText) {
+      this.lastPingText = pTxt;
+      this.pingBadge.textContent = pTxt;
+      this.pingBadge.className =
+        pingMs === null
+          ? 'net-stat-badge ping-warn'
+          : pingMs <= 80
+            ? 'net-stat-badge ping-good'
+            : pingMs <= 160
+              ? 'net-stat-badge ping-warn'
+              : 'net-stat-badge ping-bad';
+    }
   }
 
   showError(message: string): void {
@@ -715,74 +1220,94 @@ export class GameUI {
       this.hudWrap.classList.add('hidden');
       this.invOverlay.classList.add('hidden');
       this.handbookOverlay.classList.add('hidden');
+      this.settingsOverlay.classList.add('hidden');
+      this.helpPopover.classList.add('hidden');
       this.gameoverOverlay.classList.remove('hidden');
-      this.gameoverReasonEl.textContent = snapshot.gameoverReason;
-      this.goStatsEl.innerHTML = '';
-      const entries: Array<[string, string]> = [
-        ['漂流时长', formatTime(snapshot.stats.elapsed)],
-        ['最大木筏格数', `${snapshot.stats.maxTiles}`],
-        ['累计捞货', `${snapshot.stats.totalCaught}`],
-        ['击杀鲨鱼', `${snapshot.stats.sharksKilled}`],
-      ];
-      for (const [k, v] of entries) {
-        const box = document.createElement('div');
-        box.className = 'stat-tile';
-        const st = document.createElement('strong');
-        st.textContent = v;
-        const sp = document.createElement('span');
-        sp.textContent = k;
-        box.append(st, sp);
-        this.goStatsEl.appendChild(box);
-      }
-      this.goCrewEl.innerHTML = '';
-      for (const p of snapshot.players) {
-        const chip = document.createElement('span');
-        chip.className = 'crew-chip';
-        chip.textContent = `${p.name}: 捞${p.caughtCount} · 刺鲨${p.sharkHits}`;
-        this.goCrewEl.appendChild(chip);
+      const goHash = `${snapshot.gameoverReason}|${Math.floor(snapshot.stats.elapsed)}|${snapshot.stats.maxTiles}|${snapshot.stats.totalCaught}|${snapshot.stats.sharksKilled}|${snapshot.players.map((p) => `${p.name}:${p.caughtCount}:${p.sharkHits}`).join(',')}`;
+      if (goHash !== this.lastGameoverHash) {
+        this.lastGameoverHash = goHash;
+        this.gameoverReasonEl.textContent = snapshot.gameoverReason;
+        this.goStatsEl.innerHTML = '';
+        const entries: Array<[string, string]> = [
+          ['漂流时长', formatTime(snapshot.stats.elapsed)],
+          ['最大木筏格数', `${snapshot.stats.maxTiles}`],
+          ['累计捞货', `${snapshot.stats.totalCaught}`],
+          ['击杀鲨鱼', `${snapshot.stats.sharksKilled}`],
+        ];
+        for (const [k, v] of entries) {
+          const box = document.createElement('div');
+          box.className = 'stat-tile';
+          const st = document.createElement('strong');
+          st.textContent = v;
+          const sp = document.createElement('span');
+          sp.textContent = k;
+          box.append(st, sp);
+          this.goStatsEl.appendChild(box);
+        }
+        this.goCrewEl.innerHTML = '';
+        for (const p of snapshot.players) {
+          const chip = document.createElement('span');
+          chip.className = 'crew-chip';
+          chip.textContent = `${p.name}: 捞${p.caughtCount} · 刺鲨${p.sharkHits}`;
+          this.goCrewEl.appendChild(chip);
+        }
       }
       return;
     }
 
     this.gameoverOverlay.classList.add('hidden');
+    this.lastGameoverHash = '';
 
     if (inLobbyModal) {
       this.lobbyOverlay.classList.remove('hidden');
       this.hudWrap.classList.add('hidden');
       this.invOverlay.classList.add('hidden');
       this.handbookOverlay.classList.add('hidden');
-      this.lobbyCrew.innerHTML = '';
-      for (const p of snapshot.players) {
-        const chip = document.createElement('span');
-        chip.className = 'crew-chip';
-        chip.style.borderColor = PALETTE.ink;
-        chip.textContent = `${p.name} · ${CHARACTER_NAMES[p.charIndex % 4]}`;
-        this.lobbyCrew.appendChild(chip);
+      this.settingsOverlay.classList.add('hidden');
+      this.helpPopover.classList.add('hidden');
+      const lobbyHash = `${snapshot.phase}|${snapshot.players.map((p) => `${p.id}:${p.name}:${p.charIndex}`).join(',')}`;
+      if (lobbyHash !== this.lastLobbyHash) {
+        this.lastLobbyHash = lobbyHash;
+        this.lobbyCrew.innerHTML = '';
+        for (const p of snapshot.players) {
+          const chip = document.createElement('span');
+          chip.className = 'crew-chip';
+          chip.style.borderColor = PALETTE.ink;
+          chip.textContent = `${p.name} · ${CHARACTER_NAMES[p.charIndex % 4]}`;
+          this.lobbyCrew.appendChild(chip);
+        }
+        this.lobbyStartBtn.textContent =
+          snapshot.phase === 'playing' ? '加入正在进行的游戏' : '起航开捞';
       }
-      this.lobbyStartBtn.textContent =
-        snapshot.phase === 'playing' ? '加入正在进行的游戏' : '起航开捞';
       return;
     }
 
+    this.lastLobbyHash = '';
     this.lobbyOverlay.classList.add('hidden');
     this.hudWrap.classList.remove('hidden');
 
-    this.roomBadge.textContent = `房间 ${snapshot.roomCode}`;
-    this.playerCountBadge.textContent = `${snapshot.players.length}/4`;
-    this.timerBadge.textContent = formatTime(snapshot.elapsed);
-    this.tileBadge.textContent = String(snapshot.tiles.length);
-    this.sharkBadge.textContent = String(snapshot.stats.sharksKilled);
+    const timeStr = formatTime(snapshot.elapsed);
+    const topHash = `${snapshot.roomCode}|${snapshot.players.length}|${timeStr}|${snapshot.tiles.length}|${snapshot.stats.sharksKilled}`;
+    if (topHash !== this.lastTopStatsHash) {
+      this.lastTopStatsHash = topHash;
+      this.roomBadge.textContent = `房间 ${snapshot.roomCode}`;
+      this.playerCountBadge.textContent = `${snapshot.players.length}/4`;
+      this.timerBadge.textContent = timeStr;
+      this.tileBadge.textContent = String(snapshot.tiles.length);
+      this.sharkBadge.textContent = String(snapshot.stats.sharksKilled);
+    }
 
     const me = snapshot.players.find((p) => p.id === localPlayerId);
     if (!me) return;
 
-    this.updateVital('hunger', me.hunger);
-    this.updateVital('thirst', me.thirst);
-    this.updateVital('hp', me.hp);
+    this.updateVital('hunger', me.hunger, me.bonusHunger);
+    this.updateVital('thirst', me.thirst, me.bonusThirst);
+    this.updateVital('hp', me.hp, 0);
 
     // Persistent Build / Expand / Repair / Demolish mode bar with live cost chips
     if (buildMode !== 'none') {
-      const bHash = `${buildMode}|${this.slotHash(me.inventory)}`;
+      const isCreative = snapshot.difficulty === 'creative';
+      const bHash = `${buildMode}|${snapshot.difficulty}|${this.slotHash(me.inventory)}`;
       if (bHash !== this.lastBuildBarHash) {
         this.lastBuildBarHash = bHash;
         this.buildModePill.innerHTML = '';
@@ -792,19 +1317,30 @@ export class GameUI {
         const title = document.createElement('strong');
         title.className = 'bmp-title';
 
+        const makeFreeChip = () => {
+          const sp = document.createElement('span');
+          sp.className = 'cost-chip ok';
+          sp.textContent = '创意模式 · 免费建造';
+          return sp;
+        };
+
         if (buildMode === 'tile') {
           title.textContent = '扩建 / 修复木筏';
           header.appendChild(title);
           const sub = document.createElement('div');
           sub.className = 'bmp-costs';
-          const exLbl = document.createElement('span');
-          exLbl.className = 'bmp-lbl';
-          exLbl.textContent = '扩建:';
-          sub.append(exLbl, this.renderCostChips(me.inventory, BUILD_COSTS.foundation_build));
-          const rpLbl = document.createElement('span');
-          rpLbl.className = 'bmp-lbl';
-          rpLbl.textContent = '修复:';
-          sub.append(rpLbl, this.renderCostChips(me.inventory, BUILD_COSTS.foundation_repair));
+          if (isCreative) {
+            sub.appendChild(makeFreeChip());
+          } else {
+            const exLbl = document.createElement('span');
+            exLbl.className = 'bmp-lbl';
+            exLbl.textContent = '扩建:';
+            sub.append(exLbl, this.renderCostChips(me.inventory, BUILD_COSTS.foundation_build));
+            const rpLbl = document.createElement('span');
+            rpLbl.className = 'bmp-lbl';
+            rpLbl.textContent = '修复:';
+            sub.append(rpLbl, this.renderCostChips(me.inventory, BUILD_COSTS.foundation_repair));
+          }
           this.buildModePill.append(header, sub);
         } else if (buildMode === 'demolish') {
           title.textContent = `拆除模式 · ${DEMOLISH_CONFIG.label}`;
@@ -816,20 +1352,37 @@ export class GameUI {
           refText.textContent = `地板返还: ${formatRefundText(computeDemolishRefund(BUILD_COSTS.foundation_build))}（空箱/空网方可拆）`;
           sub.appendChild(refText);
           this.buildModePill.append(header, sub);
+        } else if (buildMode === 'triangleTile' || buildMode === 'elevatedTile' || buildMode === 'armor' || buildMode === 'paint') {
+          const specialNames: Record<'triangleTile' | 'elevatedTile' | 'armor' | 'paint', string> = {
+            triangleTile: '三角地基',
+            elevatedTile: '2F 二层楼板',
+            armor: '防鲨加固镶边',
+            paint: '粉刷地基',
+          };
+          title.textContent = `建造: ${specialNames[buildMode]}`;
+          header.appendChild(title);
+          if (buildMode !== 'paint') {
+            const sub = document.createElement('div');
+            sub.className = 'bmp-costs';
+            sub.appendChild(isCreative ? makeFreeChip() : this.renderCostChips(me.inventory, COSTS[buildMode]));
+            this.buildModePill.append(header, sub);
+          } else {
+            this.buildModePill.appendChild(header);
+          }
         } else {
           const meta = STATION_META[buildMode];
           title.textContent = `放置: ${meta.name}`;
           header.appendChild(title);
           const sub = document.createElement('div');
           sub.className = 'bmp-costs';
-          sub.appendChild(this.renderCostChips(me.inventory, COSTS[buildMode]));
+          sub.appendChild(isCreative ? makeFreeChip() : this.renderCostChips(me.inventory, COSTS[buildMode]));
           this.buildModePill.append(header, sub);
         }
 
         const cancelBtn = document.createElement('button');
         cancelBtn.type = 'button';
         cancelBtn.className = 'ink-btn copy-mini';
-        cancelBtn.textContent = '取消 [右键/Esc]';
+        cancelBtn.textContent = `取消 [右键/${keybindings.getLabel('cancel')}]`;
         cancelBtn.addEventListener('click', () => this.actions.onCancelBuildMode());
         header.appendChild(cancelBtn);
       }
@@ -846,20 +1399,30 @@ export class GameUI {
       RESEARCH_ITEMS.some(
         (ri) => !snapshot.researched.includes(ri.id) && countItemInSlots(me.inventory, ri.id) >= 1
       );
-    this.handbookDot.classList.toggle('hidden', !canResearchNew);
+    if (canResearchNew !== this.lastCanResearch) {
+      this.lastCanResearch = canResearchNew;
+      this.handbookDot.classList.toggle('hidden', !canResearchNew);
+    }
 
     this.renderHotbar(me, selectedHotbar, buildMode);
     this.updateContextPrompt(snapshot, me);
 
-    // Open inventory / dual-pane chest modal if requested or server opened a chest
+    // Open inventory / dual-pane chest modal if requested or server opened a chest (small, medium, locker!)
     const chestKey = me.openChestKey;
     const chestTile = chestKey
-      ? snapshot.tiles.find((t) => `${t.gx},${t.gz}` === chestKey && t.station === 'storageSmall')
+      ? snapshot.tiles.find(
+          (t) =>
+            (t.floor === 0 ? `${t.gx},${t.gz}` : `${t.gx},${t.gz}@${t.floor}`) === chestKey &&
+            (t.station === 'storageSmall' || t.station === 'storageMedium' || t.station === 'locker')
+        )
       : undefined;
 
     if (this.inventoryOpen || chestTile) {
       this.invOverlay.classList.remove('hidden');
-      this.renderInventoryModal(me, chestTile ? { key: chestKey!, slots: chestTile.chestSlots } : null);
+      this.renderInventoryModal(
+        me,
+        chestTile ? { key: chestKey!, name: STATION_META[chestTile.station!].name, slots: chestTile.chestSlots } : null
+      );
     } else {
       this.invOverlay.classList.add('hidden');
     }
@@ -869,17 +1432,28 @@ export class GameUI {
     }
   }
 
-  private updateVital(key: 'hunger' | 'thirst' | 'hp', value: number): void {
+  private updateVital(key: 'hunger' | 'thirst' | 'hp', value: number, bonus = 0): void {
     const v = Math.max(0, Math.min(100, Math.round(value)));
+    const b = Math.max(0, Math.min(100, Math.round(bonus)));
+    const isLow = v < 28 && b <= 0;
     const entry = this.vitalRows[key];
-    entry.fill.style.width = `${v}%`;
-    entry.num.textContent = `${v}`;
-    entry.row.classList.toggle('low', v < 28);
+    if (this.lastVitalVals[key] !== v || this.lastVitalBonus[key] !== b) {
+      this.lastVitalVals[key] = v;
+      this.lastVitalBonus[key] = b;
+      entry.fill.style.width = `${v}%`;
+      entry.bonusFill.style.width = `${b}%`;
+      entry.num.textContent = b > 0 ? `${v} +${b}★` : `${v}`;
+      entry.num.classList.toggle('has-bonus', b > 0);
+    }
+    if (this.lastVitalLow[key] !== isLow) {
+      this.lastVitalLow[key] = isLow;
+      entry.row.classList.toggle('low', isLow);
+    }
   }
 
   private slotHash(slots: ReadonlyArray<ContainerSlot>): string {
     return slots
-      .map((s) => (s ? `${s.itemId}:${s.qty}:${s.durability ?? ''}` : '_'))
+      .map((s) => (s ? `${s.itemId}:${s.qty}:${s.durability ?? ''}:${s.charge ?? ''}` : '_'))
       .join(',');
   }
 
@@ -887,14 +1461,24 @@ export class GameUI {
     const frag = document.createDocumentFragment();
     if (!slot) return frag;
     const def = ITEMS[slot.itemId];
-    frag.appendChild(cloneCanvas(this.sprites.iconCanvases[itemToIcon(slot.itemId)]));
+    frag.appendChild(cloneCanvas(getItemIconCanvas(slot.itemId)));
     if (def.maxStack > 1 && slot.qty > 1) {
       const qtyEl = document.createElement('span');
       qtyEl.className = 'slot-qty';
       qtyEl.textContent = String(slot.qty);
       frag.appendChild(qtyEl);
     }
-    if (slot.durability !== undefined && slot.maxDurability) {
+    if (slot.charge !== undefined && (slot.itemId === 'batterySimple' || slot.itemId === 'batteryAdv')) {
+      const pct = Math.max(0, Math.min(100, slot.charge));
+      const wrap = document.createElement('div');
+      wrap.className = 'slot-dur';
+      const fill = document.createElement('div');
+      fill.className = 'slot-dur-fill';
+      fill.style.width = `${pct}%`;
+      fill.style.background = pct > 40 ? '#7fe0a3' : '#e0895c';
+      wrap.appendChild(fill);
+      frag.appendChild(wrap);
+    } else if (slot.durability !== undefined && slot.maxDurability) {
       const pct = Math.max(0, Math.min(100, (slot.durability / slot.maxDurability) * 100));
       const wrap = document.createElement('div');
       wrap.className = 'slot-dur';
@@ -921,14 +1505,15 @@ export class GameUI {
       const slot = me.inventory[i];
       const btn = document.createElement('button');
       btn.className = `slot-btn slot-item${i === selectedHotbar && buildMode === 'none' ? ' active' : ''}`;
+      const keyLbl = keybindings.getLabel(HOTBAR_ACTION_IDS[i]);
       btn.title = slot
         ? `${ITEMS[slot.itemId].name}${
             slot.durability !== undefined ? ` (${slot.durability}/${slot.maxDurability})` : ` ×${slot.qty}`
           }`
-        : `快捷栏 ${i === 9 ? '0' : i + 1}`;
+        : `快捷栏 ${keyLbl}`;
       const keyEl = document.createElement('span');
       keyEl.className = 'slot-key';
-      keyEl.textContent = i === 9 ? '0' : String(i + 1);
+      keyEl.textContent = keyLbl;
       btn.appendChild(keyEl);
       if (slot) btn.appendChild(this.createSlotContents(slot));
       btn.addEventListener('click', () => {
@@ -964,16 +1549,20 @@ export class GameUI {
       if (isHotbar) {
         const keyEl = document.createElement('span');
         keyEl.className = 'slot-key';
-        keyEl.textContent = index === 9 ? '0' : String(index + 1);
+        keyEl.textContent = keybindings.getLabel(HOTBAR_ACTION_IDS[index]);
         el.appendChild(keyEl);
       }
     }
 
-    // Left-click: pick up / move / swap (Shift+click quick transfer!)
+    // Left-click: pick up / move / swap (Shift+click equips armor/backpack if no chest open, else quick transfer!)
     el.addEventListener('click', (e) => {
       if (e.shiftKey && slot) {
         this.pickedSource = null;
-        this.actions.onInvQuickTransfer(ref, index);
+        if (ref.kind === 'player' && ITEMS[slot.itemId].equipSlot && this.invChestPane.classList.contains('hidden')) {
+          this.actions.onEquipItem(index);
+        } else {
+          this.actions.onInvQuickTransfer(ref, index);
+        }
         this.lastInvHash = '';
         return;
       }
@@ -992,11 +1581,15 @@ export class GameUI {
       }
     });
 
-    // Double-click quick transfer
+    // Double-click equips armor/backpack when no chest is open, else quick transfer
     el.addEventListener('dblclick', () => {
       if (!slot) return;
       this.pickedSource = null;
-      this.actions.onInvQuickTransfer(ref, index);
+      if (ref.kind === 'player' && ITEMS[slot.itemId].equipSlot && this.invChestPane.classList.contains('hidden')) {
+        this.actions.onEquipItem(index);
+      } else {
+        this.actions.onInvQuickTransfer(ref, index);
+      }
       this.lastInvHash = '';
     });
 
@@ -1046,24 +1639,35 @@ export class GameUI {
 
   private renderInventoryModal(
     me: PlayerState,
-    chest: { key: string; slots: ContainerSlot[] } | null
+    chest: { key: string; name: string; slots: ContainerSlot[] } | null
   ): void {
+    const eqOrder: ReadonlyArray<{ slot: EquipSlot; label: string }> = [
+      { slot: 'head', label: '头部' },
+      { slot: 'body', label: '身体' },
+      { slot: 'legs', label: '腿部' },
+      { slot: 'back', label: '背部' },
+      { slot: 'feet', label: '脚部' },
+      { slot: 'accessory', label: '饰品' },
+    ];
+    const eqHash = eqOrder.map((e) => me.equipment[e.slot]?.itemId ?? '_').join(',');
     const pHash = this.pickedSource
       ? `${this.pickedSource.ref.kind}:${this.pickedSource.ref.tileKey ?? ''}:${this.pickedSource.index}`
       : '';
-    const hash = `${pHash}|${this.slotHash(me.inventory)}|CH:${chest ? chest.key + ':' + this.slotHash(chest.slots) : 'none'}`;
+    const hash = `${pHash}|EQ:${eqHash}|LEN:${me.inventory.length}|${this.slotHash(me.inventory)}|CH:${chest ? chest.key + ':' + this.slotHash(chest.slots) : 'none'}`;
     if (hash === this.lastInvHash) return;
     this.lastInvHash = hash;
 
+    const backpackCount = Math.max(CONTAINER_CONFIG.BACKPACK_SLOTS, me.inventory.length - CONTAINER_CONFIG.HOTBAR_SLOTS);
+    this.invBpLabel.textContent = `背包 (${backpackCount}格)`;
     this.invChestPane.classList.toggle('hidden', !chest);
     this.invCard.classList.toggle('dual-pane', Boolean(chest));
     this.invTitle.textContent = chest
-      ? '储物箱双栏存取 (左侧背包 ↔ 右侧箱子)'
-      : '随身背包 (20格 + 10格快捷栏)';
+      ? `${chest.name}双栏存取 (左侧背包 ↔ 右侧储物)`
+      : `随身背包 (${backpackCount}格 + 10格快捷栏 + 6装备槽)`;
 
     const playerRef: ContainerRef = { kind: 'player' };
     this.invBackpackGrid.innerHTML = '';
-    for (let i = CONTAINER_CONFIG.HOTBAR_SLOTS; i < CONTAINER_CONFIG.PLAYER_TOTAL_SLOTS; i++) {
+    for (let i = CONTAINER_CONFIG.HOTBAR_SLOTS; i < me.inventory.length; i++) {
       this.invBackpackGrid.appendChild(this.buildInteractiveSlotEl(me.inventory[i], playerRef, i, false));
     }
 
@@ -1072,7 +1676,51 @@ export class GameUI {
       this.invHotbarGrid.appendChild(this.buildInteractiveSlotEl(me.inventory[i], playerRef, i, true));
     }
 
+    // 6 Clickable Equipment Slots (click to equip picked item or unequip existing!)
+    this.invEquipGrid.innerHTML = '';
+    for (const { slot, label } of eqOrder) {
+      const item = me.equipment[slot];
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `equip-slot${item ? ' equipped' : ''}`;
+      btn.dataset.equipSlot = slot;
+      btn.title = item
+        ? `${label}: ${ITEMS[item.itemId].name} (点击卸下)`
+        : `${label}: 空槽位 (双击/Shift点击装备，或先选中背包装备再点此槽位)`;
+
+      if (item) {
+        btn.appendChild(cloneCanvas(getItemIconCanvas(item.itemId)));
+        const nm = document.createElement('span');
+        nm.className = 'equip-slot-name';
+        nm.textContent = ITEMS[item.itemId].shortName;
+        btn.appendChild(nm);
+      } else {
+        const lbl = document.createElement('span');
+        lbl.className = 'equip-slot-lbl';
+        lbl.textContent = label;
+        btn.appendChild(lbl);
+      }
+
+      btn.addEventListener('click', () => {
+        if (this.pickedSource && this.pickedSource.ref.kind === 'player') {
+          const picked = me.inventory[this.pickedSource.index];
+          if (picked && ITEMS[picked.itemId].equipSlot === slot) {
+            this.actions.onEquipItem(this.pickedSource.index);
+            this.pickedSource = null;
+            this.lastInvHash = '';
+            return;
+          }
+        }
+        if (item) {
+          this.actions.onUnequipItem(slot);
+          this.lastInvHash = '';
+        }
+      });
+      this.invEquipGrid.appendChild(btn);
+    }
+
     if (chest) {
+      this.invChestLabel.textContent = `${chest.name} (${chest.slots.length}格 · 联机同步)`;
       const chestRef: ContainerRef = { kind: 'chest', tileKey: chest.key };
       this.invChestGrid.innerHTML = '';
       for (let i = 0; i < chest.slots.length; i++) {
@@ -1101,15 +1749,26 @@ export class GameUI {
     let smelterTile: { gx: number; gz: number } | null = null;
     const hasFuel = findAvailableFuel(me.inventory) !== null;
     const hasMeat = countItemInSlots(me.inventory, 'rawMeat') > 0;
+    const eKey = keybindings.getLabel('interact');
+    const fKey = keybindings.getLabel('eatFood');
 
     if (me.downed) {
-      prompt = '你倒下了! 等待队友按住 [E] 救援';
+      prompt = `你倒下了! 等待队友按 [${eKey}] 抱起搬到床上救援`;
+    } else if (me.carryingPlayerId) {
+      const nearBed = snapshot.tiles.some(
+        (t) =>
+          (t.station === 'bedSimple' || t.station === 'hammock') &&
+          Math.hypot(tileToWorld(t.gx, t.gz).x - me.x, tileToWorld(t.gx, t.gz).z - me.z) <= 2.65
+      );
+      prompt = nearBed
+        ? `[${eKey}] 将倒地队友放到床上无损救起！`
+        : `正抱着倒地队友 · 靠近简易床/吊床按 [${eKey}] 救援`;
     } else if (!me.openChestKey) {
       const downedAlly = snapshot.players.find(
-        (p) => p.id !== me.id && p.downed && Math.hypot(p.x - me.x, p.z - me.z) <= 2.2
+        (p) => p.id !== me.id && p.downed && Math.hypot(p.x - me.x, p.z - me.z) <= 2.4
       );
       if (downedAlly) {
-        prompt = `按住 [E] 救起 ${downedAlly.name}`;
+        prompt = `[${eKey}] 抱起倒地队友 ${downedAlly.name}（搬到床上救援）`;
       } else {
         let bestD = 2.65;
         for (const t of snapshot.tiles) {
@@ -1118,73 +1777,192 @@ export class GameUI {
           const d = Math.hypot(wc.x - me.x, wc.z - me.z);
           if (d > bestD) continue;
 
-          if (t.station === 'storageSmall') {
-            prompt = '[E] 打开小型储物箱 (12格双栏)';
+          if (t.station === 'storageSmall' || t.station === 'storageMedium' || t.station === 'locker') {
+            prompt = `[${eKey}] 打开${STATION_META[t.station].name} (${t.chestSlots.length}格双栏)`;
             bestD = d;
           } else if (t.station === 'researchTable') {
-            prompt = '[E] 打开研究台 · 提交材料解锁蓝图';
+            prompt = `[${eKey}] 打开研究台 · 提交材料解锁蓝图`;
             bestD = d;
-          } else if (t.station === 'net' && t.stationCount > 0) {
-            prompt = `[E] 收网 (${t.stationCount}/${ECONOMY_CONFIG.NET_CAPACITY})`;
+          } else if ((t.station === 'net' || t.station === 'netAdv') && t.stationCount > 0) {
+            const cap = t.station === 'netAdv' ? ECONOMY_CONFIG.NET_ADV_CAPACITY : ECONOMY_CONFIG.NET_CAPACITY;
+            prompt = `[${eKey}] 收网 (${t.stationCount}/${cap})`;
             bestD = d;
           } else if (t.station === 'grill') {
             if (t.stationState === 'ready') {
-              prompt = `[E] 吃烤肉 (+${SURVIVAL_CONFIG.COOKED_MEAT_HUNGER}饱食)`;
+              prompt = `[${eKey}] 取出烤肉`;
               bestD = d;
             } else if (t.stationState === 'idle') {
               prompt = !hasMeat
                 ? '烤架空闲 · 缺少生肉'
                 : !hasFuel
                   ? `烤架空闲 · 需燃料 (${formatFuelOptionsText()})`
-                  : `[E] 放生肉开烤 (耗 ${formatFuelOptionsText()})`;
+                  : `[${eKey}] 放生肉开烤 (耗 ${formatFuelOptionsText()})`;
               bestD = d;
             }
-          } else if (t.station === 'grillAdv') {
+          } else if (t.station === 'grillAdv' || t.station === 'electricGrill') {
             if (t.stationState === 'ready') {
-              prompt = `[E] 吃高级烤肉 (${t.stationCount}份)`;
+              prompt = `[${eKey}] 取出烤肉 (${t.stationCount}份)`;
               bestD = d;
             } else if (t.stationCount < 2) {
-              prompt = !hasMeat
-                ? '高级烤架 · 缺少生肉'
-                : t.stationState === 'idle' && !hasFuel
-                  ? `高级烤架 · 需燃料 (${formatFuelOptionsText()})`
-                  : `[E] 加肉烤制 (${t.stationCount}/2)`;
+              prompt =
+                t.station === 'electricGrill' && t.stationBattery <= 0
+                  ? `[${eKey}] 手持电池装入电动烤架`
+                  : !hasMeat
+                    ? `${STATION_META[t.station].name} · 缺少生肉`
+                    : t.station === 'grillAdv' && t.stationState === 'idle' && !hasFuel
+                      ? `高级烤架 · 需燃料 (${formatFuelOptionsText()})`
+                      : `[${eKey}] 加肉烤制 (${t.stationCount}/2)`;
               bestD = d;
             }
-          } else if (t.station === 'purifier' || t.station === 'purifierAdv') {
-            const isAdv = t.station === 'purifierAdv';
-            if (t.stationState === 'ready') {
-              prompt = `[E] 喝净水 (+${isAdv ? SURVIVAL_CONFIG.WATER_ADV_THIRST : SURVIVAL_CONFIG.WATER_THIRST}水分)`;
+          } else if (t.station === 'purifier' || t.station === 'purifierAdv' || t.station === 'electricPurifier') {
+            if (t.stationState === 'ready' || t.stationWater >= 30) {
+              prompt = `[${eKey}] 接取或饮用淡水`;
               bestD = d;
-            } else if (t.stationState === 'idle') {
-              prompt = !hasFuel
-                ? `净水器 · 需燃料 (${formatFuelOptionsText()})`
-                : `[E] 烧水蒸馏 (耗 ${formatFuelOptionsText()})`;
+            } else if (t.station === 'electricPurifier' && t.stationBattery <= 0) {
+              prompt = `[${eKey}] 手持电池装入电动净水器`;
+              bestD = d;
+            } else if (t.stationState === 'idle' && t.station === 'purifier') {
+              const hasSalt = me.inventory.some(
+                (s) => s && (s.itemId === 'cupSalt' || s.itemId === 'bottleSalt' || s.itemId === 'canteenSalt')
+              );
+              prompt = !hasSalt
+                ? '净水器 · 请先到海边装满海水再倒入'
+                : !hasFuel
+                  ? `净水器 · 需燃料 (${formatFuelOptionsText()})`
+                  : `[${eKey}] 倒入海水开始蒸馏 (耗 ${formatFuelOptionsText()})`;
               bestD = d;
             }
-          } else if (t.station === 'smelter') {
+          } else if (t.station === 'smelter' || t.station === 'electricSmelter') {
             if (t.stationState === 'ready') {
-              const name = t.stationRecipe ? SMELTER_RECIPES[t.stationRecipe].name : '金属锭';
-              prompt = `[E] 取出 ${name}`;
+              const recId = t.stationRecipe;
+              const name =
+                recId && recId in SMELTER_RECIPES
+                  ? SMELTER_RECIPES[recId as keyof typeof SMELTER_RECIPES].name
+                  : '金属锭';
+              prompt = `[${eKey}] 取出 ${name}`;
               bestD = d;
               smelterTile = null;
+            } else if (t.station === 'electricSmelter' && t.stationBattery <= 0) {
+              prompt = `[${eKey}] 手持电池装入电动熔炉`;
+              bestD = d;
             } else if (t.stationState === 'idle') {
-              prompt = '[E] 启动熔炉 或点击下方选择配方';
+              prompt = `[${eKey}] 启动熔炉 或点击下方选择配方`;
               bestD = d;
               smelterTile = { gx: t.gx, gz: t.gz };
             }
+          } else if (t.station === 'sail') {
+            prompt = `[${eKey}] 调整船帆受风角度`;
+            bestD = d;
+          } else if (t.station === 'steeringWheel') {
+            prompt = `[${eKey}] 转动舵轮 · 整船转向 90°`;
+            bestD = d;
+          } else if (t.station === 'anchorThrow' || t.station === 'anchorStationary' || t.station === 'anchorAdv') {
+            prompt = `[${eKey}] ${t.stationToggle ? '起锚启航' : '抛锚锁定位置'}`;
+            bestD = d;
+          } else if (t.station === 'engine') {
+            prompt = `[${eKey}] ${t.stationToggle ? '关闭引擎' : '加油并启动引擎'} (燃料 ${Math.round(t.stationFuel)}%)`;
+            bestD = d;
+          } else if (t.station === 'engineControls') {
+            prompt = `[${eKey}] 打开引擎控制器`;
+            bestD = d;
+          } else if (t.station === 'receiver') {
+            prompt = t.stationBattery <= 0 ? `[${eKey}] 手持电池装入雷达接收器` : `[${eKey}] 打开雷达接收器`;
+            bestD = d;
+          } else if (t.station === 'cookingPot') {
+            prompt = t.stationState === 'ready' ? `[${eKey}] 盛出黄金料理` : `[${eKey}] 打开烹饪锅`;
+            bestD = d;
+          } else if (t.station === 'juicer') {
+            prompt = t.stationState === 'ready' ? `[${eKey}] 取出黄金饮品` : `[${eKey}] 打开榨汁机`;
+            bestD = d;
+          } else if (t.station === 'paintMill') {
+            prompt =
+              t.stationState === 'ready'
+                ? `[${eKey}] 取出研磨颜料`
+                : t.stationState === 'idle'
+                  ? `[${eKey}] 投入鲜花研磨颜料`
+                  : '油漆磨坊 · 航行中自动研磨';
+            bestD = d;
+          } else if (t.station === 'biofuelRefiner' || t.station === 'biofuelRefinerAdv') {
+            prompt =
+              t.stationState === 'ready'
+                ? `[${eKey}] 取出生物燃料`
+                : `[${eKey}] 投入蜂蜜罐+生食/头骨提炼燃油`;
+            bestD = d;
+          } else if (t.station === 'biofuelTank') {
+            prompt = `[${eKey}] 注入生物燃料 (${Math.round(t.stationFuel)}%)`;
+            bestD = d;
+          } else if (t.station === 'waterTank') {
+            prompt = `[${eKey}] 倒入淡水储水 (${Math.round(t.stationWater)}%)`;
+            bestD = d;
+          } else if (t.station === 'batteryCharger' || t.station === 'windTurbine') {
+            const hasBat = t.stationLabel === 'batterySimple' || t.stationLabel === 'batteryAdv';
+            prompt = hasBat
+              ? `[${eKey}] 取出充电电池 (${Math.round(t.stationBattery)}%)`
+              : `[${eKey}] 手持电池放入${STATION_META[t.station].name}充电`;
+            bestD = d;
+          } else if (t.station === 'recycler') {
+            prompt =
+              t.stationState === 'ready'
+                ? `[${eKey}] 取出垃圾方块`
+                : t.stationBattery <= 0
+                  ? `[${eKey}] 手持电池装入回收机`
+                  : `[${eKey}] 投入 5 份废料压制垃圾方块`;
+            bestD = d;
+          } else if (t.station === 'sprinkler') {
+            prompt = t.stationBattery <= 0 ? `[${eKey}] 手持电池装入洒水器` : `洒水器运转中 (电量 ${Math.round(t.stationBattery)}%)`;
+            bestD = d;
+          } else if (t.station === 'plotSmall' || t.station === 'plotMedium' || t.station === 'plotLarge' || t.station === 'plotTree') {
+            prompt =
+              t.crop && t.crop.growth >= 1
+                ? `[${eKey}] 采摘收获作物`
+                : t.crop
+                  ? `[${eKey}] 手持淡水容器浇水 (成长 ${Math.round(t.crop.growth * 100)}%)`
+                  : `[${eKey}] 手持种子播种`;
+            bestD = d;
+          } else if (t.station === 'plotGrass') {
+            prompt = `[${eKey}] 手持淡水容器浇灌草地 (湿度 ${Math.round(t.stationWater)}%)`;
+            bestD = d;
+          } else if (t.station === 'beehive' && t.stationCount > 0) {
+            prompt = `[${eKey}] 收获蜂巢 ×${t.stationCount}`;
+            bestD = d;
+          } else if (t.station === 'birdNest' && t.stationCount > 0) {
+            prompt = `[${eKey}] 收获鸟蛋与羽毛`;
+            bestD = d;
+          } else if (t.station === 'stairs') {
+            prompt = `[${eKey}] 或 [V] ${me.floor === 0 ? '上 2F 楼板' : '下 1F 主甲板'}`;
+            bestD = d;
+          } else if (t.station === 'wallDoor') {
+            prompt = `[${eKey}] ${t.stationToggle ? '关闭木门' : '打开木门'}`;
+            bestD = d;
+          } else if (t.station === 'ziplinePost' && t.stationLinkKey) {
+            prompt = `[${eKey}] 乘滑索穿梭`;
+            bestD = d;
+          } else if (t.station === 'bedSimple' || t.station === 'hammock') {
+            prompt = `[${eKey}] 夜晚睡觉跳过黑夜`;
+            bestD = d;
+          } else if (t.station === 'sign') {
+            prompt = `[${eKey}] 编辑木牌文字`;
+            bestD = d;
           }
         }
       }
       if (!prompt && me.hunger < 45 && hasMeat) {
-        prompt = '[F] 吃生肉 (+12饱食)';
+        prompt = `[${fKey}] 吃生肉 (+12饱食)`;
       }
     }
 
     if (prompt) {
-      this.contextPill.textContent = prompt;
-      this.contextPill.style.display = 'block';
-    } else {
+      if (this.lastContextText !== prompt) {
+        this.lastContextText = prompt;
+        this.contextPill.textContent = prompt;
+      }
+      if (!this.lastContextVisible) {
+        this.lastContextVisible = true;
+        this.contextPill.style.display = 'block';
+      }
+    } else if (this.lastContextVisible) {
+      this.lastContextVisible = false;
+      this.lastContextText = '';
       this.contextPill.style.display = 'none';
     }
 
@@ -1216,8 +1994,9 @@ export class GameUI {
   }
 
   private renderHandbook(snapshot: GameSnapshot, me: PlayerState): void {
+    const isCreative = snapshot.difficulty === 'creative';
     const hasRT = snapshot.tiles.some((t) => t.station === 'researchTable');
-    const hash = `${this.handbookTab}|${hasRT ? '1' : '0'}|${snapshot.researched.join(',')}|${this.slotHash(me.inventory)}`;
+    const hash = `${this.handbookTab}|${snapshot.difficulty}|${hasRT ? '1' : '0'}|${snapshot.researched.join(',')}|${snapshot.unlockedBlueprints.join(',')}|${this.slotHash(me.inventory)}`;
     if (hash === this.lastHandbookHash) return;
     this.lastHandbookHash = hash;
 
@@ -1225,13 +2004,14 @@ export class GameUI {
 
     if (this.handbookTab === 'craft') {
       for (const rec of CRAFT_RECIPES) {
-        const unlocked = isBlueprintUnlocked(rec.blueprint, snapshot.researched);
-        const deficits = computeCostDeficits(me.inventory, rec.cost);
+        const unlocked =
+          isCreative || isBlueprintUnlocked(rec.blueprint, snapshot.researched, snapshot.unlockedBlueprints);
+        const deficits = isCreative ? [] : computeCostDeficits(me.inventory, rec.cost);
         const afford = deficits.length === 0;
 
         const card = document.createElement('div');
         card.className = `hb-item${!unlocked ? ' locked' : ''}`;
-        card.appendChild(cloneCanvas(this.sprites.iconCanvases[itemToIcon(rec.outputItem)], 'pixel-icon hb-icon'));
+        card.appendChild(cloneCanvas(getItemIconCanvas(rec.outputItem), 'pixel-icon hb-icon'));
 
         const info = document.createElement('div');
         info.className = 'hb-info';
@@ -1316,15 +2096,27 @@ export class GameUI {
             }
           : STATION_META[mode as StationKind];
         const unlocked =
-          isTile || isBlueprintUnlocked(STATION_META[mode as StationKind].blueprint, snapshot.researched);
+          isCreative ||
+          isTile ||
+          isBlueprintUnlocked(
+            STATION_META[mode as StationKind].blueprint,
+            snapshot.researched,
+            snapshot.unlockedBlueprints
+          );
         const cost = isTile ? BUILD_COSTS.foundation_build : COSTS[mode as StationKind];
-        const deficits = computeCostDeficits(me.inventory, cost);
+        const deficits = isCreative ? [] : computeCostDeficits(me.inventory, cost);
         const afford = deficits.length === 0;
         const canRepair = isTile && canAffordSlots(me.inventory, BUILD_COSTS.foundation_repair);
 
         const card = document.createElement('div');
         card.className = `hb-item${!unlocked ? ' locked' : ''}`;
-        card.appendChild(cloneCanvas(this.sprites.iconCanvases[isTile ? 'tile' : (mode as IconKind)], 'pixel-icon hb-icon'));
+        card.appendChild(
+          cloneCanvas(
+            (this.sprites.iconCanvases as Record<string, HTMLCanvasElement>)[isTile ? 'tile' : mode] ??
+              this.sprites.iconCanvases.tile,
+            'pixel-icon hb-icon'
+          )
+        );
 
         const info = document.createElement('div');
         info.className = 'hb-info';
@@ -1394,7 +2186,7 @@ export class GameUI {
 
       const card = document.createElement('div');
       card.className = `hb-item${done ? ' done' : ''}`;
-      card.appendChild(cloneCanvas(this.sprites.iconCanvases[ri.id], 'pixel-icon hb-icon'));
+      card.appendChild(cloneCanvas(getItemIconCanvas(ri.id), 'pixel-icon hb-icon'));
 
       const info = document.createElement('div');
       info.className = 'hb-info';

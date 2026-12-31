@@ -21,6 +21,12 @@ export function createOceanMaterial(): OceanMaterialHandle {
     uniforms: {
       uTime: { value: 0 },
       uDrift: { value: 0 },
+      uDriftX: { value: 0 },
+      uCamFocus: { value: new THREE.Vector2(0, 0) },
+      uWaveAmp: { value: 1.0 },
+      uNightDim: { value: 0.0 },
+      uUnderwater: { value: 0.0 },
+      uFogDensity: { value: 0.0 },
       uColorDeep: { value: new THREE.Color('#193a42') },
       uColorMid: { value: new THREE.Color('#244f58') },
       uColorCrest: { value: new THREE.Color('#346870') },
@@ -32,15 +38,16 @@ export function createOceanMaterial(): OceanMaterialHandle {
     },
     vertexShader: /* glsl */ `
       uniform float uTime;
+      uniform float uWaveAmp;
       varying vec3 vWorldPos;
       varying float vWaveH;
 
       void main() {
         vec4 worldPos = modelMatrix * vec4(position, 1.0);
         vec2 p = worldPos.xz;
-        float h = sin(p.x * 0.28 + p.y * 0.14 + uTime * 1.15) * 0.18
+        float h = (sin(p.x * 0.28 + p.y * 0.14 + uTime * 1.15) * 0.18
                 + sin(p.y * 0.42 - p.x * 0.18 + uTime * 0.88) * 0.12
-                + cos((p.x + p.y) * 0.19 - uTime * 0.62) * 0.08;
+                + cos((p.x + p.y) * 0.19 - uTime * 0.62) * 0.08) * uWaveAmp;
         worldPos.y += h;
         vWorldPos = worldPos.xyz;
         vWaveH = h;
@@ -50,6 +57,11 @@ export function createOceanMaterial(): OceanMaterialHandle {
     fragmentShader: /* glsl */ `
       uniform float uTime;
       uniform float uDrift;
+      uniform float uDriftX;
+      uniform vec2 uCamFocus;
+      uniform float uNightDim;
+      uniform float uUnderwater;
+      uniform float uFogDensity;
       uniform vec3 uColorDeep;
       uniform vec3 uColorMid;
       uniform vec3 uColorCrest;
@@ -81,10 +93,8 @@ export function createOceanMaterial(): OceanMaterialHandle {
 
       void main() {
         vec2 p = vWorldPos.xz;
-        // Water scrolls past the stationary raft along +Z
-        vec2 dp = vec2(p.x, p.y - uDrift);
+        vec2 dp = vec2(p.x + uDriftX, p.y - uDrift);
 
-        // Smooth layered Don't Starve teal tonal bands (no harsh camo islands)
         float n1 = valueNoise(dp * 0.24);
         float n2 = valueNoise(dp * 0.62 + vec2(4.7, -2.3));
         float shade = vWaveH * 2.1 + (n1 - 0.5) * 0.65 + (n2 - 0.5) * 0.25;
@@ -92,7 +102,7 @@ export function createOceanMaterial(): OceanMaterialHandle {
         vec3 col = mix(uColorDeep, uColorMid, smoothstep(-0.55, 0.22, shade));
         col = mix(col, uColorCrest, smoothstep(0.25, 0.72, shade));
 
-        // Hand-inked curved storybook wavelets tiling organically
+        // Hand-inked curved storybook wavelets
         vec2 tile = vec2(dp.x * 0.34, dp.y * 0.38);
         vec2 ci = floor(tile);
         vec2 cf = fract(tile);
@@ -105,25 +115,17 @@ export function createOceanMaterial(): OceanMaterialHandle {
           float arc = 0.08 * (1.0 - (dx / 0.28) * (dx / 0.28));
           float widthMask = smoothstep(0.29, 0.21, abs(dx));
           float dy = abs((cf.y - 0.5 - oy - anim) - arc);
-          // Delicate dark ink wave trough stroke
           float inkLine = (1.0 - smoothstep(0.015, 0.042, dy)) * widthMask;
-          // Crisp foam highlight sitting slightly above the ink curl
           float dyHi = abs((cf.y - 0.5 - oy - anim - 0.035) - arc);
           float hiLine = (1.0 - smoothstep(0.012, 0.036, dyHi)) * widthMask * step(0.62, rnd);
           col = mix(col, uInk, inkLine * 0.34);
           col = mix(col, uFoamMid, hiLine * 0.55);
         }
 
-        // Crisp subtle seafoam crest lines on highest swells
         float foamEdge = smoothstep(0.62, 0.78, shade) * smoothstep(0.32, 0.68, n2);
         col = mix(col, uFoamLight, foamEdge * 0.36);
 
-        // Occasional delicate crosshatch ink flecks in deep wave troughs
-        float trough = (1.0 - smoothstep(-0.62, -0.22, shade)) * step(0.55, n2);
-        float hatch = step(0.84, fract((dp.x * 1.6 + dp.y * 1.2)));
-        col = mix(col, uInk, trough * hatch * 0.16);
-
-        // Dynamic expanding ripple rings from hook splashes, shark wake, raft swim
+        // Dynamic expanding ripple rings
         for (int i = 0; i < ${MAX_RIPPLES}; i++) {
           vec4 rip = uRipples[i];
           if (rip.w <= 0.001) continue;
@@ -134,16 +136,23 @@ export function createOceanMaterial(): OceanMaterialHandle {
           float ring = 1.0 - smoothstep(0.04, 0.17, abs(d - radius));
           float fade = (1.0 - age / 1.75) * rip.w;
           col = mix(col, uFoamLight, ring * fade * 0.78);
-          float ring2 = 1.0 - smoothstep(0.03, 0.12, abs(d - radius * 0.62));
-          col = mix(col, uInk, ring2 * fade * 0.24);
         }
 
-        // Gentle radial depth & moody overcast horizon fog blend
-        float dist = length(p);
-        float fogFactor = smoothstep(18.0, 56.0, dist);
-        col = mix(col, uFogColor, fogFactor);
-        float abyss = smoothstep(12.0, 42.0, dist) * 0.12;
-        col *= (1.0 - abyss);
+        // Underwater teal scattering shift when diving
+        if (uUnderwater > 0.01) {
+          float caustic = smoothstep(0.45, 0.85, valueNoise(dp * 1.1 + uTime * 0.35));
+          col = mix(col, vec3(0.11, 0.36, 0.42), uUnderwater * 0.65);
+          col += vec3(0.08, 0.24, 0.26) * caustic * uUnderwater * 0.5;
+        }
+
+        // Day/night atmosphere dimming
+        col *= mix(1.0, 0.42, clamp(uNightDim, 0.0, 1.0));
+
+        float dist = length(p - uCamFocus);
+        float fogStart = mix(20.0, 10.0, clamp(uFogDensity, 0.0, 1.0));
+        float fogEnd = mix(60.0, 34.0, clamp(uFogDensity, 0.0, 1.0));
+        float fogFactor = smoothstep(fogStart, fogEnd, dist);
+        col = mix(col, uFogColor * mix(1.0, 0.35, uNightDim), fogFactor);
 
         gl_FragColor = vec4(col, 1.0);
         #include <colorspace_fragment>
@@ -160,7 +169,24 @@ export function createOceanMaterial(): OceanMaterialHandle {
   return { material, ripples, addRipple };
 }
 
-export function stepOceanDrift(mat: THREE.ShaderMaterial, time: number): void {
+export function stepOceanDrift(
+  mat: THREE.ShaderMaterial,
+  time: number,
+  raftX = 0,
+  raftZ = 0,
+  waveAmp = 1.0,
+  nightDim = 0.0,
+  underwater = 0.0,
+  fogDensity = 0.0,
+  camFocusX = 0,
+  camFocusZ = 0
+): void {
   mat.uniforms.uTime.value = time;
-  mat.uniforms.uDrift.value = time * ECONOMY_CONFIG.OCEAN_DRIFT_SCROLL;
+  mat.uniforms.uDrift.value = time * ECONOMY_CONFIG.OCEAN_DRIFT_SCROLL - raftZ * 0.35;
+  mat.uniforms.uDriftX.value = raftX * 0.35;
+  mat.uniforms.uCamFocus.value.set(camFocusX, camFocusZ);
+  mat.uniforms.uWaveAmp.value = waveAmp;
+  mat.uniforms.uNightDim.value = nightDim;
+  mat.uniforms.uUnderwater.value = underwater;
+  mat.uniforms.uFogDensity.value = fogDensity;
 }

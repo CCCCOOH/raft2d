@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { PALETTE } from './palette';
+import { PALETTE } from './palette.js';
 
 function parseHex(hex: string): [number, number, number, number] {
   const h = hex.startsWith('#') ? hex.slice(1) : hex;

@@ -1,0 +1,642 @@
+import {
+  PLAYER_RADIUS,
+  PLAYER_SPEED_DIVING,
+  PLAYER_SPEED_RAFT,
+  PLAYER_SPEED_WATER,
+  TILE_SIZE,
+  localToOceanWorld,
+  oceanWorldToLocal,
+  tileToWorld,
+  worldToTile,
+} from '../constants.js';
+import { ISLAND_COLLISION_CONFIG, getPlayerSwimBonus } from '../gameConfig.js';
+import type {
+  DebrisItem,
+  FloorLevel,
+  IslandEntity,
+  NavigationState,
+  PlayerEquipment,
+  TileState,
+  WorldNode,
+} from '../types.js';
+
+export interface IslandCollider {
+  island: IslandEntity;
+  wx: number;
+  wz: number;
+  visualRadius: number;
+  coreRadius: number;
+  shoalRadius: number;
+  groundTopY: number;
+  active: boolean;
+}
+
+/**
+ * Authoritative single-source-of-truth collider for an island:
+ * - visualRadius: matches the rendered island mesh radius (1.0 * radius)
+ * - coreRadius: walkable dry land & solid collision core (LAND_CORE_SCALE * radius)
+ * - shoalRadius: outer shallow-water drag & debris deflection zone
+ * - groundTopY: top surface height of the island mesh (used so players stand ON top, never sinking in!)
+ * Sunk abandoned rafts (sinkProgress >= 0.85) no longer block or support movement.
+ */
+export function getIslandCollider(island: IslandEntity): IslandCollider {
+  const sink = island.sinkProgress ?? 0;
+  const active = sink < 0.85;
+  const visualRadius = Math.max(2.2, island.radius);
+  const coreRadius = Math.max(2.2, island.radius * ISLAND_COLLISION_CONFIG.LAND_CORE_SCALE);
+  const shoalRadius = Math.max(visualRadius, coreRadius) + ISLAND_COLLISION_CONFIG.SHOAL_BUFFER;
+  const groundTopY = ISLAND_COLLISION_CONFIG.ISLAND_GROUND_TOP_Y - sink * 0.95;
+  return {
+    island,
+    wx: island.wx,
+    wz: island.wz,
+    visualRadius,
+    coreRadius,
+    shoalRadius,
+    groundTopY,
+    active,
+  };
+}
+
+/**
+ * Find the active dry island collider under a raft-local (lx, lz) point.
+ * Single source of truth used by server simulation, client prediction, and renderer!
+ */
+export function getDryIslandAtLocal(
+  lx: number,
+  lz: number,
+  nav: Pick<NavigationState, 'raftX' | 'raftZ' | 'raftHeading'>,
+  islands: ReadonlyArray<IslandEntity>
+): IslandCollider | null {
+  const wp = localToOceanWorld(lx, lz, nav.raftX, nav.raftZ, nav.raftHeading);
+  for (let i = 0; i < islands.length; i++) {
+    const col = getIslandCollider(islands[i]);
+    if (!col.active) continue;
+    const dx = wp.wx - col.wx;
+    const dz = wp.wz - col.wz;
+    if (dx * dx + dz * dz < col.coreRadius * col.coreRadius) {
+      return col;
+    }
+  }
+  return null;
+}
+
+/**
+ * Compute broadphase bounding radius of the raft from 1F foundations.
+ */
+export function computeRaftBoundingRadius(tiles: Iterable<TileState>): number {
+  let maxR = TILE_SIZE * 1.4;
+  for (const t of tiles) {
+    if (t.floor !== 0) continue;
+    const wc = tileToWorld(t.gx, t.gz);
+    const d = Math.hypot(wc.x, wc.z) + ISLAND_COLLISION_CONFIG.TILE_COLLISION_RADIUS;
+    if (d > maxR) maxR = d;
+  }
+  return maxR;
+}
+
+/**
+ * Check whether an absolute ocean world point lies inside any active island's land core.
+ */
+export function isPointInsideIslandCore(
+  wx: number,
+  wz: number,
+  islands: ReadonlyArray<IslandEntity>,
+  extraMargin = 0
+): IslandEntity | null {
+  for (let i = 0; i < islands.length; i++) {
+    const col = getIslandCollider(islands[i]);
+    if (!col.active) continue;
+    const lim = col.coreRadius + extraMargin;
+    const dx = wx - col.wx;
+    const dz = wz - col.wz;
+    if (dx * dx + dz * dz < lim * lim) {
+      return col.island;
+    }
+  }
+  return null;
+}
+
+/**
+ * Check whether placing a 1F foundation tile at (gx, gz) would overlap an active island's solid hull boundary.
+ */
+export function wouldTileOverlapIsland(
+  gx: number,
+  gz: number,
+  nav: Pick<NavigationState, 'raftX' | 'raftZ' | 'raftHeading'>,
+  islands: ReadonlyArray<IslandEntity>
+): boolean {
+  const wc = tileToWorld(gx, gz);
+  const half = TILE_SIZE * 0.5;
+  for (let i = 0; i < islands.length; i++) {
+    const col = getIslandCollider(islands[i]);
+    if (!col.active) continue;
+    const iloc = oceanWorldToLocal(col.wx, col.wz, nav.raftX, nav.raftZ, nav.raftHeading);
+    const cx = Math.max(wc.x - half, Math.min(iloc.lx, wc.x + half));
+    const cz = Math.max(wc.z - half, Math.min(iloc.lz, wc.z + half));
+    const aabbDist = Math.hypot(iloc.lx - cx, iloc.lz - cz);
+    if (aabbDist < col.visualRadius + 0.06) return true;
+    const centerDist = Math.hypot(iloc.lx - wc.x, iloc.lz - wc.z);
+    if (centerDist < col.coreRadius + ISLAND_COLLISION_CONFIG.TILE_COLLISION_RADIUS) return true;
+  }
+  return false;
+}
+
+export interface RaftCollisionResult {
+  collided: boolean;
+  inShoal: boolean;
+  nearestIslandClearance: number;
+}
+
+/**
+ * Server-authoritative raft vs. island collision solver:
+ * - Broadphase bounding circle filter against each active island
+ * - Exact raft-local AABB (square foundation hull) + center-radius check against island boundary
+ *   (transforms island center ONCE per island instead of per tile!)
+ * - Normal push-out + tangential slide preserving partial current/steering flow
+ * - Hard velocity lock when anchored or gently docked against shore (zero jitter!)
+ */
+export function resolveRaftIslandCollisions(
+  nav: NavigationState,
+  tiles: Map<string, TileState>,
+  islands: ReadonlyArray<IslandEntity>,
+  dt: number
+): RaftCollisionResult {
+  const baseTiles: Array<{ lx: number; lz: number }> = [];
+  let raftOuterR = TILE_SIZE * 1.4;
+  for (const t of tiles.values()) {
+    if (t.floor !== 0) continue;
+    const wc = tileToWorld(t.gx, t.gz);
+    baseTiles.push({ lx: wc.x, lz: wc.z });
+    const d = Math.hypot(wc.x, wc.z) + ISLAND_COLLISION_CONFIG.TILE_COLLISION_RADIUS;
+    if (d > raftOuterR) raftOuterR = d;
+  }
+
+  let collided = false;
+  let inShoal = false;
+  let nearestIslandClearance = Infinity;
+
+  // Gather candidate islands via broadphase first
+  const candidates: IslandCollider[] = [];
+  for (let i = 0; i < islands.length; i++) {
+    const col = getIslandCollider(islands[i]);
+    if (!col.active) continue;
+    const distCenter = Math.hypot(nav.raftX - col.wx, nav.raftZ - col.wz);
+    const roughClearance = distCenter - raftOuterR - col.visualRadius;
+    if (roughClearance < nearestIslandClearance) {
+      nearestIslandClearance = roughClearance;
+    }
+    if (distCenter <= raftOuterR + col.shoalRadius + 2.5) {
+      candidates.push(col);
+    }
+  }
+
+  if (candidates.length === 0) {
+    return { collided: false, inShoal: false, nearestIslandClearance };
+  }
+
+  const halfTile = TILE_SIZE * 0.5;
+  const cosH = Math.cos(nav.raftHeading);
+  const sinH = Math.sin(nav.raftHeading);
+
+  // Up to 2 projection passes in case the raft touches two nearby islands
+  let dampedVelocity = false;
+  for (let pass = 0; pass < 2; pass++) {
+    let passCollided = false;
+
+    for (let ci = 0; ci < candidates.length; ci++) {
+      const col = candidates[ci];
+      const iloc = oceanWorldToLocal(col.wx, col.wz, nav.raftX, nav.raftZ, nav.raftHeading);
+      const centerSolidLimit = col.coreRadius + ISLAND_COLLISION_CONFIG.TILE_COLLISION_RADIUS;
+      const aabbSolidLimit = col.coreRadius + 0.08;
+      const shoalLimit = col.shoalRadius + ISLAND_COLLISION_CONFIG.TILE_COLLISION_RADIUS;
+
+      let maxPen = 0;
+      let bestNxLocal = 0;
+      let bestNzLocal = 0;
+      let minTileClearance = Infinity;
+
+      for (let i = 0; i < baseTiles.length; i++) {
+        const bt = baseTiles[i];
+        // 1. Exact circle vs square-tile AABB check (prevents tile corners clipping island land!)
+        const closestX = Math.max(bt.lx - halfTile, Math.min(iloc.lx, bt.lx + halfTile));
+        const closestZ = Math.max(bt.lz - halfTile, Math.min(iloc.lz, bt.lz + halfTile));
+        const adx = closestX - iloc.lx;
+        const adz = closestZ - iloc.lz;
+        const aabbDist = Math.hypot(adx, adz);
+        const aabbPen = aabbSolidLimit - aabbDist;
+
+        // 2. Center-to-center circle check (strictly enforces coreRadius + TILE_COLLISION_RADIUS)
+        const cdx = bt.lx - iloc.lx;
+        const cdz = bt.lz - iloc.lz;
+        const centerDist = Math.hypot(cdx, cdz);
+        const centerPen = centerSolidLimit - centerDist;
+
+        const tileClearance = Math.min(aabbDist - aabbSolidLimit, centerDist - centerSolidLimit);
+        if (tileClearance < minTileClearance) minTileClearance = tileClearance;
+        if (centerDist < shoalLimit) inShoal = true;
+
+        const pen = Math.max(aabbPen, centerPen);
+        if (pen > maxPen) {
+          maxPen = pen;
+          if (centerDist > 1e-4) {
+            bestNxLocal = cdx / centerDist;
+            bestNzLocal = cdz / centerDist;
+          } else if (aabbDist > 1e-4) {
+            bestNxLocal = adx / aabbDist;
+            bestNzLocal = adz / aabbDist;
+          } else {
+            const rdx = -iloc.lx;
+            const rdz = -iloc.lz;
+            const rd = Math.hypot(rdx, rdz);
+            bestNxLocal = rd > 1e-4 ? rdx / rd : 0;
+            bestNzLocal = rd > 1e-4 ? rdz / rd : -1;
+          }
+        }
+      }
+
+      if (minTileClearance < nearestIslandClearance) {
+        nearestIslandClearance = minTileClearance;
+      }
+
+      if (maxPen > 0) {
+        collided = true;
+        passCollided = true;
+
+        // Convert raft-local outward normal to ocean-world normal
+        const bestNx = bestNxLocal * cosH - bestNzLocal * sinH;
+        const bestNz = bestNxLocal * sinH + bestNzLocal * cosH;
+
+        // 1. Authoritative normal push-out
+        const push = maxPen + ISLAND_COLLISION_CONFIG.PUSH_OUT_EPS;
+        nav.raftX += bestNx * push;
+        nav.raftZ += bestNz * push;
+
+        // 2. Velocity response: lock completely if anchored; otherwise strip inward normal & slide tangentially
+        if (nav.anchored) {
+          nav.raftVx = 0;
+          nav.raftVz = 0;
+          nav.raftSpeed = 0;
+        } else {
+          const vn = nav.raftVx * bestNx + nav.raftVz * bestNz;
+          if (vn < 0) {
+            const tvx = nav.raftVx - vn * bestNx;
+            const tvz = nav.raftVz - vn * bestNz;
+            // Time-step invariant tangential slide damping (prevents brick-wall sticking on angled shores)
+            const keep = dampedVelocity
+              ? 1.0
+              : Math.pow(ISLAND_COLLISION_CONFIG.TANGENTIAL_SLIDE_KEEP, Math.max(0.2, dt * 4.5));
+            dampedVelocity = true;
+            nav.raftVx = tvx * keep;
+            nav.raftVz = tvz * keep;
+          }
+          nav.raftSpeed = Math.hypot(nav.raftVx, nav.raftVz);
+          if (nav.raftSpeed < ISLAND_COLLISION_CONFIG.DOCKED_SPEED_LOCK * 0.5) {
+            nav.raftVx = 0;
+            nav.raftVz = 0;
+            nav.raftSpeed = 0;
+          }
+        }
+      }
+    }
+
+    if (!passCollided) break;
+  }
+
+  // Smooth shoal drag when gliding near shore without colliding
+  if (inShoal && !nav.anchored) {
+    const drag = Math.exp(-ISLAND_COLLISION_CONFIG.SHOAL_DRAG_RATE * dt);
+    nav.raftVx *= drag;
+    nav.raftVz *= drag;
+    nav.raftSpeed = Math.hypot(nav.raftVx, nav.raftVz);
+  }
+
+  return { collided, inShoal, nearestIslandClearance };
+}
+
+/** Solid obstacle collision radius for non-harvested island props. */
+export function getWorldNodeColliderRadius(kind: WorldNode['kind']): number {
+  switch (kind) {
+    case 'vineBarrier':
+      return 0.95;
+    case 'pillarTarget':
+      return 0.88;
+    case 'palm':
+    case 'mango':
+    case 'pine':
+      return 0.42;
+    default:
+      return 0;
+  }
+}
+
+export function isBlockingStationTile(tile: TileState | undefined): boolean {
+  if (!tile || !tile.station) return false;
+  if (tile.station === 'wallWood' || tile.station === 'wallWindow' || tile.station === 'fence') {
+    return true;
+  }
+  if (tile.station === 'wallDoor' && !tile.stationToggle) {
+    return true;
+  }
+  return false;
+}
+
+export function isPositionBlockedByWallShared(
+  x: number,
+  z: number,
+  floor: FloorLevel,
+  curGx: number,
+  curGz: number,
+  getTile: (gx: number, gz: number, floor: FloorLevel) => TileState | undefined
+): boolean {
+  const r = PLAYER_RADIUS * 0.72;
+  const sampleOffsets: ReadonlyArray<[number, number]> = [
+    [0, 0],
+    [r, 0],
+    [-r, 0],
+    [0, r],
+    [0, -r],
+  ];
+  for (let i = 0; i < sampleOffsets.length; i++) {
+    const [ox, oz] = sampleOffsets[i];
+    const { gx, gz } = worldToTile(x + ox, z + oz);
+    if (gx === curGx && gz === curGz) continue;
+    if (isBlockingStationTile(getTile(gx, gz, floor))) return true;
+  }
+  return false;
+}
+
+export interface PlayerMoveStepInput {
+  x: number;
+  z: number;
+  floor: FloorLevel;
+  diving: boolean;
+  mx: number;
+  mz: number;
+  diveHeld?: boolean;
+  equipment: PlayerEquipment;
+  dt: number;
+  nav: Pick<NavigationState, 'raftX' | 'raftZ' | 'raftHeading'>;
+  islands: ReadonlyArray<IslandEntity>;
+  getTile: (gx: number, gz: number, floor: FloorLevel) => TileState | undefined;
+}
+
+export interface PlayerMoveStepResult {
+  x: number;
+  z: number;
+  vx: number;
+  vz: number;
+  floor: FloorLevel;
+  inWater: boolean;
+  diving: boolean;
+  moved: boolean;
+  onIsland: IslandCollider | null;
+}
+
+/**
+ * Shared deterministic player movement & collision solver executed identically
+ * by both the authoritative server (RaftSimulation) and client-side prediction!
+ * Guarantees:
+ * - Walls / fences / closed doors slide cleanly
+ * - Diving players NEVER clip inside an island's solid underwater rock core
+ * - Land players slide smoothly around tree trunks / vine barriers / pillars
+ * - Leaving 2F deck edge drops cleanly to 1F / water
+ * - Entering/exiting island shore and raft deck stays jitter-free
+ */
+export function resolvePlayerMovementShared(inp: PlayerMoveStepInput): PlayerMoveStepResult {
+  let x = inp.x;
+  let z = inp.z;
+  let floor = inp.floor;
+  let diving = inp.diving;
+
+  const tileAt = (px: number, pz: number, fl: FloorLevel) => {
+    const { gx, gz } = worldToTile(px, pz);
+    return inp.getTile(gx, gz, fl);
+  };
+
+  if (floor === 1 && !tileAt(x, z, 1)) {
+    floor = 0;
+  }
+
+  let curTile = tileAt(x, z, floor);
+  let onIsland = !curTile && floor === 0 ? getDryIslandAtLocal(x, z, inp.nav, inp.islands) : null;
+  // If player is diving and somehow overlaps island core, keep them diving & push out below
+  let inWater = !curTile && (!onIsland || diving);
+  if (!inWater) {
+    diving = false;
+  } else if (inp.diveHeld) {
+    diving = true;
+  }
+
+  let mx = inp.mx;
+  let mz = inp.mz;
+  let vx = 0;
+  let vz = 0;
+  let moved = false;
+
+  const mlen = Math.hypot(mx, mz);
+  if (mlen > 0.01) {
+    moved = true;
+    mx /= mlen;
+    mz /= mlen;
+    const speedBase = inWater
+      ? (diving ? PLAYER_SPEED_DIVING : PLAYER_SPEED_WATER) * (1 + getPlayerSwimBonus(inp.equipment))
+      : PLAYER_SPEED_RAFT;
+    const curCoords = worldToTile(x, z);
+    const nextX = Math.max(-260, Math.min(260, x + mx * speedBase * inp.dt));
+    const nextZ = Math.max(-260, Math.min(260, z + mz * speedBase * inp.dt));
+
+    if (!isPositionBlockedByWallShared(nextX, z, floor, curCoords.gx, curCoords.gz, inp.getTile)) {
+      x = nextX;
+      vx = mx * speedBase;
+    }
+    if (!isPositionBlockedByWallShared(x, nextZ, floor, curCoords.gx, curCoords.gz, inp.getTile)) {
+      z = nextZ;
+      vz = mz * speedBase;
+    }
+  }
+
+  // Enforce island underwater exclusion (when diving) and island solid prop collision (when ashore)
+  for (let i = 0; i < inp.islands.length; i++) {
+    const isl = inp.islands[i];
+    const col = getIslandCollider(isl);
+    if (!col.active) continue;
+    const iloc = oceanWorldToLocal(col.wx, col.wz, inp.nav.raftX, inp.nav.raftZ, inp.nav.raftHeading);
+    const dx = x - iloc.lx;
+    const dz = z - iloc.lz;
+    const roughLim = col.shoalRadius + 2.0;
+    if (dx * dx + dz * dz > roughLim * roughLim) continue;
+
+    const dist = Math.hypot(dx, dz);
+
+    // 1. Diving players cannot swim inside solid island land mass — smoothly push outward around shore
+    if (diving) {
+      const diveLim = col.coreRadius + PLAYER_RADIUS;
+      if (dist < diveLim) {
+        const nx = dist > 1e-4 ? dx / dist : 1;
+        const nz = dist > 1e-4 ? dz / dist : 0;
+        x = iloc.lx + nx * (diveLim + 0.02);
+        z = iloc.lz + nz * (diveLim + 0.02);
+        const vn = vx * nx + vz * nz;
+        if (vn < 0) {
+          vx -= vn * nx;
+          vz -= vn * nz;
+        }
+      }
+      continue;
+    }
+
+    // 2. Solid island obstacles (vine barriers, tree trunks, stone pillars)
+    if (moved && dist < col.coreRadius + 3.0) {
+      for (let ni = 0; ni < isl.nodes.length; ni++) {
+        const node = isl.nodes[ni];
+        if (node.harvested || node.submerged) continue;
+        const nr = getWorldNodeColliderRadius(node.kind);
+        if (nr <= 0) continue;
+        const ox = iloc.lx + node.localX;
+        const oz = iloc.lz + node.localZ;
+        const ndx = x - ox;
+        const ndz = z - oz;
+        const minSep = nr + PLAYER_RADIUS;
+        const d2 = ndx * ndx + ndz * ndz;
+        if (d2 < minSep * minSep && d2 > 1e-6) {
+          const d = Math.sqrt(d2);
+          const nx = ndx / d;
+          const nz = ndz / d;
+          x = ox + nx * minSep;
+          z = oz + nz * minSep;
+        }
+      }
+    }
+  }
+
+  // Re-evaluate final deck / island / water state after collision projection
+  if (floor === 1 && !tileAt(x, z, 1)) {
+    floor = 0;
+  }
+  curTile = tileAt(x, z, floor);
+  onIsland = !curTile && floor === 0 && !diving ? getDryIslandAtLocal(x, z, inp.nav, inp.islands) : null;
+  inWater = !curTile && !onIsland;
+  if (!inWater) {
+    diving = false;
+  }
+
+  return { x, z, vx, vz, floor, inWater, diving, moved, onIsland };
+}
+
+/**
+ * Filter active islands close enough to interact with debris or sharks (broadphase).
+ */
+export function collectNearbyIslandColliders(
+  nav: NavigationState,
+  islands: ReadonlyArray<IslandEntity>,
+  maxRange = 75
+): IslandCollider[] {
+  const out: IslandCollider[] = [];
+  for (let i = 0; i < islands.length; i++) {
+    const col = getIslandCollider(islands[i]);
+    if (!col.active) continue;
+    const dx = col.wx - nav.raftX;
+    const dz = col.wz - nav.raftZ;
+    const lim = maxRange + col.shoalRadius;
+    if (dx * dx + dz * dz <= lim * lim) {
+      out.push(col);
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolve debris vs. island boundary interaction:
+ * - Deflects around shoal margin along ocean current tangent
+ * - Strictly ejects any debris penetrating visual or solid land core (never passes through islands!)
+ * - Returns 'recycle' if debris remains stranded head-on on a beach past timeout
+ */
+export function resolveDebrisIslandCollision(
+  d: DebrisItem,
+  nav: NavigationState,
+  nearbyColliders: ReadonlyArray<IslandCollider>,
+  flowLocal: { fx: number; fz: number },
+  dt: number
+): 'ok' | 'recycle' {
+  if (nearbyColliders.length === 0) {
+    if (d.strandedTime) d.strandedTime = 0;
+    return 'ok';
+  }
+
+  const wpos = localToOceanWorld(d.x, d.z, nav.raftX, nav.raftZ, nav.raftHeading);
+  const cosH = Math.cos(nav.raftHeading);
+  const sinH = Math.sin(nav.raftHeading);
+  const flowWx = flowLocal.fx * cosH - flowLocal.fz * sinH;
+  const flowWz = flowLocal.fx * sinH + flowLocal.fz * cosH;
+
+  let touchedSolid = false;
+
+  for (let i = 0; i < nearbyColliders.length; i++) {
+    const col = nearbyColliders[i];
+    const dx = wpos.wx - col.wx;
+    const dz = wpos.wz - col.wz;
+    const dist = Math.hypot(dx, dz);
+    const outerBoundary = Math.max(col.coreRadius, col.visualRadius);
+    const solidLimit = outerBoundary + ISLAND_COLLISION_CONFIG.DEBRIS_RADIUS;
+    const deflectLimit = outerBoundary + ISLAND_COLLISION_CONFIG.DEBRIS_SHOAL_MARGIN;
+
+    if (dist >= deflectLimit) continue;
+
+    const nx = dist > 1e-4 ? dx / dist : 1;
+    const nz = dist > 1e-4 ? dz / dist : 0;
+
+    // Pick tangent direction aligned with current flow (deterministic tie-break by debris id)
+    let tx = -nz;
+    let tz = nx;
+    const dotFlow = tx * flowWx + tz * flowWz;
+    if (dotFlow < -0.05 || (Math.abs(dotFlow) <= 0.05 && d.id % 2 === 0)) {
+      tx = -tx;
+      tz = -tz;
+    }
+
+    if (dist < solidLimit) {
+      touchedSolid = true;
+      // Push strictly outside island visual & solid core
+      const outWx = col.wx + nx * (solidLimit + 0.08);
+      const outWz = col.wz + nz * (solidLimit + 0.08);
+      const loc = oceanWorldToLocal(outWx, outWz, nav.raftX, nav.raftZ, nav.raftHeading);
+      d.x = loc.lx;
+      d.z = loc.lz;
+
+      // Redirect velocity along shore tangent + gentle outward push
+      const outVxW = tx * ISLAND_COLLISION_CONFIG.DEBRIS_DEFLECT_SPEED + nx * 0.45;
+      const outVzW = tz * ISLAND_COLLISION_CONFIG.DEBRIS_DEFLECT_SPEED + nz * 0.45;
+      const cosNeg = Math.cos(-nav.raftHeading);
+      const sinNeg = Math.sin(-nav.raftHeading);
+      d.vx = outVxW * cosNeg - outVzW * sinNeg;
+      d.vz = outVxW * sinNeg + outVzW * cosNeg;
+
+      // If pinned head-on against windward shore, count strand time for clean recycling
+      const inwardFlow = -(flowWx * nx + flowWz * nz);
+      if (inwardFlow > 0.25) {
+        d.strandedTime = (d.strandedTime ?? 0) + dt;
+        if (d.strandedTime >= ISLAND_COLLISION_CONFIG.DEBRIS_STRAND_TIMEOUT) {
+          return 'recycle';
+        }
+      }
+    } else {
+      // Shoal deflection zone: smoothly steer around island contour
+      const proximity = 1 - (dist - solidLimit) / Math.max(0.1, deflectLimit - solidLimit);
+      const steerWx = (tx * ISLAND_COLLISION_CONFIG.DEBRIS_DEFLECT_SPEED + nx * 0.55) * proximity;
+      const steerWz = (tz * ISLAND_COLLISION_CONFIG.DEBRIS_DEFLECT_SPEED + nz * 0.55) * proximity;
+      const cosNeg = Math.cos(-nav.raftHeading);
+      const sinNeg = Math.sin(-nav.raftHeading);
+      const slx = steerWx * cosNeg - steerWz * sinNeg;
+      const slz = steerWx * sinNeg + steerWz * cosNeg;
+      d.vx += slx * dt * 3.2;
+      d.vz += slz * dt * 3.2;
+    }
+  }
+
+  if (!touchedSolid && d.strandedTime) {
+    d.strandedTime = Math.max(0, d.strandedTime - dt * 0.5);
+  }
+
+  return 'ok';
+}

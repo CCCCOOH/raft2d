@@ -1,0 +1,489 @@
+import { oceanWorldToLocal } from '../constants.js';
+import { ENEMIES } from '../data/index.js';
+import { DIFFICULTY_CONFIGS, getPlayerArmorReduction } from '../gameConfig.js';
+import type {
+  AnimalEntity,
+  DifficultyId,
+  EnemyEntity,
+  IslandEntity,
+  NavigationState,
+  PlayerState,
+  ProjectileEntity,
+} from '../types.js';
+
+export function computeMetalDetectorSignal(
+  p: PlayerState,
+  islands: IslandEntity[],
+  nav: NavigationState
+): number {
+  const held = p.inventory[p.selectedHotbar];
+  if (!held || held.itemId !== 'metalDetector') return 0;
+
+  let bestDist = Infinity;
+  for (const isl of islands) {
+    const { lx, lz } = oceanWorldToLocal(isl.wx, isl.wz, nav.raftX, nav.raftZ, nav.raftHeading);
+    for (const node of isl.nodes) {
+      if (node.harvested || node.kind !== 'treasure') continue;
+      const d = Math.hypot(lx + node.localX - p.x, lz + node.localZ - p.z);
+      if (d < bestDist) bestDist = d;
+    }
+  }
+  if (bestDist > 26) return 0;
+  if (bestDist > 14) return 0.3; // green slow beep
+  if (bestDist > 6) return 0.65; // yellow medium beep
+  return 1.0; // red rapid beep!
+}
+
+export function stepProjectiles(
+  projectiles: ProjectileEntity[],
+  enemies: EnemyEntity[],
+  animals: AnimalEntity[],
+  players: Map<string, PlayerState>,
+  difficulty: DifficultyId,
+  dt: number
+): Array<{ kind: 'enemyHit' | 'enemyKill' | 'animalCapture' | 'playerHurt' | 'fireworkBurst'; x: number; z: number; enemy?: EnemyEntity; text?: string }> {
+  const diff = DIFFICULTY_CONFIGS[difficulty];
+  const out: Array<{ kind: 'enemyHit' | 'enemyKill' | 'animalCapture' | 'playerHurt' | 'fireworkBurst'; x: number; z: number; enemy?: EnemyEntity; text?: string }> = [];
+
+  for (let i = projectiles.length - 1; i >= 0; i--) {
+    const proj = projectiles[i];
+    proj.ttl -= dt;
+    proj.x += proj.vx * dt;
+    proj.y += proj.vy * dt;
+    proj.z += proj.vz * dt;
+    proj.vy -= 9.5 * dt;
+
+    if (proj.kind === 'firework' && proj.ttl <= 0.05) {
+      out.push({ kind: 'fireworkBurst', x: proj.x, z: proj.z, text: '✦ 烟花!' });
+      projectiles.splice(i, 1);
+      continue;
+    }
+
+    if (proj.kind === 'netCanister') {
+      const hitAnimal = animals.find(
+        (a) => a.onRaft === false && !a.captured && Math.hypot(a.x - proj.x, a.z - proj.z) < 1.5
+      );
+      if (hitAnimal) {
+        hitAnimal.captured = true;
+        out.push({ kind: 'animalCapture', x: hitAnimal.x, z: hitAnimal.z, text: `网住${hitAnimal.name}!` });
+        projectiles.splice(i, 1);
+        continue;
+      }
+    }
+
+    if (proj.kind === 'rock') {
+      // Enemy screecher rock hits player
+      for (const p of players.values()) {
+        if (p.downed) continue;
+        if (Math.hypot(p.x - proj.x, p.z - proj.z) < 1.2 && proj.y < 1.5) {
+          const dmg = proj.damage * diff.enemyDamageMult * (1 - getPlayerArmorReduction(p.equipment));
+          p.hp = Math.max(0, p.hp - dmg);
+          p.hitFlash = 0.25;
+          out.push({ kind: 'playerHurt', x: p.x, z: p.z });
+          projectiles.splice(i, 1);
+          break;
+        }
+      }
+      if (proj.ttl <= 0 || proj.y < -0.5) projectiles.splice(i, 1);
+      continue;
+    }
+
+    // Player arrows hit enemies
+    if (proj.kind.startsWith('arrow')) {
+      let hit = false;
+      for (const e of enemies) {
+        if (e.phase === 'dead') continue;
+        if (Math.hypot(e.x - proj.x, e.z - proj.z) < (e.isBoss ? 2.2 : 1.3)) {
+          const dealt =
+            e.kind === 'rhinoShark' && !e.armorBroken
+              ? Math.max(1, Math.round(proj.damage * 0.4))
+              : proj.damage;
+          e.hp -= dealt;
+          e.hitFlash = 0.2;
+          if (e.hp <= 0) {
+            e.hp = 0;
+            e.phase = 'dead';
+            out.push({ kind: 'enemyKill', x: e.x, z: e.z, enemy: e });
+          } else {
+            out.push({ kind: 'enemyHit', x: e.x, z: e.z, enemy: e });
+          }
+          projectiles.splice(i, 1);
+          hit = true;
+          break;
+        }
+      }
+      if (hit) continue;
+    }
+
+    if (proj.ttl <= 0 || proj.y < -1.2) {
+      projectiles.splice(i, 1);
+    }
+  }
+  return out;
+}
+
+export interface EnemyStepContext {
+  projectiles?: ProjectileEntity[];
+  nextProjId?: () => number;
+  islands?: IslandEntity[];
+  nav?: NavigationState;
+}
+
+export interface EnemyStepEvent {
+  kind: 'pufferExplode' | 'rockDrop' | 'pillarSmash' | 'playerHurt';
+  x: number;
+  z: number;
+  text?: string;
+}
+
+export function stepEnemies(
+  enemies: EnemyEntity[],
+  players: Map<string, PlayerState>,
+  difficulty: DifficultyId,
+  dt: number,
+  ctx?: EnemyStepContext
+): EnemyStepEvent[] {
+  const diff = DIFFICULTY_CONFIGS[difficulty];
+  const events: EnemyStepEvent[] = [];
+
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const e = enemies[i];
+    if (e.hitFlash > 0) e.hitFlash = Math.max(0, e.hitFlash - dt);
+    if (e.phase === 'dead') {
+      e.timer += dt;
+      if (e.timer > 1.2) enemies.splice(i, 1);
+      continue;
+    }
+    // Seagulls are driven by crop/scarecrow AI in simulation.ts
+    if (e.kind === 'seagull') continue;
+
+    // Distracted / Stunned state (Mama Bear eating berries, Boar missed-charge stun, Rhino Shark pillar stun)
+    if (e.phase === 'distracted') {
+      e.timer -= dt;
+      if (e.timer <= 0) {
+        e.phase = 'patrol';
+        e.timer = 0.5;
+      }
+      continue;
+    }
+
+    if (!diff.hostileEnemies) {
+      e.phase = 'patrol';
+      continue;
+    }
+
+    const def = ENEMIES[e.kind];
+    let nearest: PlayerState | null = null;
+    let bestD = Infinity;
+    for (const p of players.values()) {
+      if (p.downed) continue;
+      if (e.submerged && !p.inWater) continue;
+      const d = Math.hypot(p.x - e.x, p.z - e.z);
+      if (d < bestD) {
+        bestD = d;
+        nearest = p;
+      }
+    }
+
+    // 1. Pufferfish: inflates on approach and self-destructs with AoE poison cloud
+    if (e.kind === 'puffer') {
+      if (e.phase === 'windup') {
+        e.timer -= dt;
+        if (e.timer <= 0) {
+          // Detonate!
+          for (const p of players.values()) {
+            if (p.downed) continue;
+            if (Math.hypot(p.x - e.x, p.z - e.z) <= 3.5) {
+              const dmg = def.damage * diff.enemyDamageMult * (1 - getPlayerArmorReduction(p.equipment));
+              p.hp = Math.max(0, p.hp - dmg);
+              p.hitFlash = 0.35;
+              events.push({ kind: 'playerHurt', x: p.x, z: p.z, text: `河豚毒爆 -${Math.round(dmg)}` });
+            }
+          }
+          e.hp = 0;
+          e.phase = 'dead';
+          e.timer = 0;
+          events.push({ kind: 'pufferExplode', x: e.x, z: e.z, text: '河豚自爆毒雾!' });
+        }
+        continue;
+      }
+      if (nearest && bestD <= def.aggroRange) {
+        const dx = nearest.x - e.x;
+        const dz = nearest.z - e.z;
+        const len = Math.hypot(dx, dz) || 1;
+        e.facingX = dx >= 0 ? 1 : -1;
+        if (bestD <= 3.0) {
+          e.phase = 'windup';
+          e.timer = 1.4;
+        } else {
+          e.phase = 'chase';
+          e.x += (dx / len) * def.speed * dt;
+          e.z += (dz / len) * def.speed * dt;
+        }
+      } else {
+        e.phase = 'patrol';
+      }
+      continue;
+    }
+
+    // 2. Screecher: circles overhead & drops boulders with ground warning target
+    if (e.kind === 'screecher') {
+      if (nearest && bestD <= def.aggroRange) {
+        const dx = nearest.x - e.x;
+        const dz = nearest.z - e.z;
+        const len = Math.hypot(dx, dz) || 1;
+        e.facingX = dx >= 0 ? 1 : -1;
+
+        if (e.phase === 'windup') {
+          e.timer -= dt;
+          if (e.timer <= 0) {
+            const tx = e.targetX ?? nearest.x;
+            const tz = e.targetZ ?? nearest.z;
+            if (ctx?.projectiles && ctx.nextProjId) {
+              ctx.projectiles.push({
+                id: ctx.nextProjId(),
+                kind: 'rock',
+                ownerId: `enemy_${e.id}`,
+                x: e.x,
+                y: 4.5,
+                z: e.z,
+                vx: (tx - e.x) * 1.15,
+                vy: 1.5,
+                vz: (tz - e.z) * 1.15,
+                damage: def.damage,
+                ttl: 2.2,
+              });
+            }
+            events.push({ kind: 'rockDrop', x: tx, z: tz, text: '巨鸟投石!' });
+            e.phase = 'chase';
+            e.timer = def.attackCooldown;
+          }
+          continue;
+        }
+
+        // Orbit player at ~7m distance
+        const desiredDist = 7.2;
+        const radial = (bestD - desiredDist) * 0.45;
+        const perpX = -dz / len;
+        const perpZ = dx / len;
+        e.x += ((dx / len) * radial + perpX * def.speed * 0.8) * dt;
+        e.z += ((dz / len) * radial + perpZ * def.speed * 0.8) * dt;
+        e.phase = 'chase';
+        e.timer -= dt;
+        if (e.timer <= 0 && bestD <= def.attackRange) {
+          e.phase = 'windup';
+          e.targetX = nearest.x;
+          e.targetZ = nearest.z;
+          e.timer = 0.85;
+        }
+      } else {
+        e.phase = 'patrol';
+      }
+      continue;
+    }
+
+    // 3. Warthog / Mudhog: straight-line windup charge + miss stun
+    if (e.kind === 'warthog' || e.kind === 'mudhog') {
+      if (e.phase === 'windup') {
+        e.timer -= dt;
+        if (e.timer <= 0) {
+          e.phase = 'attack';
+          e.timer = 0.65;
+        }
+        continue;
+      }
+      if (e.phase === 'attack') {
+        e.x += (e.chargeVx ?? 0) * dt;
+        e.z += (e.chargeVz ?? 0) * dt;
+        e.timer -= dt;
+        let hitPlayer = false;
+        for (const p of players.values()) {
+          if (p.downed) continue;
+          if (Math.hypot(p.x - e.x, p.z - e.z) <= def.attackRange) {
+            const dmg = def.damage * diff.enemyDamageMult * (1 - getPlayerArmorReduction(p.equipment));
+            p.hp = Math.max(0, p.hp - dmg);
+            p.hitFlash = 0.3;
+            events.push({ kind: 'playerHurt', x: p.x, z: p.z, text: `冲锋撞击 -${Math.round(dmg)}` });
+            hitPlayer = true;
+            break;
+          }
+        }
+        if (hitPlayer || e.timer <= 0) {
+          // Brief stun recovery after charge
+          e.phase = 'distracted';
+          e.timer = hitPlayer ? 0.9 : 1.35;
+        }
+        continue;
+      }
+      if (nearest && bestD <= def.aggroRange) {
+        const dx = nearest.x - e.x;
+        const dz = nearest.z - e.z;
+        const len = Math.hypot(dx, dz) || 1;
+        e.facingX = dx >= 0 ? 1 : -1;
+        if (bestD <= 7.5) {
+          e.phase = 'windup';
+          e.timer = 0.7;
+          e.chargeVx = (dx / len) * def.speed * 2.15;
+          e.chargeVz = (dz / len) * def.speed * 2.15;
+          e.targetX = nearest.x;
+          e.targetZ = nearest.z;
+        } else {
+          e.phase = 'chase';
+          e.x += (dx / len) * def.speed * dt;
+          e.z += (dz / len) * def.speed * dt;
+        }
+      } else {
+        e.phase = 'patrol';
+      }
+      continue;
+    }
+
+    // 4. Rhino Shark Boss (Varuna Point): charges into concrete pillarTarget to smash armor!
+    if (e.kind === 'rhinoShark') {
+      if (e.phase === 'windup') {
+        e.timer -= dt;
+        if (e.timer <= 0) {
+          e.phase = 'attack';
+          e.timer = 1.15;
+        }
+        continue;
+      }
+      if (e.phase === 'attack') {
+        e.x += (e.chargeVx ?? 0) * dt;
+        e.z += (e.chargeVz ?? 0) * dt;
+        e.timer -= dt;
+
+        // Check collision with intact pillarTarget nodes on Varuna Point!
+        let smashedPillar = false;
+        if (ctx?.islands && ctx.nav) {
+          const isl = ctx.islands.find((it) => it.id === e.islandId || it.storyId === 'varunaPoint');
+          if (isl) {
+            const { lx, lz } = oceanWorldToLocal(isl.wx, isl.wz, ctx.nav.raftX, ctx.nav.raftZ, ctx.nav.raftHeading);
+            for (const node of isl.nodes) {
+              if (node.harvested || node.kind !== 'pillarTarget') continue;
+              const px = lx + node.localX;
+              const pz = lz + node.localZ;
+              if (Math.hypot(e.x - px, e.z - pz) <= 2.9) {
+                node.hp = 0;
+                node.harvested = true;
+                e.armorBroken = true;
+                e.hp = Math.max(0, e.hp - 35);
+                e.hitFlash = 0.45;
+                if (e.hp <= 0) {
+                  e.phase = 'dead';
+                  e.timer = 0;
+                } else {
+                  e.phase = 'distracted';
+                  e.timer = 4.2;
+                }
+                events.push({ kind: 'pillarSmash', x: px, z: pz, text: '★ 撞碎混凝土柱！犀牛鲨破防 -35' });
+                smashedPillar = true;
+                break;
+              }
+            }
+          }
+        }
+        if (smashedPillar) continue;
+
+        for (const p of players.values()) {
+          if (p.downed || !p.inWater) continue;
+          if (Math.hypot(p.x - e.x, p.z - e.z) <= def.attackRange) {
+            const dmg = def.damage * diff.enemyDamageMult * (1 - getPlayerArmorReduction(p.equipment));
+            p.hp = Math.max(0, p.hp - dmg);
+            p.hitFlash = 0.35;
+            events.push({ kind: 'playerHurt', x: p.x, z: p.z, text: `犀牛鲨冲撞 -${Math.round(dmg)}` });
+            e.phase = 'chase';
+            e.timer = def.attackCooldown;
+            break;
+          }
+        }
+        if (e.timer <= 0 && e.phase === 'attack') {
+          e.phase = 'chase';
+          e.timer = 1.6;
+        }
+        continue;
+      }
+
+      if (nearest && bestD <= def.aggroRange) {
+        const dx = nearest.x - e.x;
+        const dz = nearest.z - e.z;
+        const len = Math.hypot(dx, dz) || 1;
+        e.facingX = dx >= 0 ? 1 : -1;
+        e.timer -= dt;
+        if (e.timer <= 0 && bestD <= 14) {
+          e.phase = 'windup';
+          e.timer = 0.85;
+          e.chargeVx = (dx / len) * def.speed * 1.95;
+          e.chargeVz = (dz / len) * def.speed * 1.95;
+          e.targetX = nearest.x;
+          e.targetZ = nearest.z;
+        } else {
+          e.phase = 'chase';
+          if (bestD > def.attackRange) {
+            e.x += (dx / len) * def.speed * 0.75 * dt;
+            e.z += (dz / len) * def.speed * 0.75 * dt;
+          }
+        }
+      } else {
+        e.phase = 'patrol';
+      }
+      continue;
+    }
+
+    // 5. Olof Boss (ranged thrower) & standard melee enemies (bear, mamaBear, anglerfish, lurker, butlerBot, polarBear, hyena, alphaHyena)
+    if (nearest && bestD <= def.aggroRange) {
+      e.phase = 'chase';
+      const dx = nearest.x - e.x;
+      const dz = nearest.z - e.z;
+      const len = Math.hypot(dx, dz) || 1;
+      e.facingX = dx >= 0 ? 1 : -1;
+
+      if (e.kind === 'olof') {
+        if (bestD < 4.5) {
+          e.x -= (dx / len) * def.speed * 0.65 * dt;
+          e.z -= (dz / len) * def.speed * 0.65 * dt;
+        } else if (bestD > def.attackRange) {
+          e.x += (dx / len) * def.speed * dt;
+          e.z += (dz / len) * def.speed * dt;
+        }
+        e.timer -= dt;
+        if (e.timer <= 0 && bestD <= def.attackRange && ctx?.projectiles && ctx.nextProjId) {
+          e.timer = def.attackCooldown;
+          ctx.projectiles.push({
+            id: ctx.nextProjId(),
+            kind: 'rock',
+            ownerId: `enemy_${e.id}`,
+            x: e.x,
+            y: 1.6,
+            z: e.z,
+            vx: (dx / len) * 11.5,
+            vy: 3.0,
+            vz: (dz / len) * 11.5,
+            damage: def.damage,
+            ttl: 2.0,
+          });
+          events.push({ kind: 'rockDrop', x: nearest.x, z: nearest.z, text: '奥洛夫投掷炸弹!' });
+        }
+        continue;
+      }
+
+      if (bestD > def.attackRange) {
+        e.x += (dx / len) * def.speed * dt;
+        e.z += (dz / len) * def.speed * dt;
+      } else {
+        e.timer -= dt;
+        if (e.timer <= 0) {
+          e.timer = def.attackCooldown;
+          const armor = getPlayerArmorReduction(nearest.equipment);
+          const dmg = def.damage * diff.enemyDamageMult * (1 - armor);
+          nearest.hp = Math.max(0, nearest.hp - dmg);
+          nearest.hitFlash = 0.25;
+          events.push({ kind: 'playerHurt', x: nearest.x, z: nearest.z });
+        }
+      }
+    } else {
+      e.phase = 'patrol';
+    }
+  }
+  return events;
+}

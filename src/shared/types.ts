@@ -1,3 +1,11 @@
+export type DifficultyId = 'creative' | 'peaceful' | 'easy' | 'normal' | 'hard';
+
+export type WeatherKind = 'clear' | 'windy' | 'rain' | 'fog';
+
+export type DayPhase = 'dawn' | 'day' | 'dusk' | 'night';
+
+export type FloorLevel = 0 | 1; // 0 = 1F main deck, 1 = 2F elevated deck
+
 export type ResourceKind =
   | 'wood'
   | 'plastic'
@@ -5,16 +13,29 @@ export type ResourceKind =
   | 'barrel'
   | 'crate'
   | 'rawFish'
-  | 'sharkMeat';
+  | 'sharkMeat'
+  | 'scrap'
+  | 'stone'
+  | 'sand'
+  | 'clay'
+  | 'metalOre'
+  | 'copperOre'
+  | 'seaweed'
+  | 'pearl'
+  | 'egg'
+  | 'feather'
+  | 'titaniumOre'
+  | 'explosiveGoo';
 
-/** All physical items that can exist inside hotbar/backpack/chest slots. */
+export type EquipSlot = 'head' | 'body' | 'legs' | 'back' | 'feet' | 'accessory';
+
 export type ItemId =
   // T0 Materials
   | 'wood'
   | 'plastic'
   | 'leaf'
   | 'rope'
-  // T1 Materials
+  // T1/T2 Materials
   | 'scrap'
   | 'nail'
   | 'stone'
@@ -23,20 +44,194 @@ export type ItemId =
   | 'brick'
   | 'metalOre'
   | 'copperOre'
+  | 'titaniumOre'
   | 'metalIngot'
   | 'copperIngot'
+  | 'titaniumIngot'
   | 'glass'
   | 'circuit'
-  // Food
+  | 'bolt'
+  | 'hinge'
+  | 'seaweed'
+  | 'vineGoo'
+  | 'explosiveGoo'
+  | 'explosivePowder'
+  | 'wool'
+  | 'feather'
+  | 'leather'
+  | 'pearl'
+  | 'trashCube'
+  | 'tradeCoin'
+  | 'vendingToken'
+  | 'biofuel'
+  | 'honeycomb'
+  | 'honeyJar'
+  | 'dirt'
+  | 'ductTape'
+  | 'mechanicalPart'
+  // Paints & Flowers
+  | 'flowerRed'
+  | 'flowerYellow'
+  | 'flowerBlue'
+  | 'flowerWhite'
+  | 'flowerBlack'
+  | 'paintRed'
+  | 'paintYellow'
+  | 'paintBlue'
+  | 'paintWhite'
+  | 'paintBlack'
+  | 'paintGreen'
+  | 'paintGold'
+  // Seeds
+  | 'seedPotato'
+  | 'seedBeet'
+  | 'seedWatermelon'
+  | 'seedPineapple'
+  | 'seedStrawberry'
+  | 'seedBanana'
+  | 'seedPalm'
+  | 'seedMango'
+  | 'seedPine'
+  | 'seedFlowerRed'
+  | 'seedFlowerYellow'
+  | 'seedFlowerBlue'
+  | 'seedFlowerWhite'
+  | 'seedFlowerBlack'
+  // Produce & Ingredients
+  | 'potato'
+  | 'beet'
+  | 'watermelon'
+  | 'pineapple'
+  | 'strawberry'
+  | 'banana'
+  | 'coconut'
+  | 'mango'
+  | 'redBerry'
+  | 'mushroom'
+  | 'turmeric'
+  | 'chili'
+  | 'egg'
+  | 'milk'
   | 'rawMeat'
   | 'cookedMeat'
-  // Tools & Weapons (non-stackable, durability)
+  | 'rawFish'
+  | 'cookedFish'
+  | 'rawDrumstick'
+  | 'cookedDrumstick'
+  | 'rawPomfret'
+  | 'rawTilapia'
+  | 'rawMackerel'
+  | 'rawSalmon'
+  | 'rawCatfish'
+  | 'rawPuffer'
+  | 'rareFishT1'
+  | 'rareFishT2'
+  | 'rareFishT3'
+  | 'sharkHead'
+  | 'boarHead'
+  | 'pufferHead'
+  | 'bearHead'
+  | 'hyenaHead'
+  // Cooked Dishes & Drinks (Bonus golden saturation!)
+  | 'clayBowl'
+  | 'vegetableSoup'
+  | 'sharkDinner'
+  | 'salmonSalad'
+  | 'coconutChicken'
+  | 'headBroth'
+  | 'simpleSmoothie'
+  | 'coconutBeat'
+  | 'strawberrySmoothie'
+  | 'redBerryDrink'
+  | 'mangoSmoothie'
+  // Containers (Water cycle)
+  | 'cupEmpty'
+  | 'cupSalt'
+  | 'cupFresh'
+  | 'bottleEmpty'
+  | 'bottleSalt'
+  | 'bottleFresh'
+  | 'canteenEmpty'
+  | 'canteenSalt'
+  | 'canteenFresh'
+  | 'bucketEmpty'
+  | 'bucketMilk'
+  // Fishing & Bait & Utility
+  | 'fishingRodWood'
+  | 'fishingRodMetal'
+  | 'baitBasic'
+  | 'baitAdvanced'
+  | 'baitRareT1'
+  | 'baitRareT2'
+  | 'baitRareT3'
+  | 'sharkBait'
+  | 'nameTag'
+  | 'paintBrush'
+  | 'firework'
+  | 'healingSalve'
+  | 'goodSalve'
+  | 'simpleBomb'
+  | 'keycard'
+  | 'boltCutter'
+  | 'ziplineTool'
+  | 'torch'
+  | 'netCanister'
+  // Tools & Weapons
   | 'hookPlastic'
   | 'hookScrap'
+  | 'hookTitanium'
+  | 'axeStone'
+  | 'axeMetal'
+  | 'axeTitanium'
   | 'spearWood'
-  | 'spearMetal';
+  | 'spearMetal'
+  | 'spearTitanium'
+  | 'machete'
+  | 'paddle'
+  | 'bowWood'
+  | 'bowTitanium'
+  | 'arrowStone'
+  | 'arrowMetal'
+  | 'arrowTitanium'
+  | 'shovel'
+  | 'shears'
+  | 'sweepNet'
+  | 'netLauncher'
+  | 'metalDetector'
+  // Power
+  | 'batterySimple'
+  | 'batteryAdv'
+  // Equipment & Armor
+  | 'hatCaptain'
+  | 'headlamp'
+  | 'headlampAdv'
+  | 'helmetLeather'
+  | 'chestLeather'
+  | 'greavesLeather'
+  | 'backpackSmall'
+  | 'backpackLarge'
+  | 'flippers'
+  | 'oxygenBottle'
+  // Story Collectibles & Blueprints
+  | 'recipeCard'
+  | 'antennaBlueprint'
+  | 'treasureSafe';
 
-export type ItemCategory = 'material' | 'food' | 'tool' | 'weapon';
+export type ItemCategory =
+  | 'material'
+  | 'food'
+  | 'dish'
+  | 'drink'
+  | 'container'
+  | 'tool'
+  | 'weapon'
+  | 'ammo'
+  | 'armor'
+  | 'seed'
+  | 'paint'
+  | 'power'
+  | 'bait'
+  | 'story';
 
 export type ResourceCost = Partial<Record<ItemId, number>>;
 
@@ -45,16 +240,21 @@ export interface ItemSlot {
   qty: number;
   durability?: number;
   maxDurability?: number;
+  charge?: number; // 0..100 for batteries / headlamps / metal detector / sprinklers
+  meta?: string; // e.g. recipe card id or painted label
 }
 
 export type ContainerSlot = ItemSlot | null;
 
 export interface ContainerRef {
-  kind: 'player' | 'chest';
+  kind: 'player' | 'chest' | 'equip';
   tileKey?: string;
 }
 
+export type TileShape = 'square' | 'triangle' | 'elevated';
+
 export type StationKind =
+  // Original core
   | 'grill'
   | 'purifier'
   | 'researchTable'
@@ -62,13 +262,73 @@ export type StationKind =
   | 'smelter'
   | 'storageSmall'
   | 'grillAdv'
-  | 'purifierAdv';
+  | 'purifierAdv'
+  // Navigation & Power Drive
+  | 'streamer'
+  | 'sail'
+  | 'anchorThrow'
+  | 'anchorStationary'
+  | 'anchorAdv'
+  | 'steeringWheel'
+  | 'engine'
+  | 'engineControls'
+  // Building & 2F
+  | 'wallWood'
+  | 'wallWindow'
+  | 'wallDoor'
+  | 'pillar'
+  | 'stairs'
+  | 'ziplinePost'
+  | 'fence'
+  // Storage, Lighting, Living & Paint
+  | 'storageMedium'
+  | 'locker'
+  | 'sign'
+  | 'lantern'
+  | 'fireplace'
+  | 'bedSimple'
+  | 'hammock'
+  | 'netAdv'
+  | 'paintMill'
+  // Pipes & Tanks
+  | 'fuelPipe'
+  | 'biofuelTank'
+  | 'waterPipe'
+  | 'waterTank'
+  // Farming, Cooking & Beekeeping
+  | 'plotSmall'
+  | 'plotMedium'
+  | 'plotLarge'
+  | 'plotTree'
+  | 'plotGrass'
+  | 'scarecrow'
+  | 'birdNest'
+  | 'beehive'
+  | 'cookingPot'
+  | 'juicer'
+  | 'biofuelRefiner'
+  | 'biofuelRefinerAdv'
+  // Livestock, Power & Economy
+  | 'sprinkler'
+  | 'batteryCharger'
+  | 'windTurbine'
+  | 'recycler'
+  | 'electricPurifier'
+  | 'electricSmelter'
+  | 'electricGrill'
+  // Story Navigation
+  | 'receiver'
+  | 'antenna';
 
 export type StationState = 'idle' | 'working' | 'ready';
 
 export type BuildMode =
   | 'none'
   | 'tile'
+  | 'triangleTile'
+  | 'armor'
+  | 'elevatedTile'
+  | 'paint'
   | 'demolish'
   | StationKind;
 
@@ -77,22 +337,38 @@ export type ResearchMaterial =
   | 'scrap'
   | 'nail'
   | 'stone'
+  | 'sand'
+  | 'clay'
   | 'brick'
   | 'metalIngot'
+  | 'copperIngot'
   | 'glass'
-  | 'copperIngot';
+  | 'vineGoo'
+  | 'explosivePowder'
+  | 'wool'
+  | 'leather'
+  | 'bolt'
+  | 'hinge'
+  | 'circuit'
+  | 'biofuel'
+  | 'titaniumIngot'
+  | 'trashCube';
 
-export type SmelterRecipeId = 'metalIngot' | 'copperIngot' | 'glass';
+export type SmelterRecipeId = 'metalIngot' | 'copperIngot' | 'glass' | 'vineGoo' | 'explosivePowder' | 'titaniumIngot';
 
-export type CraftRecipeId =
-  | 'rope'
-  | 'nail'
-  | 'brick'
-  | 'hookPlastic'
-  | 'hookScrap'
-  | 'spearWood'
-  | 'spearMetal'
-  | 'circuit';
+export type CookingRecipeId =
+  | 'vegetableSoup'
+  | 'sharkDinner'
+  | 'salmonSalad'
+  | 'coconutChicken'
+  | 'headBroth'
+  | 'simpleSmoothie'
+  | 'coconutBeat'
+  | 'strawberrySmoothie'
+  | 'redBerryDrink'
+  | 'mangoSmoothie';
+
+export type CraftRecipeId = string;
 
 export type BlueprintId =
   | 'net'
@@ -100,44 +376,142 @@ export type BlueprintId =
   | 'grillAdv'
   | 'purifierAdv'
   | 'hookScrap'
+  | 'hookTitanium'
   | 'spearMetal'
-  | 'circuit';
+  | 'spearTitanium'
+  | 'axeMetal'
+  | 'axeTitanium'
+  | 'bowTitanium'
+  | 'arrowMetal'
+  | 'arrowTitanium'
+  | 'circuit'
+  | 'anchorThrow'
+  | 'anchorStationary'
+  | 'anchorAdv'
+  | 'engine'
+  | 'steeringWheel'
+  | 'engineControls'
+  | 'machete'
+  | 'biofuelRefiner'
+  | 'biofuelRefinerAdv'
+  | 'fuelPipe'
+  | 'biofuelTank'
+  | 'waterPipe'
+  | 'waterTank'
+  | 'plotLarge'
+  | 'recycler'
+  | 'headlamp'
+  | 'headlampAdv'
+  | 'batteryCharger'
+  | 'windTurbine'
+  | 'metalDetector'
+  | 'ziplineTool'
+  | 'firework'
+  | 'electricPurifier'
+  | 'electricSmelter'
+  | 'electricGrill'
+  | 'batteryAdv'
+  | 'backpackLarge'
+  | 'armorSet'
+  | 'netLauncher'
+  | 'sprinkler'
+  | 'receiver'
+  | 'antenna';
+
+export type StoryIslandId =
+  | 'radioTower'
+  | 'vasagatan'
+  | 'balboa'
+  | 'caravanTown'
+  | 'tangaroa'
+  | 'varunaPoint'
+  | 'temperance'
+  | 'utopia';
+
+export type BiomeId = 'ocean' | 'tropicalSmall' | 'tropicalLarge' | 'evergreen' | 'arctic' | 'story';
+
+export type EnemyKind =
+  | 'shark'
+  | 'puffer'
+  | 'anglerfish'
+  | 'rhinoShark'
+  | 'seagull'
+  | 'screecher'
+  | 'warthog'
+  | 'mudhog'
+  | 'lurker'
+  | 'bear'
+  | 'mamaBear'
+  | 'butlerBot'
+  | 'polarBear'
+  | 'hyena'
+  | 'alphaHyena'
+  | 'olof';
+
+export type LivestockKind = 'llama' | 'goat' | 'clucker';
 
 export type SharkPhase =
-  | 'circling'
-  | 'approaching'
-  | 'windup'
-  | 'biting'
-  | 'recoil'
+  | 'patrol'
+  | 'approach'
+  | 'telegraph'
+  | 'bite'
+  | 'retreat'
+  | 'cooldown'
+  | 'bait'
   | 'dead';
 
 export type HookPhase = 'idle' | 'charging' | 'flying' | 'reeling';
 
-export type GamePhase = 'lobby' | 'playing' | 'gameover';
+export type GamePhase = 'lobby' | 'playing' | 'gameover' | 'victory';
+
+export interface CropState {
+  seedId: ItemId;
+  cropId: ItemId;
+  growth: number; // 0..1
+  water: number; // 0..1
+  isTree: boolean;
+  isFlower: boolean;
+  peckedByGull: boolean;
+}
 
 export interface TileState {
   gx: number;
   gz: number;
+  floor: FloorLevel; // 0 = 1F, 1 = 2F elevated
+  shape: TileShape;
+  armored: boolean; // Foundation armor makes outer tile immune to shark
+  paintColor: string | null;
+  wallPaintColor: string | null;
   hp: number;
   maxHp: number;
   seed: number;
   hitFlash: number;
-  shakeTimer: number; // jitter on shark windup / bite
+  shakeTimer: number;
   station: StationKind | null;
   stationState: StationState;
   stationProgress: number; // 0..1
   stationTimer: number;
-  stationCount: number; // net stored count, grillAdv batch count
-  stationRecipe: SmelterRecipeId | null;
-  stationLoot: ResourceKind[]; // net captured raw items
-  stationFuelType: 'wood' | 'leaf' | null;
-  chestSlots: ContainerSlot[]; // non-empty for storageSmall
+  stationCount: number;
+  stationRecipe: SmelterRecipeId | CookingRecipeId | null;
+  stationLoot: ResourceKind[];
+  stationFuelType: 'wood' | 'leaf' | 'biofuel' | null;
+  stationRotation: number; // radians (sail, wall, door, zipline, engine)
+  stationToggle: boolean; // anchor dropped / engine on / door open / sprinkler on
+  stationReverse: boolean; // engine reverse
+  stationBattery: number; // 0..100
+  stationWater: number; // 0..100 (for water tank, purifier, sprinkler)
+  stationFuel: number; // 0..100 (for engine, biofuel tank, refiner)
+  stationLabel: string; // sign text
+  stationLinkKey: string | null; // zipline pair target key
+  crop: CropState | null;
+  chestSlots: ContainerSlot[];
+  cookInputs: ItemId[];
 }
 
 export interface DebrisItem {
   id: number;
   kind: ResourceKind;
-  x: number;
+  x: number; // raft-local coordinates for smooth sync
   z: number;
   vx: number;
   vz: number;
@@ -146,6 +520,7 @@ export interface DebrisItem {
   scale: number;
   hookedBy: string | null;
   spawnBounce: number;
+  strandedTime?: number;
 }
 
 export interface HookState {
@@ -158,9 +533,28 @@ export interface HookState {
   startZ: number;
   targetX: number;
   targetZ: number;
-  flightT: number; // 0..1
+  flightT: number;
   flightDuration: number;
   snaggedIds: number[];
+}
+
+export interface FishingState {
+  active: boolean;
+  phase: 'cast' | 'waiting' | 'bite' | 'none';
+  bobberX: number;
+  bobberZ: number;
+  timer: number;
+  biteWindow: number;
+  baitId: ItemId | null;
+}
+
+export interface PlayerEquipment {
+  head: ContainerSlot;
+  body: ContainerSlot;
+  legs: ContainerSlot;
+  back: ContainerSlot;
+  feet: ContainerSlot;
+  accessory: ContainerSlot;
 }
 
 export interface PlayerState {
@@ -168,34 +562,54 @@ export interface PlayerState {
   name: string;
   charIndex: number;
   connected: boolean;
-  x: number;
-  z: number;
+  x: number; // raft-local X
+  z: number; // raft-local Z
+  floor: FloorLevel;
   vx: number;
   vz: number;
   aimAngle: number;
   facingX: number; // -1 or 1
   inWater: boolean;
+  diving: boolean;
+  oxygen: number; // 0..100
+  maxOxygen: number;
   hp: number;
+  maxHp: number;
   hunger: number;
+  bonusHunger: number; // golden saturation bar!
   thirst: number;
+  bonusThirst: number; // golden hydration bar!
   downed: boolean;
-  reviveProgress: number; // 0..1
-  inventory: ContainerSlot[]; // 0..9 hotbar (10 slots), 10..29 backpack (20 slots)
-  selectedHotbar: number; // 0..9
+  carryingPlayerId: string | null;
+  carryingAnimalId: number | null;
+  sleeping: boolean;
+  reviveProgress: number;
+  inventory: ContainerSlot[]; // 0..9 hotbar, 10..29 base backpack, 30..44 expanded backpack slots
+  equipment: PlayerEquipment;
+  selectedHotbar: number;
   buildMode: BuildMode;
+  selectedPaint: ItemId | null;
   openChestKey: string | null;
+  openPanel: 'none' | 'receiver' | 'cooking' | 'trading' | 'sign' | 'engine' | 'notebook';
+  openStationKey: string | null;
   hitFlash: number;
-  spearSwing: number; // >0 while jabbing
+  spearSwing: number;
   spearCooldown: number;
   caughtCount: number;
   sharkHits: number;
   hook: HookState;
+  fishing: FishingState;
   walkPhase: number;
   eatFlash: number;
   drinkFlash: number;
+  detectorSignal: number; // 0..1 (0 none, 0.3 green, 0.65 yellow, 1 red)
+  detectorBeepTimer: number;
+  ziplineRide: { fromKey: string; toKey: string; t: number } | null;
+  lastProcessedInput?: number;
 }
 
 export interface SharkState {
+  id?: number;
   phase: SharkPhase;
   x: number;
   z: number;
@@ -208,12 +622,192 @@ export interface SharkState {
   targetTileKey: string | null;
   targetPlayerId: string | null;
   phaseTimer: number;
+  biteCooldown: number;
+  biteResolved: boolean;
+  aggroSuppressed: boolean;
   biteTimer: number;
   hitFlash: number;
-  biteAnim: number; // 0..1 lunge snap
-  windupProgress: number; // 0..1 telegraph before biting
+  biteAnim: number;
+  windupProgress: number;
   staggerHits: number;
   deadY: number;
+}
+
+export interface SharkBaitEntity {
+  id: number;
+  x: number;
+  z: number;
+  ttl: number;
+}
+
+export interface ProjectileEntity {
+  id: number;
+  kind: 'arrowStone' | 'arrowMetal' | 'arrowTitanium' | 'netCanister' | 'rock' | 'firework';
+  ownerId: string;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  damage: number;
+  ttl: number;
+}
+
+export interface WorldNode {
+  id: number;
+  kind:
+    | 'palm'
+    | 'mango'
+    | 'pine'
+    | 'watermelon'
+    | 'pineapple'
+    | 'redBerry'
+    | 'flowerRed'
+    | 'flowerYellow'
+    | 'flowerBlue'
+    | 'flowerWhite'
+    | 'flowerBlack'
+    | 'dirt'
+    | 'treasure'
+    | 'beeSwarm'
+    | 'crate'
+    | 'sand'
+    | 'clay'
+    | 'stone'
+    | 'scrap'
+    | 'metalOre'
+    | 'copperOre'
+    | 'seaweed'
+    | 'giantClam'
+    | 'vineBarrier'
+    | 'storyConsole'
+    | 'storyLoot'
+    | 'relayStation'
+    | 'waterPump'
+    | 'generator'
+    | 'pillarTarget'
+    | 'bridgeGear';
+  localX: number; // relative to island center
+  localZ: number;
+  submerged: boolean;
+  hp: number;
+  maxHp: number;
+  harvested: boolean;
+  meta?: string;
+}
+
+export interface IslandEntity {
+  id: string;
+  name: string;
+  biome: BiomeId;
+  storyId?: StoryIslandId;
+  wx: number; // absolute ocean world X
+  wz: number; // absolute ocean world Z
+  radius: number;
+  seed: number;
+  hasTradingPost: boolean;
+  sinking?: boolean;
+  sinkProgress?: number; // 0..1 for abandoned raft
+  nodes: WorldNode[];
+  puzzleProgress: number; // 0..100 for story islands
+  completed: boolean;
+  bossSpawned: boolean;
+  visited: boolean;
+}
+
+export interface AnimalEntity {
+  id: number;
+  kind: LivestockKind;
+  name: string;
+  variant: 'common' | 'rare';
+  x: number; // raft-local if onRaft, else world-relative or raft-local synced
+  z: number;
+  wx: number;
+  wz: number;
+  onRaft: boolean;
+  captured: boolean; // netted awaiting pickup
+  carriedBy: string | null;
+  hunger: number; // 0..100
+  produceTimer: number;
+  readyProduce: ItemId | null;
+  facingX: number;
+  walkPhase: number;
+  targetX: number;
+  targetZ: number;
+  idleTimer: number;
+}
+
+export interface EnemyEntity {
+  id: number;
+  kind: EnemyKind;
+  islandId: string | null;
+  x: number; // raft-local
+  z: number;
+  hp: number;
+  maxHp: number;
+  phase: 'patrol' | 'chase' | 'windup' | 'attack' | 'distracted' | 'dead';
+  timer: number;
+  facingX: number;
+  hitFlash: number;
+  isBoss: boolean;
+  targetPlayerId: string | null;
+  submerged: boolean;
+  chargeVx?: number;
+  chargeVz?: number;
+  targetX?: number;
+  targetZ?: number;
+  armorBroken?: boolean;
+}
+
+export interface NavigationState {
+  raftX: number; // absolute world X
+  raftZ: number; // absolute world Z
+  raftHeading: number; // radians (0 = north / -Z)
+  raftVx: number;
+  raftVz: number;
+  raftSpeed: number;
+  windAngle: number; // radians (direction wind blows TO)
+  windSpeed: number; // m/s factor
+  anchored: boolean;
+  anchorType: 'none' | 'throw' | 'stationary' | 'adv';
+  engineCount: number;
+  engineActiveCount: number;
+  engineLoadRatio: number; // foundationCount / (engineCount * 100)
+  engineOverloaded: boolean;
+  engineLocked: boolean;
+  engineDirection: -1 | 0 | 1;
+  foundationCount: number;
+  sailBoost: number;
+  receiverReady: boolean;
+  receiverError: string;
+  targetFrequency: string; // 4-digit code
+  antennaCount: number;
+  antennaValid: boolean;
+}
+
+export interface WorldClockState {
+  day: number;
+  timeOfDay: number; // 0..1 (0.25 dawn, 0.5 noon, 0.75 dusk, 0/1 midnight)
+  phase: DayPhase;
+  weather: WeatherKind;
+  weatherTimer: number;
+  rainIntensity: number; // 0..1
+  fogIntensity: number; // 0..1
+}
+
+export interface TradingState {
+  reputation: number; // XP toward tier
+  tier: 1 | 2 | 3;
+}
+
+export interface StoryState {
+  currentChapter: number; // 0..7
+  discoveredCodes: StoryIslandId[];
+  completedIslands: StoryIslandId[];
+  unlockedChars: number[]; // indices
+  collectedNotes: string[];
+  victoryAchieved: boolean;
 }
 
 export interface GameEvent {
@@ -247,7 +841,27 @@ export interface GameEvent {
     | 'chestOpen'
     | 'playerHurt'
     | 'playerDown'
-    | 'playerRevive';
+    | 'playerRevive'
+    | 'dive'
+    | 'surface'
+    | 'fishCast'
+    | 'fishBite'
+    | 'fishCatch'
+    | 'seagullSquawk'
+    | 'animalCapture'
+    | 'animalProduce'
+    | 'bowShoot'
+    | 'detectorBeep'
+    | 'radarPing'
+    | 'storyUnlock'
+    | 'bossSpawn'
+    | 'bossDefeat'
+    | 'sleepSkip'
+    | 'firework'
+    | 'trade'
+    | 'paint'
+    | 'anchorToggle'
+    | 'engineToggle';
   x: number;
   z: number;
   text?: string;
@@ -256,28 +870,225 @@ export interface GameEvent {
   playerId?: string;
 }
 
+export interface RadarBlip {
+  id: string;
+  name: string;
+  dx: number; // relative to raft
+  dz: number;
+  dist: number;
+  bearingDeg: number;
+  isStory: boolean;
+  isTarget: boolean;
+  biome?: BiomeId;
+  storyId?: StoryIslandId;
+  code?: string;
+}
+
+export interface ServerPerfMetrics {
+  tickMsAvg: number;
+  tickMsMax: number;
+  lastPayloadBytes: number;
+  fullPayloadBytes: number;
+  deltaSavingsPct: number;
+  tiles: number;
+  debris: number;
+  islands: number;
+  animals: number;
+  enemies: number;
+}
+
+export interface DebugFlags {
+  godMode: boolean;
+  lockVitals: boolean;
+}
+
+export interface ChatMessage {
+  id: number;
+  senderId: string;
+  senderName: string;
+  charIndex: number;
+  text: string;
+  ts: number;
+  system?: boolean;
+}
+
+export interface DebugCommand {
+  kind:
+    | 'warpNearIsland'
+    | 'toggleAnchor'
+    | 'resetSharkCooldown'
+    | 'triggerSharkAttack'
+    | 'giveStarterMats'
+    | 'toggleGodMode'
+    | 'toggleLockVitals'
+    | 'spawnDebrisWave';
+  distance?: number;
+  islandType?: 'nearest' | 'tropicalLarge' | 'abandonedRaft' | 'story';
+  autoAnchor?: boolean;
+  resetShark?: boolean;
+}
+
+export interface PlayerDeltaState {
+  id: string;
+  name: string;
+  charIndex: number;
+  connected: boolean;
+  x: number;
+  z: number;
+  floor: FloorLevel;
+  vx: number;
+  vz: number;
+  aimAngle: number;
+  facingX: number;
+  inWater: boolean;
+  diving: boolean;
+  oxygen: number;
+  maxOxygen: number;
+  hp: number;
+  maxHp: number;
+  hunger: number;
+  bonusHunger: number;
+  thirst: number;
+  bonusThirst: number;
+  downed: boolean;
+  carryingPlayerId: string | null;
+  carryingAnimalId: number | null;
+  sleeping: boolean;
+  reviveProgress: number;
+  selectedHotbar: number;
+  buildMode: BuildMode;
+  selectedPaint: ItemId | null;
+  openChestKey: string | null;
+  openPanel: PlayerState['openPanel'];
+  openStationKey: string | null;
+  hitFlash: number;
+  spearSwing: number;
+  spearCooldown: number;
+  caughtCount: number;
+  sharkHits: number;
+  hook?: HookState;
+  fishing?: FishingState;
+  walkPhase: number;
+  eatFlash: number;
+  drinkFlash: number;
+  detectorSignal: number;
+  detectorBeepTimer: number;
+  ziplineRide: PlayerState['ziplineRide'];
+  lastProcessedInput?: number;
+  inventory?: ContainerSlot[];
+  equipment?: PlayerEquipment;
+}
+
+export interface StateDelta {
+  phase: GamePhase;
+  difficulty: DifficultyId;
+  time: number;
+  elapsed: number;
+  tick: number;
+  nav: NavigationState;
+  clock: WorldClockState;
+  shark: SharkState;
+  extraSharks?: SharkState[];
+  debris?: DebrisItem[];
+  players: PlayerDeltaState[];
+  sharkBaits?: SharkBaitEntity[];
+  projectiles?: ProjectileEntity[];
+  animals?: AnimalEntity[];
+  enemies?: EnemyEntity[];
+  events: GameEvent[];
+  gameoverReason: string;
+  // Dirty-gated heavy/static fields (omitted when unchanged!)
+  tiles?: TileState[];
+  tilePatches?: TileState[];
+  removedTileKeys?: string[];
+  islands?: IslandEntity[];
+  researched?: ResearchMaterial[];
+  unlockedBlueprints?: BlueprintId[];
+  trading?: TradingState;
+  story?: StoryState;
+  radarBlips?: RadarBlip[];
+  stats?: GameSnapshot['stats'];
+  perf?: ServerPerfMetrics;
+  debug?: DebugFlags;
+}
+
 export interface GameSnapshot {
   roomCode: string;
+  seed: number;
+  difficulty: DifficultyId;
   phase: GamePhase;
   time: number;
   elapsed: number;
   tick: number;
   researched: ResearchMaterial[];
+  unlockedBlueprints: BlueprintId[];
   tiles: TileState[];
   debris: DebrisItem[];
   players: PlayerState[];
   shark: SharkState;
+  extraSharks: SharkState[]; // Hard mode multi-shark
+  sharkBaits: SharkBaitEntity[];
+  projectiles: ProjectileEntity[];
+  islands: IslandEntity[];
+  animals: AnimalEntity[];
+  enemies: EnemyEntity[];
+  nav: NavigationState;
+  clock: WorldClockState;
+  trading: TradingState;
+  story: StoryState;
+  radarBlips: RadarBlip[];
   events: GameEvent[];
   stats: {
     elapsed: number;
     maxTiles: number;
     totalCaught: number;
     sharksKilled: number;
+    enemiesKilled: number;
+    islandsVisited: number;
+    distanceSailed: number;
   };
   gameoverReason: string;
+  perf?: ServerPerfMetrics;
+  debug?: DebugFlags;
+}
+
+export interface SaveFilePayload {
+  version: 2;
+  savedAt: string;
+  roomCode: string;
+  seed: number;
+  difficulty: DifficultyId;
+  phase: GamePhase;
+  elapsed: number;
+  researched: ResearchMaterial[];
+  unlockedBlueprints: BlueprintId[];
+  tiles: TileState[];
+  nav: NavigationState;
+  clock: WorldClockState;
+  trading: TradingState;
+  story: StoryState;
+  animals: AnimalEntity[];
+  visitedIslands: string[];
+  completedIslands: StoryIslandId[];
+  playerInventories: Record<
+    string,
+    {
+      name: string;
+      charIndex: number;
+      inventory: ContainerSlot[];
+      equipment: PlayerEquipment;
+      hp: number;
+      hunger: number;
+      bonusHunger: number;
+      thirst: number;
+      bonusThirst: number;
+    }
+  >;
+  stats: GameSnapshot['stats'];
 }
 
 export interface ClientInput {
+  seq?: number;
   mx: number; // -1..1
   mz: number; // -1..1
   aimX: number;
@@ -286,6 +1097,7 @@ export interface ClientInput {
   buildMode: BuildMode;
   hookHeld: boolean;
   interactHeld: boolean;
+  diveHeld?: boolean;
 }
 
 export type ClientActionType =
@@ -295,47 +1107,108 @@ export type ClientActionType =
   | 'craft'
   | 'research'
   | 'selectSmelterRecipe'
+  | 'selectCookingRecipe'
+  | 'addCookInput'
   | 'build'
   | 'demolish'
   | 'eatFood'
   | 'selectHotbar'
   | 'setBuildMode'
+  | 'setPaint'
   | 'openChest'
   | 'closeChest'
+  | 'openPanel'
+  | 'closePanel'
   | 'invMove'
   | 'invSplit'
-  | 'invQuickTransfer';
+  | 'invQuickTransfer'
+  | 'equipItem'
+  | 'unequipItem'
+  | 'toggleDive'
+  | 'toggleFloor'
+  | 'setSailAngle'
+  | 'setEngineState'
+  | 'setReceiverCode'
+  | 'setSignText'
+  | 'setDifficulty'
+  | 'loadSave'
+  | 'tradeBuy'
+  | 'tradeSell'
+  | 'dropCarrierOnBed'
+  | 'giveUpRevive'
+  | 'skipNight'
+  | 'harvestNode'
+  | 'fishReel';
 
 export interface ClientActionMessage {
   type: 'action';
   action: ClientActionType;
   gx?: number;
   gz?: number;
+  floor?: FloorLevel;
   aimX?: number;
   aimZ?: number;
   buildMode?: BuildMode;
   slotIndex?: number;
-  recipeId?: CraftRecipeId | SmelterRecipeId;
+  equipSlot?: EquipSlot;
+  recipeId?: CraftRecipeId | SmelterRecipeId | CookingRecipeId;
   researchItem?: ResearchMaterial;
-  // Atomic inventory / chest operations
   from?: ContainerRef;
   fromIndex?: number;
   to?: ContainerRef;
   toIndex?: number;
   chestKey?: string;
+  paintItem?: ItemId;
+  panel?: PlayerState['openPanel'];
+  stationKey?: string;
+  angle?: number;
+  engineOn?: boolean;
+  engineDir?: -1 | 0 | 1;
+  engineLock?: boolean;
+  code?: string;
+  text?: string;
+  difficulty?: DifficultyId;
+  saveData?: SaveFilePayload;
+  tradeItemId?: ItemId;
+  tradeQty?: number;
+  islandId?: string;
+  nodeId?: number;
 }
 
 export type ClientMessage =
-  | { type: 'join'; roomCode: string; name: string; charIndex: number; startIfLobby?: boolean }
+  | {
+      type: 'join';
+      roomCode: string;
+      name: string;
+      charIndex: number;
+      startIfLobby?: boolean;
+      difficulty?: DifficultyId;
+    }
   | { type: 'updateProfile'; name: string; charIndex: number }
-  | { type: 'startGame' }
-  | { type: 'restartGame' }
+  | { type: 'setDifficulty'; difficulty: DifficultyId }
+  | { type: 'startGame'; difficulty?: DifficultyId }
+  | { type: 'restartGame'; difficulty?: DifficultyId }
+  | { type: 'loadSave'; saveData: SaveFilePayload }
+  | { type: 'requestSave' }
   | { type: 'input'; input: ClientInput }
   | ClientActionMessage
+  | { type: 'chat'; text: string }
+  | { type: 'debug'; command: DebugCommand }
   | { type: 'ping'; ts: number };
 
 export type ServerMessage =
-  | { type: 'welcome'; playerId: string; roomCode: string; maxPlayers: number }
+  | {
+      type: 'welcome';
+      playerId: string;
+      roomCode: string;
+      maxPlayers: number;
+      isHost?: boolean;
+      debugAllowed?: boolean;
+      chatHistory?: ChatMessage[];
+    }
   | { type: 'state'; state: GameSnapshot }
+  | { type: 'delta'; delta: StateDelta }
+  | { type: 'chat'; message: ChatMessage }
+  | { type: 'saveExport'; data: SaveFilePayload }
   | { type: 'error'; message: string }
   | { type: 'pong'; ts: number };

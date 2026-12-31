@@ -1,7 +1,8 @@
 import * as THREE from 'three';
-import { PALETTE } from './palette';
-import { PixelBuffer } from './pixelArt';
-import type { ResourceKind } from '../shared/types';
+import { PALETTE } from '../palette.js';
+import { PixelBuffer } from '../pixelArt.js';
+import type { ResourceKind } from '../../shared/types.js';
+import { getExtendedCharacterSpriteSet } from './characters.js';
 
 export interface CharacterSpriteSet {
   idle: [THREE.CanvasTexture, THREE.CanvasTexture];
@@ -18,7 +19,7 @@ export interface SpriteLibrary {
     critical: THREE.CanvasTexture[];
   };
   characters: CharacterSpriteSet[];
-  debris: Record<ResourceKind, THREE.CanvasTexture>;
+  debris: Partial<Record<ResourceKind, THREE.CanvasTexture>>;
   cookedMeat: THREE.CanvasTexture;
   stations: {
     grillIdle: THREE.CanvasTexture;
@@ -1313,6 +1314,9 @@ export function buildSpriteLibrary(): SpriteLibrary {
       portraitCanvas: i0.toCanvas(2),
     };
   });
+  for (let i = 4; i < 8; i++) {
+    characters.push(getExtendedCharacterSpriteSet(i));
+  }
 
   const finBuf = drawSharkFin();
   const headOpenBuf = drawSharkHead(false);

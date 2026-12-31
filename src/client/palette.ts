@@ -96,12 +96,16 @@ export const PALETTE = {
   hairBrown: '#4a3525',
   hairAuburn: '#593026',
 
-  // Character outfits
+  // Character outfits (4 starters + 4 story unlockables: Tala, Johnny, Elaine, Shogo)
   chars: [
-    { main: '#b88c42', dark: '#7d5c26', hi: '#d4ad64', accent: '#425461' }, // Captain ochre
-    { main: '#a6483d', dark: '#6e2c25', hi: '#c96b5f', accent: '#c9b489' }, // Fisher brick
-    { main: '#5d7a4f', dark: '#3e5434', hi: '#7fa16d', accent: '#755336' }, // Shipwright sage
-    { main: '#4f6d8a', dark: '#32485e', hi: '#7292b0', accent: '#b88c42' }, // Lookout indigo
+    { main: '#b88c42', dark: '#7d5c26', hi: '#d4ad64', accent: '#425461', hair: '#26201c' }, // 0 Captain ochre
+    { main: '#a6483d', dark: '#6e2c25', hi: '#c96b5f', accent: '#c9b489', hair: '#4a3525' }, // 1 Fisher brick
+    { main: '#5d7a4f', dark: '#3e5434', hi: '#7fa16d', accent: '#755336', hair: '#593026' }, // 2 Shipwright sage
+    { main: '#4f6d8a', dark: '#32485e', hi: '#7292b0', accent: '#b88c42', hair: '#26201c' }, // 3 Lookout indigo
+    { main: '#8c628a', dark: '#593a57', hi: '#ad84ab', accent: '#d4ad64', hair: '#30222e' }, // 4 Tala (plum)
+    { main: '#9e7348', dark: '#664628', hi: '#bd9266', accent: '#546e3c', hair: '#6e4526' }, // 5 Johnny (timber)
+    { main: '#5a8f88', dark: '#385e59', hi: '#7db3ab', accent: '#c9b489', hair: '#7a4732' }, // 6 Elaine (teal)
+    { main: '#6c788a', dark: '#454e5c', hi: '#919eb0', accent: '#c45c4c', hair: '#1c1d24' }, // 7 Shogo (arctic)
   ],
 
   // Semantic accents

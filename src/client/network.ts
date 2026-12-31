@@ -1,20 +1,35 @@
+import { tileKey } from '../shared/constants';
 import type {
   BuildMode,
+  ChatMessage,
   ClientActionMessage,
   ClientActionType,
   ClientInput,
   ClientMessage,
   ContainerRef,
   CraftRecipeId,
+  DebugCommand,
+  DifficultyId,
   GameSnapshot,
+  PlayerState,
   ResearchMaterial,
   ServerMessage,
   SmelterRecipeId,
+  StateDelta,
+  TileState,
 } from '../shared/types';
 
 export interface NetworkCallbacks {
-  onWelcome: (playerId: string, roomCode: string) => void;
+  onWelcome: (info: {
+    playerId: string;
+    roomCode: string;
+    isHost: boolean;
+    debugAllowed: boolean;
+    chatHistory: ChatMessage[];
+  }) => void;
   onState: (state: GameSnapshot) => void;
+  onChat?: (msg: ChatMessage) => void;
+  onPing?: (pingMs: number) => void;
   onError: (message: string) => void;
   onStatusChange: (connected: boolean) => void;
 }
@@ -23,15 +38,30 @@ export class GameNetwork {
   private ws: WebSocket | null = null;
   private cb: NetworkCallbacks;
   private reconnectTimer: number | null = null;
+  private pingTimer: number | null = null;
   private lastJoinPayload: Extract<ClientMessage, { type: 'join' }> | null = null;
   private manualClose = false;
+  private cachedState: GameSnapshot | null = null;
+  private lastSentInputKey = '';
+  private lastSentInputAt = 0;
+  private nextInputSeq = 1;
+  private simHalfRttMs = 0;
 
   connected = false;
   playerId: string | null = null;
   roomCode = '';
+  isHost = false;
+  debugAllowed = false;
+  pingMs: number | null = null;
+  lastPacketBytes = 0;
 
   constructor(cb: NetworkCallbacks) {
     this.cb = cb;
+    const params = new URLSearchParams(window.location.search);
+    const simRtt = Number(params.get('simRtt') || 0);
+    if (Number.isFinite(simRtt) && simRtt > 0) {
+      this.simHalfRttMs = Math.min(500, Math.round(simRtt / 2));
+    }
   }
 
   private getWsUrl(): string {
@@ -39,8 +69,14 @@ export class GameNetwork {
     return `${proto}//${window.location.host}/ws`;
   }
 
-  connectAndJoin(roomCode: string, name: string, charIndex: number, startIfLobby = false): void {
-    this.lastJoinPayload = { type: 'join', roomCode, name, charIndex, startIfLobby };
+  connectAndJoin(
+    roomCode: string,
+    name: string,
+    charIndex: number,
+    startIfLobby = false,
+    difficulty?: DifficultyId
+  ): void {
+    this.lastJoinPayload = { type: 'join', roomCode, name, charIndex, startIfLobby, difficulty };
     this.manualClose = false;
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -52,6 +88,134 @@ export class GameNetwork {
     }
 
     this.openSocket();
+  }
+
+  private startPingLoop(): void {
+    this.stopPingLoop();
+    const firePing = () => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.send({ type: 'ping', ts: performance.now() });
+      }
+    };
+    firePing();
+    this.pingTimer = window.setInterval(firePing, 2000);
+  }
+
+  private stopPingLoop(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  private mergeDelta(delta: StateDelta): GameSnapshot | null {
+    const prev = this.cachedState;
+    if (!prev) return null;
+
+    const prevPlayersById = new Map<string, PlayerState>();
+    for (let i = 0; i < prev.players.length; i++) {
+      prevPlayersById.set(prev.players[i].id, prev.players[i]);
+    }
+
+    const mergedPlayers: PlayerState[] = delta.players.map((pd) => {
+      const old = prevPlayersById.get(pd.id);
+      return {
+        ...pd,
+        hook: pd.hook ?? old?.hook ?? {
+          phase: 'idle',
+          charge: 0,
+          x: pd.x,
+          y: 0.9,
+          z: pd.z,
+          startX: pd.x,
+          startZ: pd.z,
+          targetX: pd.x,
+          targetZ: pd.z,
+          flightT: 0,
+          flightDuration: 0.35,
+          snaggedIds: [],
+        },
+        fishing: pd.fishing ?? old?.fishing ?? {
+          active: false,
+          phase: 'none',
+          bobberX: pd.x,
+          bobberZ: pd.z,
+          timer: 0,
+          biteWindow: 0,
+          baitId: null,
+        },
+        inventory: pd.inventory ?? old?.inventory ?? [],
+        equipment: pd.equipment ?? old?.equipment ?? {
+          head: null,
+          body: null,
+          legs: null,
+          back: null,
+          feet: null,
+          accessory: null,
+        },
+      };
+    });
+
+    // Apply full tiles replacement OR incremental per-tile patches
+    let mergedTiles: TileState[] = prev.tiles;
+    if (delta.tiles) {
+      mergedTiles = delta.tiles;
+    } else if (
+      (delta.tilePatches && delta.tilePatches.length > 0) ||
+      (delta.removedTileKeys && delta.removedTileKeys.length > 0)
+    ) {
+      const tileMap = new Map<string, TileState>();
+      for (let i = 0; i < prev.tiles.length; i++) {
+        const t = prev.tiles[i];
+        tileMap.set(tileKey(t.gx, t.gz, t.floor), t);
+      }
+      if (delta.removedTileKeys) {
+        for (let i = 0; i < delta.removedTileKeys.length; i++) {
+          tileMap.delete(delta.removedTileKeys[i]);
+        }
+      }
+      if (delta.tilePatches) {
+        for (let i = 0; i < delta.tilePatches.length; i++) {
+          const pt = delta.tilePatches[i];
+          tileMap.set(tileKey(pt.gx, pt.gz, pt.floor), pt);
+        }
+      }
+      mergedTiles = Array.from(tileMap.values());
+    }
+
+    const next: GameSnapshot = {
+      roomCode: prev.roomCode,
+      seed: prev.seed,
+      difficulty: delta.difficulty,
+      phase: delta.phase,
+      time: delta.time,
+      elapsed: delta.elapsed,
+      tick: delta.tick,
+      researched: delta.researched ?? prev.researched,
+      unlockedBlueprints: delta.unlockedBlueprints ?? prev.unlockedBlueprints,
+      tiles: mergedTiles,
+      debris: delta.debris ?? prev.debris,
+      players: mergedPlayers,
+      shark: delta.shark,
+      extraSharks: delta.extraSharks ?? prev.extraSharks,
+      sharkBaits: delta.sharkBaits ?? prev.sharkBaits,
+      projectiles: delta.projectiles ?? prev.projectiles,
+      islands: delta.islands ?? prev.islands,
+      animals: delta.animals ?? prev.animals,
+      enemies: delta.enemies ?? prev.enemies,
+      nav: delta.nav,
+      clock: delta.clock,
+      trading: delta.trading ?? prev.trading,
+      story: delta.story ?? prev.story,
+      radarBlips: delta.radarBlips ?? prev.radarBlips,
+      events: delta.events,
+      stats: delta.stats ?? prev.stats,
+      gameoverReason: delta.gameoverReason,
+      perf: delta.perf ?? prev.perf,
+      debug: delta.debug ?? prev.debug,
+    };
+    this.cachedState = next;
+    return next;
   }
 
   private openSocket(): void {
@@ -66,31 +230,64 @@ export class GameNetwork {
     ws.addEventListener('open', () => {
       this.connected = true;
       this.cb.onStatusChange(true);
+      this.startPingLoop();
       if (this.lastJoinPayload) {
         this.send(this.lastJoinPayload);
       }
     });
 
     ws.addEventListener('message', (ev) => {
-      let msg: ServerMessage;
-      try {
-        msg = JSON.parse(String(ev.data)) as ServerMessage;
-      } catch {
-        return;
-      }
-      if (msg.type === 'welcome') {
-        this.playerId = msg.playerId;
-        this.roomCode = msg.roomCode;
-        this.cb.onWelcome(msg.playerId, msg.roomCode);
-      } else if (msg.type === 'state') {
-        this.cb.onState(msg.state);
-      } else if (msg.type === 'error') {
-        this.cb.onError(msg.message);
+      const raw = String(ev.data);
+      const handleRaw = () => {
+        this.lastPacketBytes = raw.length;
+        let msg: ServerMessage;
+        try {
+          msg = JSON.parse(raw) as ServerMessage;
+        } catch {
+          return;
+        }
+        if (msg.type === 'pong') {
+          const rtt = Math.max(1, Math.round(performance.now() - msg.ts));
+          this.pingMs = this.pingMs === null ? rtt : Math.round(this.pingMs * 0.6 + rtt * 0.4);
+          this.cb.onPing?.(this.pingMs);
+          return;
+        }
+        if (msg.type === 'welcome') {
+          this.playerId = msg.playerId;
+          this.roomCode = msg.roomCode;
+          this.isHost = Boolean(msg.isHost);
+          this.debugAllowed = Boolean(msg.debugAllowed);
+          this.cb.onWelcome({
+            playerId: msg.playerId,
+            roomCode: msg.roomCode,
+            isHost: this.isHost,
+            debugAllowed: this.debugAllowed,
+            chatHistory: msg.chatHistory ?? [],
+          });
+        } else if (msg.type === 'state') {
+          this.cachedState = msg.state;
+          this.cb.onState(msg.state);
+        } else if (msg.type === 'delta') {
+          const merged = this.mergeDelta(msg.delta);
+          if (merged) this.cb.onState(merged);
+        } else if (msg.type === 'chat') {
+          this.cb.onChat?.(msg.message);
+        } else if (msg.type === 'error') {
+          this.cb.onError(msg.message);
+        }
+      };
+
+      if (this.simHalfRttMs > 0) {
+        window.setTimeout(handleRaw, this.simHalfRttMs);
+      } else {
+        handleRaw();
       }
     });
 
     ws.addEventListener('close', () => {
       this.connected = false;
+      this.pingMs = null;
+      this.stopPingLoop();
       this.cb.onStatusChange(false);
       if (!this.manualClose) {
         this.reconnectTimer = window.setTimeout(() => this.openSocket(), 1500);
@@ -104,12 +301,48 @@ export class GameNetwork {
 
   send(msg: ClientMessage): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(msg));
+      const raw = JSON.stringify(msg);
+      if (this.simHalfRttMs > 0) {
+        const wsRef = this.ws;
+        window.setTimeout(() => {
+          if (wsRef.readyState === WebSocket.OPEN) wsRef.send(raw);
+        }, this.simHalfRttMs);
+      } else {
+        this.ws.send(raw);
+      }
     }
   }
 
-  sendInput(input: ClientInput): void {
-    this.send({ type: 'input', input });
+  /**
+   * Deduplicates unchanged idle inputs to save uplink bandwidth & server message parsing.
+   * Always assigns a monotonically increasing sequence number `seq` for reconciliation.
+   * Returns the assigned `seq` (or null if skipped due to idle dedup).
+   */
+  sendInput(input: ClientInput, force = false): number | null {
+    const qx = Math.round(input.aimX * 10);
+    const qz = Math.round(input.aimZ * 10);
+    const isMoving = Math.abs(input.mx) > 0.01 || Math.abs(input.mz) > 0.01;
+    const key = `${input.mx}|${input.mz}|${qx}|${qz}|${input.selectedHotbar}|${input.buildMode}|${input.hookHeld ? 1 : 0}|${input.interactHeld ? 1 : 0}|${input.diveHeld ? 1 : 0}`;
+    const now = performance.now();
+    // Always transmit active movement / hook inputs at 20Hz; dedup only when idle
+    if (!force && !isMoving && !input.hookHeld && key === this.lastSentInputKey && now - this.lastSentInputAt < 250) {
+      return null;
+    }
+    this.lastSentInputKey = key;
+    this.lastSentInputAt = now;
+    const seq = this.nextInputSeq++;
+    this.send({ type: 'input', input: { ...input, seq } });
+    return seq;
+  }
+
+  sendChat(text: string): void {
+    const cleaned = text.trim();
+    if (!cleaned) return;
+    this.send({ type: 'chat', text: cleaned });
+  }
+
+  sendDebug(command: DebugCommand): void {
+    this.send({ type: 'debug', command });
   }
 
   sendAction(
@@ -177,6 +410,7 @@ export class GameNetwork {
 
   close(): void {
     this.manualClose = true;
+    this.stopPingLoop();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
     }
