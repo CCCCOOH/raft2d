@@ -45,6 +45,7 @@ DEPLOY_STRATEGY="${DEPLOY_STRATEGY:-upload}"  # upload | gitpull
 
 REMOTE_DIR="${REMOTE_DIR:-/opt/raft2d}"
 APP_NAME="${APP_NAME:-raft2d}"
+SYSTEMD_SERVICE="${SYSTEMD_SERVICE:-raft2d.service}"
 APP_PORT="${APP_PORT:-3000}"
 NODE_ENV="${NODE_ENV:-production}"
 ENABLE_DEBUG_TOOLS="${ENABLE_DEBUG_TOOLS:-false}"
@@ -134,6 +135,10 @@ if [[ "$ALIYUN_DIRECT" == "true" ]]; then
   log_info "已强制直连模式（已清除 HTTP/HTTPS/ALL_PROXY，NO_PROXY=*）"
 fi
 
+# 防止配置值残留前后空白导致传参失败
+ALICLOUD_INSTANCE_ID="$(printf '%s' "$ALICLOUD_INSTANCE_ID" | tr -d '[:space:]')"
+ALICLOUD_REGION="$(printf '%s' "$ALICLOUD_REGION" | tr -d '[:space:]')"
+
 resolve_workbench_bin() {
   if [[ -n "$WORKBENCH_BIN" && -x "$WORKBENCH_BIN" ]]; then
     printf '%s' "$WORKBENCH_BIN"
@@ -159,6 +164,10 @@ set -e
 cd '$REMOTE_DIR'
 mkdir -p data/saves logs
 
+if [ -x /opt/node22/bin/node ]; then
+  export PATH="/opt/node22/bin:\$PATH"
+fi
+
 export PORT='$APP_PORT'
 export NODE_ENV='$NODE_ENV'
 export ENABLE_DEBUG_TOOLS='$ENABLE_DEBUG_TOOLS'
@@ -178,7 +187,11 @@ if [ ! -f dist-server/server/index.js ] || [ ! -f dist/index.html ]; then
   exit 1
 fi
 
-if command -v pm2 >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files '$SYSTEMD_SERVICE' >/dev/null 2>&1 && systemctl list-unit-files '$SYSTEMD_SERVICE' | grep -q '$SYSTEMD_SERVICE'; then
+  echo "[REMOTE] 使用 systemd 重启服务: $SYSTEMD_SERVICE"
+  systemctl restart '$SYSTEMD_SERVICE'
+  systemctl is-active --quiet '$SYSTEMD_SERVICE'
+elif command -v pm2 >/dev/null 2>&1; then
   echo "[REMOTE] 使用 PM2 重启进程: $APP_NAME"
   if pm2 describe '$APP_NAME' >/dev/null 2>&1; then
     pm2 restart '$APP_NAME' --update-env
@@ -187,7 +200,7 @@ if command -v pm2 >/dev/null 2>&1; then
   fi
   pm2 save >/dev/null 2>&1 || true
 else
-  echo "[REMOTE] 未检测到 PM2，使用 nohup 方式重启"
+  echo "[REMOTE] 未检测到 systemd/PM2，使用 nohup 方式重启"
   if [ -f logs/$APP_NAME.pid ]; then
     OLD_PID=\$(cat logs/$APP_NAME.pid 2>/dev/null || true)
     if [ -n "\$OLD_PID" ] && kill -0 "\$OLD_PID" 2>/dev/null; then
@@ -216,7 +229,7 @@ for i in \$(seq 1 15); do
   sleep 1
 done
 if [ "\$OK" -ne 1 ]; then
-  echo "[ERR] 健康检查失败！请查看日志: $REMOTE_DIR/logs/$APP_NAME.log 或 pm2 logs $APP_NAME" >&2
+  echo "[ERR] 健康检查失败！请查看日志: journalctl -u $SYSTEMD_SERVICE -n 50 或 $REMOTE_DIR/logs/$APP_NAME.log" >&2
   exit 1
 fi
 EOF
@@ -295,7 +308,9 @@ if [[ "$DEPLOY_MODE" == "workbench" ]]; then
   }
 
   if [[ "$DEPLOY_STRATEGY" == "upload" ]]; then
-    TMP_TAR="$(mktemp -t raft2d-bundle.XXXXXX.tar.gz)"
+    TMP_BASE="$(mktemp "${TMPDIR:-/tmp}/raft2d-bundle.XXXXXX")"
+    TMP_TAR="${TMP_BASE}.tar.gz"
+    mv "$TMP_BASE" "$TMP_TAR"
     trap 'rm -f "$TMP_TAR"' EXIT
     COPYFILE_DISABLE=1 tar -czf "$TMP_TAR" dist dist-server package.json package-lock.json
     BUNDLE_SIZE="$(du -h "$TMP_TAR" | awk '{print $1}')"
@@ -309,18 +324,34 @@ set -e
 mkdir -p '$REMOTE_DIR' '$REMOTE_DIR/data/saves' '$REMOTE_DIR/logs'
 cd '$REMOTE_DIR'
 
+if [ -x /opt/node22/bin/node ]; then
+  export PATH="/opt/node22/bin:\$PATH"
+fi
+
+OLD_PKG_HASH=""
+[ -f package.json ] && OLD_PKG_HASH=\$(sha256sum package.json 2>/dev/null | awk '{print \$1}' || true)
 OLD_LOCK_HASH=""
 [ -f package-lock.json ] && OLD_LOCK_HASH=\$(sha256sum package-lock.json 2>/dev/null | awk '{print \$1}' || true)
 
+rm -rf dist dist-server
 tar -xzf '$REMOTE_TAR' -C '$REMOTE_DIR'
 rm -f '$REMOTE_TAR'
 
+NEW_PKG_HASH=\$(sha256sum package.json 2>/dev/null | awk '{print \$1}' || true)
 NEW_LOCK_HASH=\$(sha256sum package-lock.json 2>/dev/null | awk '{print \$1}' || true)
-if [ ! -d node_modules ] || [ "\$OLD_LOCK_HASH" != "\$NEW_LOCK_HASH" ]; then
+NEED_INSTALL=0
+if [ ! -d node_modules/ws ] || [ ! -d node_modules/three ]; then
+  NEED_INSTALL=1
+elif [ -n "\$OLD_LOCK_HASH" ] && [ "\$OLD_LOCK_HASH" != "\$NEW_LOCK_HASH" ]; then
+  NEED_INSTALL=1
+elif [ -z "\$OLD_LOCK_HASH" ] && [ "\$OLD_PKG_HASH" != "\$NEW_PKG_HASH" ]; then
+  NEED_INSTALL=1
+fi
+if [ "\$NEED_INSTALL" -eq 1 ]; then
   echo '[REMOTE] 安装生产依赖 (npm ci --omit=dev)...'
   npm ci --omit=dev
 else
-  echo '[REMOTE] package-lock.json 未变化，跳过 npm ci'
+  echo '[REMOTE] 依赖未变化，跳过 npm ci'
 fi
 
 $RESTART_CMD
@@ -347,7 +378,9 @@ EOF
   fi
 else
   if [[ "$DEPLOY_STRATEGY" == "upload" ]]; then
-    TMP_TAR="$(mktemp -t raft2d-bundle.XXXXXX.tar.gz)"
+    TMP_BASE="$(mktemp "${TMPDIR:-/tmp}/raft2d-bundle.XXXXXX")"
+    TMP_TAR="${TMP_BASE}.tar.gz"
+    mv "$TMP_BASE" "$TMP_TAR"
     trap 'rm -f "$TMP_TAR"' EXIT
     COPYFILE_DISABLE=1 tar -czf "$TMP_TAR" dist dist-server package.json package-lock.json
     BUNDLE_SIZE="$(du -h "$TMP_TAR" | awk '{print $1}')"
@@ -362,18 +395,34 @@ set -e
 mkdir -p '$REMOTE_DIR' '$REMOTE_DIR/data/saves' '$REMOTE_DIR/logs'
 cd '$REMOTE_DIR'
 
+if [ -x /opt/node22/bin/node ]; then
+  export PATH="/opt/node22/bin:\$PATH"
+fi
+
+OLD_PKG_HASH=""
+[ -f package.json ] && OLD_PKG_HASH=\$(sha256sum package.json 2>/dev/null | awk '{print \$1}' || true)
 OLD_LOCK_HASH=""
 [ -f package-lock.json ] && OLD_LOCK_HASH=\$(sha256sum package-lock.json 2>/dev/null | awk '{print \$1}' || true)
 
+rm -rf dist dist-server
 tar -xzf '$REMOTE_TAR' -C '$REMOTE_DIR'
 rm -f '$REMOTE_TAR'
 
+NEW_PKG_HASH=\$(sha256sum package.json 2>/dev/null | awk '{print \$1}' || true)
 NEW_LOCK_HASH=\$(sha256sum package-lock.json 2>/dev/null | awk '{print \$1}' || true)
-if [ ! -d node_modules ] || [ "\$OLD_LOCK_HASH" != "\$NEW_LOCK_HASH" ]; then
+NEED_INSTALL=0
+if [ ! -d node_modules/ws ] || [ ! -d node_modules/three ]; then
+  NEED_INSTALL=1
+elif [ -n "\$OLD_LOCK_HASH" ] && [ "\$OLD_LOCK_HASH" != "\$NEW_LOCK_HASH" ]; then
+  NEED_INSTALL=1
+elif [ -z "\$OLD_LOCK_HASH" ] && [ "\$OLD_PKG_HASH" != "\$NEW_PKG_HASH" ]; then
+  NEED_INSTALL=1
+fi
+if [ "\$NEED_INSTALL" -eq 1 ]; then
   echo '[REMOTE] 安装生产依赖 (npm ci --omit=dev)...'
   npm ci --omit=dev
 else
-  echo '[REMOTE] package-lock.json 未变化，跳过 npm ci'
+  echo '[REMOTE] 依赖未变化，跳过 npm ci'
 fi
 
 $RESTART_CMD

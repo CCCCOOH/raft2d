@@ -44,8 +44,12 @@ export class GameNetwork {
   private cachedState: GameSnapshot | null = null;
   private lastSentInputKey = '';
   private lastSentInputAt = 0;
+  private lastSentWasMoving = false;
+  private stopConfirmPending = false;
   private nextInputSeq = 1;
   private simHalfRttMs = 0;
+  private simJitterMs = 0;
+  private simLossRate = 0;
 
   connected = false;
   playerId: string | null = null;
@@ -62,6 +66,20 @@ export class GameNetwork {
     if (Number.isFinite(simRtt) && simRtt > 0) {
       this.simHalfRttMs = Math.min(500, Math.round(simRtt / 2));
     }
+    const simJitter = Number(params.get('simJitter') || 0);
+    if (Number.isFinite(simJitter) && simJitter > 0) {
+      this.simJitterMs = Math.min(150, Math.round(simJitter));
+    }
+    const simLoss = Number(params.get('simLoss') || 0);
+    if (Number.isFinite(simLoss) && simLoss > 0) {
+      this.simLossRate = Math.min(0.4, simLoss);
+    }
+  }
+
+  private sampleSimDelayMs(): number {
+    if (this.simHalfRttMs <= 0 && this.simJitterMs <= 0) return 0;
+    const jitter = this.simJitterMs > 0 ? (Math.random() * 2 - 1) * this.simJitterMs : 0;
+    return Math.max(1, Math.round(this.simHalfRttMs + jitter));
   }
 
   private getWsUrl(): string {
@@ -277,8 +295,9 @@ export class GameNetwork {
         }
       };
 
-      if (this.simHalfRttMs > 0) {
-        window.setTimeout(handleRaw, this.simHalfRttMs);
+      const delayMs = this.sampleSimDelayMs();
+      if (delayMs > 0) {
+        window.setTimeout(handleRaw, delayMs);
       } else {
         handleRaw();
       }
@@ -301,12 +320,17 @@ export class GameNetwork {
 
   send(msg: ClientMessage): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      // Optional simulated packet loss applies only to volatile input frames during jitter testing
+      if (this.simLossRate > 0 && msg.type === 'input' && Math.random() < this.simLossRate) {
+        return;
+      }
       const raw = JSON.stringify(msg);
-      if (this.simHalfRttMs > 0) {
+      const delayMs = this.sampleSimDelayMs();
+      if (delayMs > 0) {
         const wsRef = this.ws;
         window.setTimeout(() => {
           if (wsRef.readyState === WebSocket.OPEN) wsRef.send(raw);
-        }, this.simHalfRttMs);
+        }, delayMs);
       } else {
         this.ws.send(raw);
       }
@@ -315,19 +339,30 @@ export class GameNetwork {
 
   /**
    * Deduplicates unchanged idle inputs to save uplink bandwidth & server message parsing.
-   * Always assigns a monotonically increasing sequence number `seq` for reconciliation.
-   * Returns the assigned `seq` (or null if skipped due to idle dedup).
+   * Always transmits movement transitions + 1 redundant stop confirmation frame so a dropped
+   * keyup packet can never leave the server moving.
+   * Returns the assigned monotonic `seq` (or null if skipped due to idle dedup).
    */
   sendInput(input: ClientInput, force = false): number | null {
     const qx = Math.round(input.aimX * 10);
     const qz = Math.round(input.aimZ * 10);
     const isMoving = Math.abs(input.mx) > 0.01 || Math.abs(input.mz) > 0.01;
+    const justStopped = this.lastSentWasMoving && !isMoving;
     const key = `${input.mx}|${input.mz}|${qx}|${qz}|${input.selectedHotbar}|${input.buildMode}|${input.hookHeld ? 1 : 0}|${input.interactHeld ? 1 : 0}|${input.diveHeld ? 1 : 0}`;
     const now = performance.now();
-    // Always transmit active movement / hook inputs at 20Hz; dedup only when idle
-    if (!force && !isMoving && !input.hookHeld && key === this.lastSentInputKey && now - this.lastSentInputAt < 250) {
+
+    if (justStopped) {
+      this.stopConfirmPending = true;
+    }
+
+    const mustSend = force || isMoving || input.hookHeld || justStopped || this.stopConfirmPending;
+    if (!mustSend && key === this.lastSentInputKey && now - this.lastSentInputAt < 250) {
       return null;
     }
+    if (!isMoving && !justStopped && this.stopConfirmPending) {
+      this.stopConfirmPending = false;
+    }
+    this.lastSentWasMoving = isMoving;
     this.lastSentInputKey = key;
     this.lastSentInputAt = now;
     const seq = this.nextInputSeq++;

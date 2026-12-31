@@ -6,6 +6,8 @@ export type DayPhase = 'dawn' | 'day' | 'dusk' | 'night';
 
 export type FloorLevel = 0 | 1; // 0 = 1F main deck, 1 = 2F elevated deck
 
+export type SurfaceZone = 'deck' | 'island' | 'shallow' | 'deep';
+
 export type ResourceKind =
   | 'wood'
   | 'plastic'

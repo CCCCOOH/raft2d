@@ -28,7 +28,11 @@ import {
   tileToWorld,
   worldToTile,
 } from '../../shared/constants';
-import { getDryIslandAtLocal, wouldTileOverlapIsland } from '../../shared/systems/collision';
+import {
+  getDryIslandAtLocal,
+  getTradingPostOffset,
+  wouldTileOverlapIsland,
+} from '../../shared/systems/collision';
 import { keybindings } from '../../shared/keybindings';
 import type {
   BuildMode,
@@ -232,6 +236,14 @@ export class GameRenderer {
   private lastInteractText = '';
   private lastInteractMuted = false;
   private lastInteractVisible = false;
+
+  // Horizon sightline markers (off-screen nearby island + return-to-raft compass)
+  private navMarkerEl: HTMLDivElement;
+  private lastNavMarkerText = '';
+  private lastNavMarkerVisible = false;
+  private raftReturnEl: HTMLDivElement;
+  private lastRaftReturnText = '';
+  private lastRaftReturnVisible = false;
 
   private lastSharkHpPct = -1;
   private lastSharkHpVisible = false;
@@ -539,6 +551,26 @@ export class GameRenderer {
     this.interactTextEl.className = 'ib-label';
     this.interactBadgeEl.append(this.interactKeyEl, this.interactTextEl);
     this.labelsRoot.appendChild(this.interactBadgeEl);
+
+    // Off-screen nearby island sightline marker (visual horizon <= 85m, never leaks 320m radar!)
+    this.navMarkerEl = document.createElement('div');
+    this.navMarkerEl.className = 'horizon-nav-pill island-marker';
+    this.navMarkerEl.style.cssText =
+      'position:fixed;left:0;top:0;display:none;align-items:center;gap:5px;padding:4px 9px;' +
+      'background:rgba(28,36,30,0.92);border:2px solid #151210;border-radius:14px;' +
+      'color:#d9f0c4;font-size:12px;font-weight:bold;pointer-events:none;' +
+      'box-shadow:0 3px 0 rgba(0,0,0,0.42);white-space:nowrap;z-index:12;';
+    this.labelsRoot.appendChild(this.navMarkerEl);
+
+    // Return-to-raft directional indicator when player swims/explores far from raft
+    this.raftReturnEl = document.createElement('div');
+    this.raftReturnEl.className = 'horizon-nav-pill raft-marker';
+    this.raftReturnEl.style.cssText =
+      'position:fixed;left:0;top:0;display:none;align-items:center;gap:5px;padding:4px 9px;' +
+      'background:rgba(48,36,24,0.92);border:2px solid #151210;border-radius:14px;' +
+      'color:#f0cf7d;font-size:12px;font-weight:bold;pointer-events:none;' +
+      'box-shadow:0 3px 0 rgba(0,0,0,0.42);white-space:nowrap;z-index:12;';
+    this.labelsRoot.appendChild(this.raftReturnEl);
 
     this.resize();
     this.paintPaperGrainOverlay();
@@ -1219,10 +1251,15 @@ export class GameRenderer {
         reasonText = '距离太远，无法拆除';
         badgeText = reasonText;
       } else if (existing.station) {
-        if (existing.station === 'storageSmall' && existing.chestSlots.some((s) => s !== null)) {
+        if (
+          (existing.station === 'storageSmall' ||
+            existing.station === 'storageMedium' ||
+            existing.station === 'locker') &&
+          existing.chestSlots.some((s) => s !== null)
+        ) {
           reasonText = '储物箱内有物品，请先清空';
           badgeText = reasonText;
-        } else if (existing.station === 'net' && existing.stationLoot.length > 0) {
+        } else if ((existing.station === 'net' || existing.station === 'netAdv') && existing.stationLoot.length > 0) {
           reasonText = '收集网内有漂流物，请先按 E 收网';
           badgeText = reasonText;
         } else {
@@ -1231,13 +1268,18 @@ export class GameRenderer {
           const refund = computeDemolishRefund(COSTS[existing.station]);
           badgeText = `拆除返还 ${formatRefundText(refund)}`;
         }
-      } else if (snapshot.tiles.length <= DEMOLISH_CONFIG.minTileCount) {
-        reasonText = `最后 ${DEMOLISH_CONFIG.minTileCount} 格不可拆`;
+      } else if (
+        existing.floor === 0 &&
+        snapshot.tiles.filter((t) => t.floor === 0).length <= DEMOLISH_CONFIG.minTileCount
+      ) {
+        reasonText = `最后 ${DEMOLISH_CONFIG.minTileCount} 格主甲板不可拆`;
         badgeText = reasonText;
       } else {
         validBuild = true;
         badgeKind = 'warn';
-        const refund = computeDemolishRefund(BUILD_COSTS.foundation_build);
+        const refund = computeDemolishRefund(
+          existing.floor === 1 ? COSTS.elevatedTile : BUILD_COSTS.foundation_build
+        );
         badgeText = `拆除返还 ${formatRefundText(refund)}`;
       }
     } else if (buildMode === 'tile') {
@@ -1298,10 +1340,29 @@ export class GameRenderer {
         paint: '粉刷地基',
       };
       if (buildMode === 'paint') {
-        validBuild = Boolean(existing);
-        badgeKind = validBuild ? 'ok' : 'missing';
-        badgeText = validBuild ? '左键粉刷' : '需指向地基';
-        reasonText = badgeText;
+        const paintId = localPlayer?.selectedPaint ?? null;
+        const hasPaint = isCreative || (paintId !== null && countItemInSlots(inv, paintId) > 0);
+        if (!existing) {
+          validBuild = false;
+          badgeKind = 'missing';
+          badgeText = '需指向地基';
+          reasonText = badgeText;
+        } else if (!paintId) {
+          validBuild = false;
+          badgeKind = 'missing';
+          badgeText = '请先选择颜料';
+          reasonText = badgeText;
+        } else if (!hasPaint) {
+          validBuild = false;
+          badgeKind = 'missing';
+          badgeText = '所选颜料不足';
+          reasonText = badgeText;
+        } else {
+          validBuild = true;
+          badgeKind = 'ok';
+          badgeText = '左键粉刷';
+          reasonText = badgeText;
+        }
       } else {
         const defs = isCreative ? [] : computeCostDeficits(inv, COSTS[buildMode]);
         if (!inReach) {
@@ -2331,6 +2392,7 @@ export class GameRenderer {
 
     // World-space floating interact badge (nearest / most-aimed target, hides in modal/buildMode)
     this.updateInteractBadge(snapshot, localPlayer, buildMode, modalOpen, t);
+    this.updateHorizonMarkers(snapshot, localPlayer, followX, followZ, modalOpen);
 
     // Update particles (pooled, zero material dispose/alloc churn)
     for (let i = this.particles.length - 1; i >= 0; i--) {
@@ -2490,12 +2552,15 @@ export class GameRenderer {
           snapshot.nav.raftHeading
         );
         if (Math.hypot(lx - me.x, lz - me.z) > isl.radius + 9) continue;
-        if (isl.hasTradingPost) {
-          const td = Math.hypot(lx - me.x, lz - me.z);
-          if (td <= 5.5 && td < bestScore) {
-            bestScore = td - 0.5;
-            bestX = lx;
-            bestZ = lz;
+        if (isl.hasTradingPost && !me.diving) {
+          const tpOff = getTradingPostOffset(isl);
+          const tpx = lx + tpOff.localX;
+          const tpz = lz + tpOff.localZ;
+          const td = Math.hypot(tpx - me.x, tpz - me.z);
+          if (td <= 2.9 && td < bestScore) {
+            bestScore = td - 0.15;
+            bestX = tpx;
+            bestZ = tpz;
             bestY = 2.6;
             bestLabel = '打开贸易站';
             bestMuted = false;
@@ -2715,6 +2780,150 @@ export class GameRenderer {
     this.interactBadgeEl.style.transform = `translate(${sp.sx}px, ${sp.sy}px) translate(-50%, -100%)`;
   }
 
+  private placeEdgeMarker(
+    el: HTMLDivElement,
+    targetX: number,
+    targetZ: number,
+    originX: number,
+    originZ: number,
+    text: string,
+    isIsland: boolean
+  ): void {
+    const w = this.canvas.clientWidth || window.innerWidth;
+    const h = this.canvas.clientHeight || window.innerHeight;
+    const dx = targetX - originX;
+    const dz = targetZ - originZ;
+    const ang = Math.atan2(dz, dx); // +X right, +Z down in screen space
+    const padX = 76;
+    const padY = 82;
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const cos = Math.cos(ang);
+    const sin = Math.sin(ang);
+    const rx = Math.max(40, cx - padX);
+    const ry = Math.max(40, cy - padY);
+    const scale = Math.min(
+      Math.abs(cos) > 1e-4 ? rx / Math.abs(cos) : Infinity,
+      Math.abs(sin) > 1e-4 ? ry / Math.abs(sin) : Infinity
+    );
+    const sx = Math.max(padX, Math.min(w - padX, cx + cos * scale));
+    const sy = Math.max(padY, Math.min(h - padY, cy + sin * scale));
+    const arrows = ['→', '↘', '↓', '↙', '←', '↖', '↑', '↗'];
+    const sector = Math.round(((ang + Math.PI * 2) % (Math.PI * 2)) / (Math.PI / 4)) % 8;
+    const fullText = `${arrows[sector]} ${text}`;
+
+    if (isIsland) {
+      if (this.lastNavMarkerText !== fullText) {
+        this.lastNavMarkerText = fullText;
+        el.textContent = fullText;
+      }
+      if (!this.lastNavMarkerVisible) {
+        this.lastNavMarkerVisible = true;
+        el.style.display = 'flex';
+      }
+    } else {
+      if (this.lastRaftReturnText !== fullText) {
+        this.lastRaftReturnText = fullText;
+        el.textContent = fullText;
+      }
+      if (!this.lastRaftReturnVisible) {
+        this.lastRaftReturnVisible = true;
+        el.style.display = 'flex';
+      }
+    }
+    el.style.transform = `translate(${Math.round(sx)}px, ${Math.round(sy)}px) translate(-50%, -50%)`;
+  }
+
+  private updateHorizonMarkers(
+    snapshot: GameSnapshot,
+    me: PlayerState | undefined,
+    focusX: number,
+    focusZ: number,
+    modalOpen: boolean
+  ): void {
+    const hideIsland = () => {
+      if (this.lastNavMarkerVisible) {
+        this.lastNavMarkerVisible = false;
+        this.navMarkerEl.style.display = 'none';
+      }
+    };
+    const hideRaft = () => {
+      if (this.lastRaftReturnVisible) {
+        this.lastRaftReturnVisible = false;
+        this.raftReturnEl.style.display = 'none';
+      }
+    };
+
+    if (snapshot.phase !== 'playing' || !me || modalOpen) {
+      hideIsland();
+      hideRaft();
+      return;
+    }
+
+    const w = this.canvas.clientWidth || window.innerWidth;
+    const h = this.canvas.clientHeight || window.innerHeight;
+
+    // 1. Visual horizon marker for nearest off-screen island within 85m sightline
+    let bestIsl: { lx: number; lz: number; name: string; shoreDist: number } | null = null;
+    for (let i = 0; i < snapshot.islands.length; i++) {
+      const isl = snapshot.islands[i];
+      if ((isl.sinkProgress ?? 0) >= 0.85) continue;
+      const { lx, lz } = oceanWorldToLocal(
+        isl.wx,
+        isl.wz,
+        this.smoothRaftX,
+        this.smoothRaftZ,
+        snapshot.nav.raftHeading
+      );
+      const centerDist = Math.hypot(lx - focusX, lz - focusZ);
+      const shoreDist = Math.max(0, Math.round(centerDist - isl.radius));
+      if (shoreDist < 12 || shoreDist > 85) continue;
+      const proj = this.projectToScreen(lx, 0.5, lz);
+      const onScreen =
+        proj.visible && proj.sx > 36 && proj.sx < w - 36 && proj.sy > 36 && proj.sy < h - 36;
+      if (onScreen) continue;
+      if (!bestIsl || shoreDist < bestIsl.shoreDist) {
+        bestIsl = { lx, lz, name: isl.name, shoreDist };
+      }
+    }
+    if (bestIsl) {
+      this.placeEdgeMarker(
+        this.navMarkerEl,
+        bestIsl.lx,
+        bestIsl.lz,
+        focusX,
+        focusZ,
+        `🏝 ${bestIsl.name} ${bestIsl.shoreDist}m`,
+        true
+      );
+    } else {
+      hideIsland();
+    }
+
+    // 2. Return-to-raft directional guide when player swims or explores ashore far from the raft
+    const distFromRaft = Math.hypot(focusX, focusZ);
+    if (distFromRaft > 20) {
+      const rProj = this.projectToScreen(0, 0.2, 0);
+      const raftVisible =
+        rProj.visible && rProj.sx > 40 && rProj.sx < w - 40 && rProj.sy > 40 && rProj.sy < h - 40;
+      if (!raftVisible) {
+        this.placeEdgeMarker(
+          this.raftReturnEl,
+          0,
+          0,
+          focusX,
+          focusZ,
+          `⛵ 木筏 ${Math.round(distFromRaft)}m`,
+          false
+        );
+      } else {
+        hideRaft();
+      }
+    } else {
+      hideRaft();
+    }
+  }
+
   private disposeSpriteTextures(): void {
     const seen = new Set<THREE.Texture>();
     const visit = (val: unknown): void => {
@@ -2815,6 +3024,8 @@ export class GameRenderer {
     this.sharkHpEl.remove();
     this.hoverBadgeEl.remove();
     this.interactBadgeEl.remove();
+    this.navMarkerEl.remove();
+    this.raftReturnEl.remove();
     this.playerRippleTimers.clear();
     this.processedEventIds.clear();
     this.playerTransforms.clear();

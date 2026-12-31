@@ -7,24 +7,33 @@ import {
   tileToWorld,
   TILE_SIZE,
 } from '../../shared/constants';
-import { BIOMES } from '../../shared/data/biomes';
+import { getTradingPostOffset } from '../../shared/systems/collision';
 import type {
   EquipSlot,
   FloorLevel,
   GameSnapshot,
+  IslandEntity,
   PlayerState,
   StationKind,
 } from '../../shared/types';
 import { EntityInterpolationBuffer } from '../interpolation';
 import {
   disposeCreatureSpriteCache,
+  disposeIslandTerrainCache,
   disposeStationSpriteCache,
   disposeWorldSpriteCache,
   getEnemyTexture,
   getEquipmentOverlayTexture,
+  getIslandCliffColor,
+  getIslandFoamTexture,
+  getIslandLandmarkTexture,
+  getIslandReefTexture,
+  getIslandTerrainTexture,
+  getIslandTerraceTexture,
   getLivestockTexture,
   getStationTexture,
   getWorldNodeTexture,
+  type IslandLandmarkKind,
   type SpriteLibrary,
 } from '../sprites';
 
@@ -60,12 +69,32 @@ interface ExtStationLabel {
   visible: boolean;
 }
 
+interface IslandVisualAssembly {
+  root: THREE.Group;
+  reef: THREE.Mesh;
+  foam: THREE.Mesh;
+  cliff: THREE.Mesh;
+  topCap: THREE.Mesh;
+  terraceCliff: THREE.Mesh | null;
+  terraceTop: THREE.Mesh | null;
+  landmark: THREE.Mesh | null;
+  tradingPost: THREE.Mesh | null;
+  landmarkKind: IslandLandmarkKind | null;
+}
 interface ExtraSharkVis {
   group: THREE.Group;
   fin: THREE.Mesh;
   head: THREE.Mesh;
   finMat: THREE.MeshBasicMaterial;
   headMat: THREE.MeshBasicMaterial;
+}
+
+function pickIslandLandmarkKind(isl: IslandEntity): IslandLandmarkKind {
+  if (isl.storyId) return isl.storyId;
+  if (isl.biome === 'ocean') return 'abandonedMast';
+  if (isl.biome === 'evergreen') return 'evergreenTotem';
+  if (isl.biome === 'arctic') return 'arcticSpire';
+  return 'tropicalCairn';
 }
 
 /**
@@ -85,8 +114,23 @@ export class WorldRenderExtension {
   private labelsRoot: HTMLDivElement | null;
   private sprites: SpriteLibrary | null;
 
-  private islandDiscGeo = new THREE.CylinderGeometry(1, 1.08, 0.7, 20);
-  private reefDiscGeo = new THREE.CylinderGeometry(1, 1, 0.14, 20);
+  private islandCliffGeo = new THREE.CylinderGeometry(0.86, 0.94, 0.44, 24, 1, true);
+  private islandPlaneGeo = (() => {
+    const g = new THREE.PlaneGeometry(2.0, 2.0);
+    g.rotateX(-Math.PI / 2);
+    return g;
+  })();
+  private islandTerraceCliffGeo = new THREE.CylinderGeometry(0.42, 0.49, 0.34, 18, 1, true);
+  private landmarkGeo = (() => {
+    const g = new THREE.PlaneGeometry(3.4, 3.95);
+    g.translate(0, 1.9, 0);
+    return g;
+  })();
+  private tradingPostGeo = (() => {
+    const g = new THREE.PlaneGeometry(2.6, 3.0);
+    g.translate(0, 1.45, 0);
+    return g;
+  })();
   private spriteGeo = new THREE.PlaneGeometry(1.8, 2.0);
   private equipGeo = new THREE.PlaneGeometry(1.38, 1.82);
   private armorTrimGeo = new THREE.BoxGeometry(TILE_SIZE + 0.08, 0.34, TILE_SIZE + 0.08);
@@ -100,7 +144,6 @@ export class WorldRenderExtension {
   private sharkHeadGeo = new THREE.PlaneGeometry(2.0, 2.0);
 
   private islandMats = new Map<string, THREE.MeshBasicMaterial>();
-  private reefMat = new THREE.MeshBasicMaterial({ color: '#2b5f66', transparent: true, opacity: 0.58 });
   private armorMat = new THREE.MeshBasicMaterial({ color: '#7a8a96', wireframe: true });
   private projMat = new THREE.MeshBasicMaterial({ color: '#f0e2a8' });
   private baitMat = new THREE.MeshBasicMaterial({ color: '#c46050' });
@@ -116,7 +159,7 @@ export class WorldRenderExtension {
   });
   private sharedMats = new Map<string, THREE.MeshBasicMaterial>();
 
-  private islandMeshes = new Map<string, { disc: THREE.Mesh; reef: THREE.Mesh }>();
+  private islandMeshes = new Map<string, IslandVisualAssembly>();
   private nodeMeshes = new Map<number, THREE.Mesh>();
   private stationMeshes = new Map<string, THREE.Mesh>();
   private overlayTileMeshes = new Map<string, THREE.Mesh>();
@@ -243,6 +286,132 @@ export class WorldRenderExtension {
     }
   }
 
+  private getIslandFlatMat(
+    key: string,
+    tex: THREE.CanvasTexture,
+    opts?: { transparent?: boolean; opacity?: number; alphaTest?: number; depthWrite?: boolean }
+  ): THREE.MeshBasicMaterial {
+    let m = this.islandMats.get(key);
+    if (!m) {
+      m = new THREE.MeshBasicMaterial({
+        map: tex,
+        transparent: opts?.transparent ?? true,
+        opacity: opts?.opacity ?? 1,
+        alphaTest: opts?.alphaTest ?? 0.04,
+        depthWrite: opts?.depthWrite ?? true,
+      });
+      this.islandMats.set(key, m);
+    }
+    return m;
+  }
+
+  private getIslandColorMat(color: string): THREE.MeshBasicMaterial {
+    const k = `cliff_${color}`;
+    let m = this.islandMats.get(k);
+    if (!m) {
+      m = new THREE.MeshBasicMaterial({ color });
+      this.islandMats.set(k, m);
+    }
+    return m;
+  }
+
+  private getOrCreateIslandVisual(isl: IslandEntity): IslandVisualAssembly {
+    let entry = this.islandMeshes.get(isl.id);
+    if (entry) return entry;
+
+    const root = new THREE.Group();
+    const isAbandoned = isl.biome === 'ocean';
+    const hasTerrace = !isAbandoned && isl.radius >= 12.5;
+    const variant = Math.abs(isl.seed) % 8;
+
+    const reefTex = getIslandReefTexture(isl.biome, isl.seed);
+    const reefMat = this.getIslandFlatMat(`reef_${isl.biome}_${Math.abs(isl.seed) % 4}`, reefTex, {
+      transparent: true,
+      opacity: 0.84,
+      alphaTest: 0.02,
+      depthWrite: false,
+    });
+    const reef = new THREE.Mesh(this.islandPlaneGeo, reefMat);
+    reef.position.y = -0.14;
+    reef.renderOrder = 1;
+
+    const foamTex = getIslandFoamTexture(isl.seed, 0);
+    const foamMat = this.getIslandFlatMat(`foam_${variant}_0`, foamTex, {
+      transparent: true,
+      opacity: 0.88,
+      alphaTest: 0.02,
+      depthWrite: false,
+    });
+    const foam = new THREE.Mesh(this.islandPlaneGeo, foamMat);
+    foam.position.y = 0.05;
+    foam.renderOrder = 2;
+
+    const cliffCol = getIslandCliffColor(isl.biome);
+    const cliff = new THREE.Mesh(this.islandCliffGeo, this.getIslandColorMat(cliffCol));
+    cliff.position.y = 0.22;
+
+    const topTex = getIslandTerrainTexture(isl.biome, isl.seed);
+    const topMat = this.getIslandFlatMat(`top_${isl.biome}_${variant}`, topTex, {
+      transparent: true,
+      opacity: 1,
+      alphaTest: 0.12,
+      depthWrite: true,
+    });
+    const topCap = new THREE.Mesh(this.islandPlaneGeo, topMat);
+    topCap.position.y = 0.45;
+    topCap.renderOrder = 3;
+
+    root.add(reef, foam, cliff, topCap);
+
+    let terraceCliff: THREE.Mesh | null = null;
+    let terraceTop: THREE.Mesh | null = null;
+    if (hasTerrace) {
+      terraceCliff = new THREE.Mesh(this.islandTerraceCliffGeo, this.getIslandColorMat(cliffCol));
+      terraceCliff.position.set(0, 0.62, -0.08);
+      const terTex = getIslandTerraceTexture(isl.biome, isl.seed);
+      const terMat = this.getIslandFlatMat(`ter_${isl.biome}_${variant}`, terTex, {
+        transparent: true,
+        opacity: 1,
+        alphaTest: 0.12,
+        depthWrite: true,
+      });
+      terraceTop = new THREE.Mesh(this.islandPlaneGeo, terMat);
+      terraceTop.position.set(0, 0.80, -0.08);
+      terraceTop.renderOrder = 4;
+      root.add(terraceCliff, terraceTop);
+    }
+
+    const landmarkKind = pickIslandLandmarkKind(isl);
+    const lmTex = getIslandLandmarkTexture(landmarkKind, 0);
+    const lmMat = this.getSpriteMat(`lm_${landmarkKind}_0`, lmTex);
+    const landmark = new THREE.Mesh(this.landmarkGeo, lmMat);
+    root.add(landmark);
+
+    let tradingPost: THREE.Mesh | null = null;
+    if (isl.hasTradingPost) {
+      const tpTex = getIslandLandmarkTexture('tradingPost', 0);
+      const tpMat = this.getSpriteMat('lm_tradingPost_0', tpTex);
+      tradingPost = new THREE.Mesh(this.tradingPostGeo, tpMat);
+      root.add(tradingPost);
+    }
+
+    this.group.add(root);
+    entry = {
+      root,
+      reef,
+      foam,
+      cliff,
+      topCap,
+      terraceCliff,
+      terraceTop,
+      landmark,
+      tradingPost,
+      landmarkKind,
+    };
+    this.islandMeshes.set(isl.id, entry);
+    return entry;
+  }
+
   update(
     snap: GameSnapshot,
     me: PlayerState | undefined,
@@ -288,35 +457,77 @@ export class WorldRenderExtension {
       this.interp.prune(aliveInterp);
     }
 
-    // 1. Islands & Reefs & Animated World Nodes (using 60fps smoothRaftX/Z so islands NEVER jump at 10Hz!)
+    // 1. Multi-layer 2.5D Procedural Islands, Reefs, Shoreline Foam, Landmarks & World Nodes
     const seenIslands = new Set<string>();
     const seenNodes = new Set<number>();
 
     for (const isl of snap.islands) {
       seenIslands.add(isl.id);
       const { lx, lz } = oceanWorldToLocal(isl.wx, isl.wz, smoothRaftX, smoothRaftZ, snap.nav.raftHeading);
-      let entry = this.islandMeshes.get(isl.id);
-      if (!entry) {
-        const biomeCol = BIOMES[isl.biome].groundColor;
-        let iMat = this.islandMats.get(biomeCol);
-        if (!iMat) {
-          iMat = new THREE.MeshBasicMaterial({ color: biomeCol });
-          this.islandMats.set(biomeCol, iMat);
-        }
-        const disc = new THREE.Mesh(this.islandDiscGeo, iMat);
-        const reef = new THREE.Mesh(this.reefDiscGeo, this.reefMat);
-        this.group.add(disc);
-        this.group.add(reef);
-        entry = { disc, reef };
-        this.islandMeshes.set(isl.id, entry);
-      }
-      const sinkY = (isl.sinkProgress ?? 0) * -0.95;
+      const entry = this.getOrCreateIslandVisual(isl);
+      const sink = isl.sinkProgress ?? 0;
+      const sinkY = sink * -0.95;
       const landR = Math.max(2.2, isl.radius * 0.96);
-      entry.disc.position.set(lx, 0.1 + sinkY, lz);
-      entry.disc.scale.set(landR, 1, landR);
-      entry.reef.position.set(lx, diving ? 0.02 : -0.18, lz);
-      entry.reef.scale.set(isl.radius + 7, 1, isl.radius + 7);
-      entry.reef.visible = diving || Math.hypot(lx, lz) < 42;
+      const foamFrame: 0 | 1 = Math.floor(smoothTime * 2.1 + (isl.seed % 7)) % 2 === 0 ? 0 : 1;
+      const variant = Math.abs(isl.seed) % 8;
+
+      entry.root.position.set(lx, sinkY, lz);
+      if (isl.biome === 'ocean') {
+        // Gentle tilt as abandoned raft sinks
+        entry.root.rotation.set(sink * 0.16, 0, Math.sin(smoothTime * 1.4 + isl.seed) * 0.04 + sink * 0.12);
+      } else {
+        entry.root.rotation.set(0, 0, 0);
+      }
+
+      // Submerged shoal/coral bed rises cleanly when diving
+      const reefR = isl.radius + 7.2;
+      entry.reef.position.y = diving ? 0.02 - sinkY : -0.14;
+      entry.reef.scale.set(reefR, 1, reefR);
+      entry.reef.visible = diving || Math.hypot(lx, lz) < 62;
+
+      // Animated pixel-art surf collar lapping the irregular coastline
+      const foamTex = getIslandFoamTexture(isl.seed, foamFrame);
+      entry.foam.material = this.getIslandFlatMat(`foam_${variant}_${foamFrame}`, foamTex, {
+        transparent: true,
+        opacity: 0.88,
+        alphaTest: 0.02,
+        depthWrite: false,
+      });
+      const surfPulse = 1.0 + Math.sin(smoothTime * 2.4 + isl.seed * 0.3) * 0.028;
+      const foamScale = landR * 1.15 * surfPulse;
+      entry.foam.position.y = Math.max(-sinkY + 0.03, 0.04);
+      entry.foam.scale.set(foamScale, 1, foamScale);
+
+      // Coastal cliff skirt & organic pixel-art top terrain (top cap sits at y = 0.45 matching groundTopY)
+      entry.cliff.scale.set(landR, 1, landR);
+      entry.topCap.scale.set(landR * 1.08, 1, landR * 1.08);
+
+      // Raised 2.5D hill terrace on large/evergreen/arctic/story islands
+      if (entry.terraceCliff && entry.terraceTop) {
+        entry.terraceCliff.scale.set(landR, 1, landR);
+        entry.terraceTop.scale.set(landR * 0.56, 1, landR * 0.56);
+      }
+
+      // Recognizable 2.5D landmark billboard (story monument / cairn / totem / glacier / snapped mast)
+      if (entry.landmark && entry.landmarkKind) {
+        const lmTex = getIslandLandmarkTexture(entry.landmarkKind, animFrame);
+        entry.landmark.material = this.getSpriteMat(`lm_${entry.landmarkKind}_${animFrame}`, lmTex);
+        const lmY = entry.terraceTop ? 0.82 : 0.46;
+        const lmScale = isl.storyId ? 1.38 : isl.biome === 'ocean' ? 0.92 : 1.02;
+        const lmOffsetZ = isl.storyId ? -isl.radius * 0.24 : -isl.radius * 0.12;
+        entry.landmark.position.set(0, lmY, lmOffsetZ);
+        entry.landmark.scale.setScalar(lmScale);
+        if (this.camera) entry.landmark.quaternion.copy(this.camera.quaternion);
+      }
+
+      // Dedicated Trading Post kiosk sprite at authoritative getTradingPostOffset(isl)!
+      if (entry.tradingPost) {
+        const tpOff = getTradingPostOffset(isl);
+        const tpTex = getIslandLandmarkTexture('tradingPost', animFrame);
+        entry.tradingPost.material = this.getSpriteMat(`lm_tradingPost_${animFrame}`, tpTex);
+        entry.tradingPost.position.set(tpOff.localX, 0.46, tpOff.localZ);
+        if (this.camera) entry.tradingPost.quaternion.copy(this.camera.quaternion);
+      }
 
       for (const n of isl.nodes) {
         if (n.harvested) continue;
@@ -335,7 +546,7 @@ export class WorldRenderExtension {
             ? animFrame
             : 0;
         const tex = getWorldNodeTexture(n.kind, nf);
-        const op = n.submerged && !diving ? 0.45 : 1;
+        const op = n.submerged && !diving ? 0.48 : 1;
         const mat = this.getSpriteMat(`node_${n.kind}_${nf}`, tex, op);
         let nm = this.nodeMeshes.get(n.id);
         if (!nm) {
@@ -345,7 +556,12 @@ export class WorldRenderExtension {
         } else {
           nm.material = mat;
         }
-        nm.position.set(lx + n.localX, n.submerged ? 0.25 : 1.1 + sinkY, lz + n.localZ);
+        const onTerrace =
+          !n.submerged &&
+          entry.terraceTop !== null &&
+          Math.hypot(n.localX, n.localZ + 0.08) < landR * 0.44;
+        const nodeY = n.submerged ? 0.25 : (onTerrace ? 1.48 : 1.18) + sinkY;
+        nm.position.set(lx + n.localX, nodeY, lz + n.localZ);
         if (this.camera) nm.quaternion.copy(this.camera.quaternion);
         else nm.rotation.set(-0.55, 0, 0);
       }
@@ -353,8 +569,7 @@ export class WorldRenderExtension {
 
     for (const [id, entry] of this.islandMeshes.entries()) {
       if (!seenIslands.has(id)) {
-        this.group.remove(entry.disc);
-        this.group.remove(entry.reef);
+        this.group.remove(entry.root);
         this.islandMeshes.delete(id);
       }
     }
@@ -865,8 +1080,11 @@ export class WorldRenderExtension {
 
   dispose(): void {
     this.scene.remove(this.group);
-    this.islandDiscGeo.dispose();
-    this.reefDiscGeo.dispose();
+    this.islandCliffGeo.dispose();
+    this.islandPlaneGeo.dispose();
+    this.islandTerraceCliffGeo.dispose();
+    this.landmarkGeo.dispose();
+    this.tradingPostGeo.dispose();
     this.spriteGeo.dispose();
     this.equipGeo.dispose();
     this.armorTrimGeo.dispose();
@@ -878,7 +1096,6 @@ export class WorldRenderExtension {
     this.warnRingGeo.dispose();
     this.sharkFinGeo.dispose();
     this.sharkHeadGeo.dispose();
-    this.reefMat.dispose();
     this.armorMat.dispose();
     this.projMat.dispose();
     this.baitMat.dispose();
@@ -901,6 +1118,7 @@ export class WorldRenderExtension {
     this.extLabels.clear();
     for (const m of this.islandMats.values()) m.dispose();
     for (const m of this.sharedMats.values()) m.dispose();
+    disposeIslandTerrainCache();
     disposeStationSpriteCache();
     disposeWorldSpriteCache();
     disposeCreatureSpriteCache();

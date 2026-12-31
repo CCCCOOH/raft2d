@@ -16,6 +16,7 @@ import type {
   IslandEntity,
   NavigationState,
   PlayerEquipment,
+  SurfaceZone,
   TileState,
   WorldNode,
 } from '../types.js';
@@ -29,6 +30,28 @@ export interface IslandCollider {
   shoalRadius: number;
   groundTopY: number;
   active: boolean;
+}
+
+/**
+ * Deterministic Trading Post kiosk offset on an island (relative to island center).
+ * Placed away from (0,0) so it NEVER blocks story consoles or central island loot!
+ */
+export function getTradingPostOffset(island: Pick<IslandEntity, 'radius' | 'seed' | 'storyId'>): {
+  localX: number;
+  localZ: number;
+} {
+  if (island.storyId) {
+    return {
+      localX: Math.round(island.radius * 0.44 * 10) / 10,
+      localZ: Math.round(-island.radius * 0.32 * 10) / 10,
+    };
+  }
+  const ang = ((island.seed % 360) * Math.PI) / 180;
+  const dist = Math.max(3.2, island.radius * 0.42);
+  return {
+    localX: Math.round(Math.cos(ang) * dist * 10) / 10,
+    localZ: Math.round(Math.sin(ang) * dist * 10) / 10,
+  };
 }
 
 /**
@@ -389,6 +412,7 @@ export interface PlayerMoveStepResult {
   floor: FloorLevel;
   inWater: boolean;
   diving: boolean;
+  surface: SurfaceZone;
   moved: boolean;
   onIsland: IslandCollider | null;
 }
@@ -401,6 +425,7 @@ export interface PlayerMoveStepResult {
  * - Diving players NEVER clip inside an island's solid underwater rock core
  * - Land players slide smoothly around tree trunks / vine barriers / pillars
  * - Leaving 2F deck edge drops cleanly to 1F / water
+ * - Mutual-exclusion 4-zone surface state machine (deck / island / shallow / deep)
  * - Entering/exiting island shore and raft deck stays jitter-free
  */
 export function resolvePlayerMovementShared(inp: PlayerMoveStepInput): PlayerMoveStepResult {
@@ -420,12 +445,11 @@ export function resolvePlayerMovementShared(inp: PlayerMoveStepInput): PlayerMov
 
   let curTile = tileAt(x, z, floor);
   let onIsland = !curTile && floor === 0 ? getDryIslandAtLocal(x, z, inp.nav, inp.islands) : null;
-  // If player is diving and somehow overlaps island core, keep them diving & push out below
+  // Mutual exclusion: deck & dry island never allow diving; diving players stay underwater
+  // and are pushed outside island core below so they never flicker between deep & island.
   let inWater = !curTile && (!onIsland || diving);
   if (!inWater) {
     diving = false;
-  } else if (inp.diveHeld) {
-    diving = true;
   }
 
   let mx = inp.mx;
@@ -510,7 +534,7 @@ export function resolvePlayerMovementShared(inp: PlayerMoveStepInput): PlayerMov
     }
   }
 
-  // Re-evaluate final deck / island / water state after collision projection
+  // Re-evaluate final deck / island / shallow / deep surface state after collision projection
   if (floor === 1 && !tileAt(x, z, 1)) {
     floor = 0;
   }
@@ -521,7 +545,15 @@ export function resolvePlayerMovementShared(inp: PlayerMoveStepInput): PlayerMov
     diving = false;
   }
 
-  return { x, z, vx, vz, floor, inWater, diving, moved, onIsland };
+  const surface: SurfaceZone = curTile
+    ? 'deck'
+    : onIsland
+      ? 'island'
+      : diving
+        ? 'deep'
+        : 'shallow';
+
+  return { x, z, vx, vz, floor, inWater, diving, surface, moved, onIsland };
 }
 
 /**

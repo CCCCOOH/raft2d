@@ -1,3 +1,8 @@
+> **P0 项目红线（详见 [`AGENTS.md`](./AGENTS.md) 与 [`DECISIONS.md`](./DECISIONS.md)）**
+> - **项目定位**：2–4 人联机的 2D/2.5D《Raft》1:1 复刻（《饥荒》式 2.5D 像素美术，100% 代码生成资产，零外部图片）。
+> - **原作兜底原则（零反问）**：未写明细节一律对照《Raft》原作推演并最小化适配到 2D 联机，假设记录于 `DECISIONS.md`。
+> - **零烂摊子 / 手感 / 岛屿闭环 / 美术一致红线**：严禁占位提示、空回调、联机松键抽搐回弹、断链岛屿交互或风格割裂的程序化资产。
+
 # 纸片漂流 · Raft2D (完整版 2.5D 联机生存游戏)
 
 零外部图片与音频素材、纯代码程序化像素画（Don't Starve 手绘纸片风）与 Web Audio API 合成的 **2.5D 联机合作海上漂流生存游戏**，基于 Node.js + `ws` 20Hz 权威模拟与 Three.js GLSL 海面 Shader。
@@ -8,11 +13,12 @@
   - `src/shared/systems/{navigation,world,diving,building,farming,livestock,power,combat,story,save}.ts` — 10 大领域系统模块化拆分
   - `src/shared/simulation.ts` — 统一仿真编排器
 - **渲染与美术层** (`src/client/`):
-  - `src/client/sprites/{core,procedural,index}.ts` — 程序化 `PixelBuffer` 像素角色、设施、岛屿、动物与怪物
-  - `src/client/render/{core,worldExtension,atmosphere,index}.ts` — 2.5D 渲染池、2F 半透明剔除、昼夜/水下/天气叠加层
+  - `src/client/sprites/{core,items,stations,world,islandTerrain,creatures,characters,index}.ts` — 程序化 `PixelBuffer` 像素角色、设施、多层 2.5D 岛屿地形与地标、动物与怪物
+  - `src/client/render/{core,worldExtension,atmosphere,index}.ts` — 2.5D 渲染池、2F 半透明剔除、视觉地平线导航标记、昼夜/水下/天气叠加层
+  - `src/client/prediction.ts` & `src/client/interpolation.ts` — 木筏局部坐标预测、松键零抽搐锁（Stop-Lock）、死区阻尼纠偏与实体插值缓冲
   - `src/client/oceanShader.ts` — GLSL 海面波浪、动态风向/航速/天气/水下散射与昼夜着色器
   - `src/client/sound.ts` — 零依赖 Web Audio 程序化音效引擎
-  - `src/client/ui/{core,panels,index}.ts` — 基于脏哈希的增量 DOM 更新 UI（大厅 5 难度/存档导入、遥测条、笔记本、雷达、贸易站、烹饪锅、引擎控台、全设施建造图鉴）
+  - `src/client/ui/{core,panels,radarScope,chat,debugPanel,index}.ts` — 基于脏哈希的增量 DOM 更新 UI（大厅 5 难度/存档导入/主线角色、倒地复活栏、遥测条、笔记本、雷达、贸易站、烹饪锅、引擎控台、全 58 设施建造图鉴）
 - **持久化服务端** (`server/index.ts`):
   - 自动落盘至 `data/saves/<roomCode>.json`（每 30s 及退出优雅刷新）
   - HTTP `/api/save/:roomCode` 一键导出世界存档 JSON

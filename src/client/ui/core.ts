@@ -6,6 +6,7 @@ import {
   COSTS,
   CRAFT_RECIPES,
   DEMOLISH_CONFIG,
+  DIFFICULTY_CONFIGS,
   ECONOMY_CONFIG,
   ITEMS,
   RESEARCH_ITEMS,
@@ -23,6 +24,7 @@ import {
   formatFuelOptionsText,
   formatRefundText,
   isBlueprintUnlocked,
+  oceanWorldToLocal,
   tileToWorld,
 } from '../../shared/constants';
 import type {
@@ -100,6 +102,8 @@ export interface UIActions {
   onEquipItem: (slotIndex: number) => void;
   onUnequipItem: (equipSlot: EquipSlot) => void;
   onCloseChest: () => void;
+  onGiveUpRevive: () => void;
+  onOpenFullBuildDrawer: () => void;
   onRestart: () => void;
   onCopyInvite: (roomCode: string) => void;
 }
@@ -177,7 +181,9 @@ export class GameUI {
   private lobbyOverlay!: HTMLDivElement;
   private nameInput!: HTMLInputElement;
   private roomInput!: HTMLInputElement;
+  private charGridEl!: HTMLDivElement;
   private charCards: HTMLButtonElement[] = [];
+  private lastUnlockedCharsHash = '';
   private lobbyStatus!: HTMLDivElement;
   private lobbyError!: HTMLDivElement;
   private lobbyStartBtn!: HTMLButtonElement;
@@ -203,6 +209,8 @@ export class GameUI {
   private buildModePill!: HTMLDivElement;
   private toastEl!: HTMLDivElement;
   private toastHideTimer: number | null = null;
+  private downedBarEl!: HTMLDivElement;
+  private lastDownedHash = '';
   private contextPill!: HTMLDivElement;
   private smelterQuickBar!: HTMLDivElement;
   private hotbarGrid!: HTMLDivElement;
@@ -614,6 +622,12 @@ export class GameUI {
     this.toastEl = document.createElement('div');
     this.toastEl.className = 'hud-toast hidden';
 
+    this.downedBarEl = document.createElement('div');
+    this.downedBarEl.className = 'ink-box downed-action-bar hidden';
+    this.downedBarEl.style.cssText =
+      'display:none;align-items:center;gap:10px;padding:7px 12px;margin-bottom:6px;' +
+      'background:rgba(56,24,20,0.95);border:2px solid #151210;border-radius:6px;color:#f5d6c6;font-size:12px;';
+
     this.smelterQuickBar = document.createElement('div');
     this.smelterQuickBar.className = 'smelter-quickbar';
 
@@ -662,7 +676,14 @@ export class GameUI {
 
     sideBtns.append(this.invBtn, this.handbookBtn, this.quickTileBtn, this.quickDemolishBtn);
     hotbarRow.append(hotbarWrap, sideBtns);
-    bottomCenter.append(this.toastEl, this.buildModePill, this.smelterQuickBar, this.contextPill, hotbarRow);
+    bottomCenter.append(
+      this.toastEl,
+      this.downedBarEl,
+      this.buildModePill,
+      this.smelterQuickBar,
+      this.contextPill,
+      hotbarRow
+    );
 
     this.hudWrap.append(hudTop, this.helpPopover, vitalsBox, bottomCenter);
 
@@ -839,24 +860,8 @@ export class GameUI {
     charLabel.textContent = '选择你的纸片人';
     const charGrid = document.createElement('div');
     charGrid.className = 'char-grid';
-    this.charCards = [];
-    for (let i = 0; i < 4; i++) {
-      const cc = document.createElement('button');
-      cc.className = `char-card${i === this.selectedChar ? ' selected' : ''}`;
-      cc.type = 'button';
-      cc.appendChild(cloneCanvas(this.sprites.characters[i].portraitCanvas));
-      const nm = document.createElement('span');
-      nm.textContent = CHARACTER_NAMES[i];
-      cc.appendChild(nm);
-      cc.addEventListener('click', () => {
-        this.selectedChar = i;
-        this.charCards.forEach((c, idx) => c.classList.toggle('selected', idx === i));
-        const prof = this.getProfile();
-        this.actions.onProfileChange(prof.name, prof.charIndex);
-      });
-      charGrid.appendChild(cc);
-      this.charCards.push(cc);
-    }
+    this.charGridEl = charGrid;
+    this.rebuildLobbyChars([0, 1, 2, 3]);
 
     this.lobbyCrew = document.createElement('div');
     this.lobbyCrew.className = 'crew-list';
@@ -933,6 +938,35 @@ export class GameUI {
       this.lobbyOverlay,
       this.gameoverOverlay
     );
+  }
+
+  private rebuildLobbyChars(unlockedChars: ReadonlyArray<number>): void {
+    const validIndices = unlockedChars.filter((i) => i >= 0 && i < CHARACTER_NAMES.length);
+    const list = validIndices.length > 0 ? validIndices : [0, 1, 2, 3];
+    const hash = list.join(',');
+    if (hash === this.lastUnlockedCharsHash) return;
+    this.lastUnlockedCharsHash = hash;
+    this.charGridEl.innerHTML = '';
+    this.charCards = [];
+    for (const charIdx of list) {
+      const cc = document.createElement('button');
+      cc.className = `char-card${charIdx === this.selectedChar ? ' selected' : ''}`;
+      cc.type = 'button';
+      cc.dataset.charIndex = String(charIdx);
+      const sp = this.sprites.characters[charIdx % this.sprites.characters.length];
+      cc.appendChild(cloneCanvas(sp.portraitCanvas));
+      const nm = document.createElement('span');
+      nm.textContent = CHARACTER_NAMES[charIdx];
+      cc.appendChild(nm);
+      cc.addEventListener('click', () => {
+        this.selectedChar = charIdx;
+        this.charCards.forEach((c) => c.classList.toggle('selected', Number(c.dataset.charIndex) === charIdx));
+        const prof = this.getProfile();
+        this.actions.onProfileChange(prof.name, prof.charIndex);
+      });
+      this.charGridEl.appendChild(cc);
+      this.charCards.push(cc);
+    }
   }
 
   private buildSettingsOverlay(): HTMLDivElement {
@@ -1100,12 +1134,16 @@ export class GameUI {
       ],
       [`滚轮 / ${keybindings.getLabel('zoomIn')}${keybindings.getLabel('zoomOut')}`, '视角缩放'],
       [`${keybindings.getLabel('hotbar1')}–${keybindings.getLabel('hotbar0')}`, '切换快捷栏'],
-      [keybindings.getLabel('interact'), '交互 / 开箱 / 救援'],
-      [keybindings.getLabel('eatFood'), '快捷吃肉'],
-      [keybindings.getLabel('inventory'), '背包'],
+      [keybindings.getLabel('dive'), '入水后下潜 / 上浮'],
+      [keybindings.getLabel('floorToggle'), '楼梯旁切换 1F / 2F'],
+      [keybindings.getLabel('interact'), '交互 / 开箱 / 采集 / 救援'],
+      [keybindings.getLabel('eatFood'), '快捷进食'],
+      [keybindings.getLabel('inventory'), '背包与装备'],
       [keybindings.getLabel('handbook'), '制作 / 建造 / 研究'],
+      [keybindings.getLabel('notebook'), '航海笔记本 (主线频率)'],
       [keybindings.getLabel('buildTile'), '扩建 / 修复模式'],
       [keybindings.getLabel('demolish'), '拆除模式'],
+      ['Enter', '房间联机聊天'],
       [`左键 / 右键`, '使用工具·放置 / 取消·快收'],
       [keybindings.getLabel('settings'), '自定义改键'],
     ];
@@ -1265,7 +1303,8 @@ export class GameUI {
       this.handbookOverlay.classList.add('hidden');
       this.settingsOverlay.classList.add('hidden');
       this.helpPopover.classList.add('hidden');
-      const lobbyHash = `${snapshot.phase}|${snapshot.players.map((p) => `${p.id}:${p.name}:${p.charIndex}`).join(',')}`;
+      this.rebuildLobbyChars(snapshot.story.unlockedChars);
+      const lobbyHash = `${snapshot.phase}|${snapshot.story.unlockedChars.join(',')}|${snapshot.players.map((p) => `${p.id}:${p.name}:${p.charIndex}`).join(',')}`;
       if (lobbyHash !== this.lastLobbyHash) {
         this.lastLobbyHash = lobbyHash;
         this.lobbyCrew.innerHTML = '';
@@ -1273,7 +1312,7 @@ export class GameUI {
           const chip = document.createElement('span');
           chip.className = 'crew-chip';
           chip.style.borderColor = PALETTE.ink;
-          chip.textContent = `${p.name} · ${CHARACTER_NAMES[p.charIndex % 4]}`;
+          chip.textContent = `${p.name} · ${CHARACTER_NAMES[p.charIndex % CHARACTER_NAMES.length]}`;
           this.lobbyCrew.appendChild(chip);
         }
         this.lobbyStartBtn.textContent =
@@ -1299,6 +1338,37 @@ export class GameUI {
 
     const me = snapshot.players.find((p) => p.id === localPlayerId);
     if (!me) return;
+
+    // Honest Downed Rescue / Give-Up Bar (strictly aligned to official 5-difficulty rules!)
+    if (me.downed && snapshot.phase === 'playing') {
+      const diffCfg = DIFFICULTY_CONFIGS[snapshot.difficulty];
+      const dHash = `${snapshot.difficulty}|${diffCfg.allowSelfRespawn ? 1 : 0}|${diffCfg.keepInvOnGiveUp ? 1 : 0}`;
+      if (dHash !== this.lastDownedHash) {
+        this.lastDownedHash = dHash;
+        this.downedBarEl.innerHTML = '';
+        const msg = document.createElement('span');
+        if (diffCfg.allowSelfRespawn) {
+          msg.textContent = diffCfg.keepInvOnGiveUp
+            ? '你已倒地 · 等待队友救援，或放弃救援直接复活（保留物品）'
+            : '你已倒地 · 等待队友抱到床上无损救援，或放弃救援复活（清空背包）';
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'ink-btn copy-mini demolish-accent';
+          btn.textContent = '放弃救援复活';
+          btn.addEventListener('click', () => this.actions.onGiveUpRevive());
+          this.downedBarEl.append(msg, btn);
+        } else {
+          msg.textContent = `困难模式倒地无法自救 · 请队友按 [${keybindings.getLabel('interact')}] 抱起放到床上无损救援`;
+          this.downedBarEl.appendChild(msg);
+        }
+      }
+      this.downedBarEl.style.display = 'flex';
+      this.downedBarEl.classList.remove('hidden');
+    } else if (this.lastDownedHash !== '') {
+      this.lastDownedHash = '';
+      this.downedBarEl.style.display = 'none';
+      this.downedBarEl.classList.add('hidden');
+    }
 
     this.updateVital('hunger', me.hunger, me.bonusHunger);
     this.updateVital('thirst', me.thirst, me.bonusThirst);
@@ -1946,6 +2016,29 @@ export class GameUI {
           }
         }
       }
+      if (!prompt && me.inWater) {
+        const diveKey = keybindings.getLabel('dive');
+        const nearReef = snapshot.islands.some((isl) => {
+          const { lx, lz } = oceanWorldToLocal(
+            isl.wx,
+            isl.wz,
+            snapshot.nav.raftX,
+            snapshot.nav.raftZ,
+            snapshot.nav.raftHeading
+          );
+          return Math.hypot(lx - me.x, lz - me.z) <= isl.radius + 14;
+        });
+        if (me.diving) {
+          prompt =
+            me.oxygen < 35
+              ? `[${diveKey}] 氧气不足！立即上浮换气`
+              : nearReef
+                ? `[${eKey}] 或持钩左键采集海底资源 · [${diveKey}] 上浮`
+                : `[${diveKey}] 浮出水面`;
+        } else if (nearReef) {
+          prompt = `[${diveKey}] 下潜探索海底礁石资源`;
+        }
+      }
       if (!prompt && me.hunger < 45 && hasMeat) {
         prompt = `[${fKey}] 吃生肉 (+12饱食)`;
       }
@@ -2057,6 +2150,20 @@ export class GameUI {
     }
 
     if (this.handbookTab === 'build') {
+      const fullBanner = document.createElement('div');
+      fullBanner.className = 'hb-notice';
+      fullBanner.style.cssText =
+        'display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;';
+      const fullTxt = document.createElement('span');
+      fullTxt.textContent = '此处展示核心基础建筑；船帆、锚、引擎、2F、农耕与雷达等全部 58 种设施在全图鉴中：';
+      const fullBtn = document.createElement('button');
+      fullBtn.type = 'button';
+      fullBtn.className = 'ink-btn copy-mini primary';
+      fullBtn.textContent = '打开全设施图鉴 (58种)';
+      fullBtn.addEventListener('click', () => this.actions.onOpenFullBuildDrawer());
+      fullBanner.append(fullTxt, fullBtn);
+      this.handbookBody.appendChild(fullBanner);
+
       for (const mode of BUILDABLE_LIST) {
         if (mode === 'none') continue;
         if (mode === 'demolish') {

@@ -84,7 +84,8 @@ const roomChat = new RoomChatUI({
     if (open) {
       keys.clear();
       leftHeld = false;
-      sendCurrentInput(true);
+      predictor.lockStop();
+      sendCurrentInput(true, 0);
     }
   },
 });
@@ -197,6 +198,15 @@ const ui = new GameUI(
       uiDirty = true;
       network.sendCloseChest();
     },
+    onGiveUpRevive: () => {
+      uiDirty = true;
+      network.sendAction('giveUpRevive');
+    },
+    onOpenFullBuildDrawer: () => {
+      ui.closeAllModals();
+      extPanels.toggleBuildDrawer();
+      uiDirty = true;
+    },
     onRestart: () => {
       sound.unlock();
       selectedHotbar = 0;
@@ -255,12 +265,16 @@ function isHoldingHook(): boolean {
   return getHeldHookId() !== null;
 }
 
-function getLocalMoveIntent(): { mx: number; mz: number; blocking: boolean } {
-  const blocking =
-    inLobbyModal ||
+function isAnyModalOpen(): boolean {
+  return (
     roomChat.isOpen() ||
     ui.isModalOpen(latestSnapshot, network.playerId) ||
-    extPanels.isAnyOpen(latestSnapshot, network.playerId);
+    extPanels.isAnyOpen(latestSnapshot, network.playerId)
+  );
+}
+
+function getLocalMoveIntent(): { mx: number; mz: number; blocking: boolean } {
+  const blocking = inLobbyModal || isAnyModalOpen();
   let mx = 0;
   let mz = 0;
   if (!blocking) {
@@ -272,7 +286,7 @@ function getLocalMoveIntent(): { mx: number; mz: number; blocking: boolean } {
   return { mx, mz, blocking };
 }
 
-function sendCurrentInput(force = false): void {
+function sendCurrentInput(force = false, recordDt = DT_FIXED): void {
   if (inLobbyModal || !latestSnapshot || latestSnapshot.phase !== 'playing') return;
   const { mx, mz, blocking } = getLocalMoveIntent();
   const aim = renderer.screenToWorld(pointerX, pointerY);
@@ -292,7 +306,10 @@ function sendCurrentInput(force = false): void {
     force
   );
   if (seq !== null) {
-    predictor.recordInput(seq, mx, mz, diveHeld, DT_FIXED);
+    predictor.recordInput(seq, mx, mz, diveHeld, recordDt);
+    if (Math.abs(mx) <= 0.01 && Math.abs(mz) <= 0.01 && recordDt === 0) {
+      predictor.lockStop(seq);
+    }
   }
 }
 
@@ -328,7 +345,7 @@ window.addEventListener('keydown', (e) => {
 
   if (inLobbyModal) return;
 
-  // Flush immediate input packet on movement keydown (eliminates 0-50ms polling wait!)
+  // Flush immediate input packet on movement keydown (dt=0 edge notify so pending never overcounts!)
   if (
     !wasPressed &&
     (k === keybindings.get('moveUp') ||
@@ -336,7 +353,7 @@ window.addEventListener('keydown', (e) => {
       k === keybindings.get('moveLeft') ||
       k === keybindings.get('moveRight'))
   ) {
-    sendCurrentInput(true);
+    sendCurrentInput(true, 0);
   }
 
   const cancelKey = keybindings.get('cancel');
@@ -360,7 +377,7 @@ window.addEventListener('keydown', (e) => {
   // Hotbar 1-0
   const hbIdx = HOTBAR_ACTION_IDS.findIndex((id) => keybindings.get(id) === k);
   if (hbIdx !== -1) {
-    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+    if (!isAnyModalOpen()) {
       selectHotbar(hbIdx);
     }
     return;
@@ -368,27 +385,41 @@ window.addEventListener('keydown', (e) => {
 
   if (k === keybindings.get('inventory')) {
     e.preventDefault();
+    if (extPanels.isAnyOpen(latestSnapshot, network.playerId)) extPanels.closeAll();
     ui.toggleInventory();
+    predictor.lockStop();
+    sendCurrentInput(true, 0);
     uiDirty = true;
   } else if (k === keybindings.get('handbook')) {
     e.preventDefault();
+    if (extPanels.isAnyOpen(latestSnapshot, network.playerId)) extPanels.closeAll();
     ui.toggleHandbook();
+    predictor.lockStop();
+    sendCurrentInput(true, 0);
     uiDirty = true;
   } else if (k === keybindings.get('notebook')) {
     e.preventDefault();
+    if (ui.isModalOpen(latestSnapshot, network.playerId)) {
+      ui.closeAllModals();
+      network.sendCloseChest();
+    }
     extPanels.toggleNotebook();
+    predictor.lockStop();
+    sendCurrentInput(true, 0);
     uiDirty = true;
   } else if (k === keybindings.get('dive')) {
-    if (!ui.isModalOpen(latestSnapshot, network.playerId) && !extPanels.isAnyOpen(latestSnapshot, network.playerId)) {
-      predictor.toggleLocalDive();
+    if (!e.repeat && !isAnyModalOpen()) {
+      const toggled = predictor.toggleLocalDive();
       network.sendAction('toggleDive');
+      if (toggled) sendCurrentInput(true, 0);
     }
   } else if (k === keybindings.get('floorToggle')) {
-    if (!ui.isModalOpen(latestSnapshot, network.playerId) && !extPanels.isAnyOpen(latestSnapshot, network.playerId)) {
+    if (!e.repeat && !isAnyModalOpen()) {
       network.sendAction('toggleFloor');
     }
   } else if (k === keybindings.get('settings')) {
     e.preventDefault();
+    if (extPanels.isAnyOpen(latestSnapshot, network.playerId)) extPanels.closeAll();
     ui.toggleSettings();
     uiDirty = true;
   } else if (k === keybindings.get('help')) {
@@ -396,31 +427,32 @@ window.addEventListener('keydown', (e) => {
     ui.toggleHelp();
     uiDirty = true;
   } else if (k === keybindings.get('buildTile')) {
-    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+    if (!isAnyModalOpen()) {
       e.preventDefault();
       setBuildMode(buildMode === 'tile' ? 'none' : 'tile');
     }
   } else if (k === keybindings.get('demolish')) {
-    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+    if (!isAnyModalOpen()) {
       e.preventDefault();
       setBuildMode(buildMode === 'demolish' ? 'none' : 'demolish');
     }
   } else if (k === keybindings.get('zoomIn')) {
-    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+    if (!isAnyModalOpen()) {
       renderer.adjustZoom(-140);
     }
   } else if (k === keybindings.get('zoomOut')) {
-    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+    if (!isAnyModalOpen()) {
       renderer.adjustZoom(140);
     }
   } else if (k === keybindings.get('interact')) {
+    if (e.repeat) return;
     if (latestSnapshot && network.playerId) {
       const me = latestSnapshot.players.find((p) => p.id === network.playerId);
       if (me?.openChestKey) {
         network.sendCloseChest();
         return;
       }
-      if (me && !me.downed && !ui.isModalOpen(latestSnapshot, network.playerId)) {
+      if (me && !me.downed && !isAnyModalOpen()) {
         const nearRT = latestSnapshot.tiles.some((t) => {
           if (t.station !== 'researchTable') return false;
           const wc = tileToWorld(t.gx, t.gz);
@@ -436,15 +468,16 @@ window.addEventListener('keydown', (e) => {
           uiDirty = true;
           return;
         }
+        network.sendAction('interact');
       }
     }
-    sendCurrentInput(true);
+    sendCurrentInput(true, 0);
   } else if (k === keybindings.get('eatFood')) {
-    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+    if (!e.repeat && !isAnyModalOpen()) {
       network.sendAction('eatFood');
     }
   } else if (k === keybindings.get('cancelHook')) {
-    if (!ui.isModalOpen(latestSnapshot, network.playerId)) {
+    if (!isAnyModalOpen()) {
       e.preventDefault();
       predictor.cancelLocalHook();
       network.sendAction('cancelHook');
@@ -453,14 +486,20 @@ window.addEventListener('keydown', (e) => {
 });
 
 window.addEventListener('keyup', (e) => {
-  keys.delete(normalizeKeyToken(e.key));
-  sendCurrentInput(true);
+  const k = normalizeKeyToken(e.key);
+  keys.delete(k);
+  const { mx, mz } = getLocalMoveIntent();
+  if (Math.abs(mx) <= 0.01 && Math.abs(mz) <= 0.01) {
+    predictor.lockStop();
+  }
+  sendCurrentInput(true, 0);
 });
 
 window.addEventListener('blur', () => {
   keys.clear();
   leftHeld = false;
-  sendCurrentInput(true);
+  predictor.lockStop();
+  sendCurrentInput(true, 0);
 });
 
 sceneCanvas.addEventListener('pointermove', (e) => {
@@ -472,8 +511,7 @@ sceneCanvas.addEventListener('pointerdown', (e) => {
   sound.unlock();
   if (
     inLobbyModal ||
-    roomChat.isOpen() ||
-    ui.isModalOpen(latestSnapshot, network.playerId) ||
+    isAnyModalOpen() ||
     !latestSnapshot ||
     latestSnapshot.phase !== 'playing'
   ) {
@@ -523,7 +561,7 @@ sceneCanvas.addEventListener('pointerdown', (e) => {
     } else {
       const aimAng = me ? Math.atan2(wp.z - me.z, wp.x - me.x) : 0;
       predictor.startLocalHookCharge(hookId, aimAng);
-      sendCurrentInput(true);
+      sendCurrentInput(true, 0);
     }
   } else if (spearId && me && !me.downed) {
     const aimAng = Math.atan2(wp.z - me.z, wp.x - me.x);
@@ -540,7 +578,7 @@ window.addEventListener('pointerup', (e) => {
     if (isHoldingHook()) {
       const wp = renderer.screenToWorld(pointerX, pointerY);
       predictor.releaseLocalHook(wp.x, wp.z);
-      sendCurrentInput(true);
+      sendCurrentInput(true, 0);
     }
   }
 });
@@ -550,7 +588,7 @@ sceneCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
 sceneCanvas.addEventListener(
   'wheel',
   (e) => {
-    if (inLobbyModal || roomChat.isOpen() || ui.isModalOpen(latestSnapshot, network.playerId)) return;
+    if (inLobbyModal || isAnyModalOpen()) return;
     if (e.ctrlKey || e.shiftKey) {
       const next =
         (selectedHotbar + (e.deltaY > 0 ? 1 : CONTAINER_CONFIG.HOTBAR_SLOTS - 1)) %
