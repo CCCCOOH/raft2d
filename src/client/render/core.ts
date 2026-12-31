@@ -292,6 +292,7 @@ export class GameRenderer {
   protected playerTransforms = new Map<string, PlayerRenderTransform>();
   private interp = new EntityInterpolationBuffer(0.105);
   private lastInterpTick = -1;
+  private lastInterpTime = -1;
   private hasSyncedClock = false;
   private lastRaftHeading = 0;
   private lowSpecMode = false;
@@ -1684,9 +1685,20 @@ export class GameRenderer {
       raftHeading: snapshot.nav.raftHeading,
     };
 
+    // Reset interpolation buffer on save load / room reset / reconnect time jump
+    if (
+      this.lastInterpTick >= 0 &&
+      (snapshot.tick < this.lastInterpTick || snapshot.time < this.lastInterpTime - 0.25)
+    ) {
+      this.interp.clear();
+      this.lastInterpTick = -1;
+      this.hasSyncedClock = false;
+    }
+
     // Push incoming authoritative samples into Entity Interpolation Buffer once per server tick
     if (snapshot.tick !== this.lastInterpTick) {
       this.lastInterpTick = snapshot.tick;
+      this.lastInterpTime = snapshot.time;
       if (Math.abs(snapshot.nav.raftHeading - this.lastRaftHeading) > 0.1) {
         this.interp.clear();
       }

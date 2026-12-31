@@ -502,10 +502,20 @@ test('Account-bound host ownership, seat recovery on reconnect, profileSync push
       assert.equal(sync1.profile.version, beforeProfile.version + 1);
     }
 
-    // Force match end through the real simulation step -> settlement wrapped in a transaction
+    // Force match end inside the real tick loop -> settlement wrapped in a transaction
+    // (Note: team wipe now triggers fixed-countdown raft respawn without deleting save or ending room!)
     const beforeGuest = srv.accountStore.getProfile(guest.userId)!;
     const beforeHost = srv.accountStore.getProfile(host.userId)!;
-    for (const p of room.sim.players.values()) p.downed = true;
+    const origStep = room.sim.step.bind(room.sim);
+    let endedOnce = false;
+    room.sim.step = (dt: number) => {
+      origStep(dt);
+      if (!endedOnce) {
+        endedOnce = true;
+        room.sim.phase = 'gameover';
+        room.sim.gameoverReason = '测试结算';
+      }
+    };
     const settledGuest = await guestSyncQ.next(
       (m) => m.type === 'profileSync' && m.profile.gamesPlayed > beforeGuest.gamesPlayed
     );

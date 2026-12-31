@@ -65,6 +65,13 @@ import { PALETTE } from '../palette';
 import { sound } from '../sound';
 import { getItemIconCanvas, renderStationBuffer, type IconKind, type SpriteLibrary } from '../sprites';
 import { createProceduralIcon, type ProceduralIconName } from './proceduralIcons';
+import {
+  CODEX_SUB_CATEGORIES,
+  GUIDE_SUB_CATEGORIES,
+  renderCodexEntries,
+  renderGuideEntries,
+  type CodexCategory,
+} from './codexGuide';
 
 function cloneCanvas(src: HTMLCanvasElement | undefined, className = 'pixel-icon'): HTMLCanvasElement {
   const c = document.createElement('canvas');
@@ -122,7 +129,7 @@ export interface UIActions {
   onCopyInvite: (roomCode: string) => void;
 }
 
-type HandbookTab = 'craft' | 'build' | 'research';
+type HandbookTab = 'craft' | 'build' | 'research' | 'codex' | 'guide';
 
 const DEFAULT_NAMES = ['湿袜子', '灯塔工', '木筏匠', '铁钩手', '咸鱼王', '小海鸥', '断桨客'];
 
@@ -156,9 +163,9 @@ export class GameUI {
   private handbookOpen = false;
   private handbookTab: HandbookTab = 'craft';
   // Session-persisted handbook filter state per top-level tab
-  private hbSubCat: Record<HandbookTab, string> = { craft: 'all', build: 'all', research: 'all' };
-  private hbOnlyCraftable: Record<HandbookTab, boolean> = { craft: false, build: false, research: false };
-  private hbSearchQuery: Record<HandbookTab, string> = { craft: '', build: '', research: '' };
+  private hbSubCat: Record<HandbookTab, string> = { craft: 'all', build: 'all', research: 'all', codex: 'all', guide: 'all' };
+  private hbOnlyCraftable: Record<HandbookTab, boolean> = { craft: false, build: false, research: false, codex: false, guide: false };
+  private hbSearchQuery: Record<HandbookTab, string> = { craft: '', build: '', research: '', codex: '', guide: '' };
   private hbStationThumbCache = new Map<StationKind, HTMLCanvasElement>();
   private settingsOpen = false;
   private helpOpen = false;
@@ -566,7 +573,7 @@ export class GameUI {
     this.helpBtn.title = `按键帮助 [${helpKey}]`;
     this.copyMiniBtn.title = '复制房间邀请链接';
     this.hudMenuMiniBtn.title = '打开房间菜单（保存 / 设置 / 退出房间）[Esc]';
-    this.topBookBtn.title = `图鉴 · 建造 / 设施 / 配方 [${hbKey}]`;
+    this.topBookBtn.title = `图鉴 / 教程 · 建造 / 配方 [${hbKey}]`;
     this.topNoteBtn.title = `航海笔记 / 主线日志 [${keybindings.getLabel('notebook')}]`;
     this.updateAnnouncementButtonTitle();
 
@@ -667,7 +674,7 @@ export class GameUI {
     this.topAnnDot.className = 'top-icon-dot hidden';
     this.topAnnBtn.appendChild(this.topAnnDot);
 
-    this.topBookBtn = this.makeTopIconButton('book', '图鉴', '图鉴 · 建造 / 设施 / 配方', () => {
+    this.topBookBtn = this.makeTopIconButton('book', '图鉴', '图鉴 / 教程 · 建造 / 配方', () => {
       this.actions.onOpenFullBuildDrawer();
     });
 
@@ -927,6 +934,8 @@ export class GameUI {
       { id: 'craft', label: '制作合成' },
       { id: 'build', label: '建造设施' },
       { id: 'research', label: '研究蓝图' },
+      { id: 'codex', label: '物品图鉴' },
+      { id: 'guide', label: '玩法教程' },
     ];
     for (const td of tabDefs) {
       const tb = document.createElement('button');
@@ -1646,28 +1655,23 @@ export class GameUI {
     const me = snapshot.players.find((p) => p.id === localPlayerId);
     if (!me) return;
 
-    // Honest Downed Rescue / Give-Up Bar (strictly aligned to official 5-difficulty rules!)
+    // Honest Downed / Wipe Fixed-Countdown Respawn Bar (never deletes save or destroys room!)
     if (me.downed && snapshot.phase === 'playing') {
-      const diffCfg = DIFFICULTY_CONFIGS[snapshot.difficulty];
-      const dHash = `${snapshot.difficulty}|${diffCfg.allowSelfRespawn ? 1 : 0}|${diffCfg.keepInvOnGiveUp ? 1 : 0}`;
+      const wipeSec = snapshot.wipeRespawnTimer ?? 0;
+      const soloSec = me.respawnTimer ?? 0;
+      const displaySec = wipeSec > 0 ? Math.ceil(wipeSec) : Math.ceil(soloSec);
+      const isWipe = wipeSec > 0;
+      const dHash = `${isWipe ? 'W' : 'S'}|${displaySec}|${snapshot.difficulty}`;
       if (dHash !== this.lastDownedHash) {
         this.lastDownedHash = dHash;
         this.downedBarEl.innerHTML = '';
         const msg = document.createElement('span');
-        if (diffCfg.allowSelfRespawn) {
-          msg.textContent = diffCfg.keepInvOnGiveUp
-            ? '你已倒地 · 等待队友救援，或放弃救援直接复活（保留物品）'
-            : '你已倒地 · 等待队友抱到床上无损救援，或放弃救援复活（清空背包）';
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'ink-btn copy-mini demolish-accent';
-          btn.textContent = '放弃救援复活';
-          btn.addEventListener('click', () => this.actions.onGiveUpRevive());
-          this.downedBarEl.append(msg, btn);
+        if (isWipe) {
+          msg.textContent = `全员倒地 · ${displaySec} 秒后集体在木筏复活（木筏与云存档完全保留）`;
         } else {
-          msg.textContent = `困难模式倒地无法自救 · 请队友按 [${keybindings.getLabel('interact')}] 抱起放到床上无损救援`;
-          this.downedBarEl.appendChild(msg);
+          msg.textContent = `你已倒地 · ${displaySec} 秒后自动在木筏复活（队友可按 [${keybindings.getLabel('interact')}] 救援）`;
         }
+        this.downedBarEl.appendChild(msg);
       }
       this.downedBarEl.style.display = 'flex';
       this.downedBarEl.classList.remove('hidden');
@@ -1683,8 +1687,8 @@ export class GameUI {
 
     // Persistent Build / Expand / Repair / Demolish mode bar with live cost chips
     if (buildMode !== 'none') {
-      const isCreative = snapshot.difficulty === 'creative';
-      const bHash = `${buildMode}|${snapshot.difficulty}|${this.slotHash(me.inventory)}`;
+      const isCreative = snapshot.difficulty === 'creative' || Boolean(snapshot.debug?.freeBuild);
+      const bHash = `${buildMode}|${snapshot.difficulty}|${isCreative ? 1 : 0}|${this.slotHash(me.inventory)}`;
       if (bHash !== this.lastBuildBarHash) {
         this.lastBuildBarHash = bHash;
         this.buildModePill.innerHTML = '';
@@ -2410,7 +2414,11 @@ export class GameUI {
         ? CRAFT_SUB_CATEGORIES
         : tab === 'build'
           ? BUILD_SUB_CATEGORIES
-          : RESEARCH_SUB_CATEGORIES;
+          : tab === 'research'
+            ? RESEARCH_SUB_CATEGORIES
+            : tab === 'codex'
+              ? CODEX_SUB_CATEGORIES
+              : GUIDE_SUB_CATEGORIES;
 
     this.hbSubCatRow.innerHTML = '';
     for (const cat of cats) {
@@ -2432,7 +2440,10 @@ export class GameUI {
     const only = this.hbOnlyCraftable[tab];
     this.hbOnlyCraftableInput.checked = only;
     this.hbOnlyCraftableLabel.classList.toggle('checked', only);
-    this.hbOnlyCraftableLabel.style.display = tab === 'research' ? 'none' : 'inline-flex';
+    this.hbOnlyCraftableLabel.style.display =
+      tab === 'research' || tab === 'codex' || tab === 'guide' ? 'none' : 'inline-flex';
+    this.hbSearchInput.style.display = tab === 'guide' ? 'none' : '';
+    this.hbSearchClearBtn.style.display = tab !== 'guide' && q ? 'inline-flex' : 'none';
     this.lastHbToolbarTab = tab;
   }
 
@@ -2474,13 +2485,28 @@ export class GameUI {
     const subCat = this.hbSubCat[tab];
     const onlyCraftable = this.hbOnlyCraftable[tab];
     const query = this.hbSearchQuery[tab];
-    const isCreative = snapshot.difficulty === 'creative';
+    const isCreative = snapshot.difficulty === 'creative' || Boolean(snapshot.debug?.freeBuild);
     const hasRT = snapshot.tiles.some((t) => t.station === 'researchTable');
-    const hash = `${tab}|${subCat}|${onlyCraftable ? '1' : '0'}|${query}|${snapshot.difficulty}|${hasRT ? '1' : '0'}|${snapshot.researched.join(',')}|${snapshot.unlockedBlueprints.join(',')}|${this.slotHash(me.inventory)}`;
+    const hash = `${tab}|${subCat}|${onlyCraftable ? '1' : '0'}|${query}|${snapshot.difficulty}|${isCreative ? 1 : 0}|${hasRT ? '1' : '0'}|${snapshot.researched.join(',')}|${snapshot.unlockedBlueprints.join(',')}|${this.slotHash(me.inventory)}`;
     if (hash === this.lastHandbookHash) return;
     this.lastHandbookHash = hash;
 
     this.handbookBody.innerHTML = '';
+
+    if (tab === 'codex') {
+      renderCodexEntries(this.handbookBody, subCat as CodexCategory, query, () => {
+        this.hbSubCat[tab] = 'all';
+        this.hbSearchQuery[tab] = '';
+        this.syncHbToolbarFromState();
+        this.lastHandbookHash = '';
+      });
+      return;
+    }
+
+    if (tab === 'guide') {
+      renderGuideEntries(this.handbookBody, snapshot);
+      return;
+    }
 
     if (tab === 'craft') {
       const cat = subCat as CraftSubCategory;

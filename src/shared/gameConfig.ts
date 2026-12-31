@@ -272,6 +272,15 @@ export const SURVIVAL_CONFIG = {
   PURIFIER_ADV_DISTILL_TIME: 5.5,
   PURIFIER_ELECTRIC_TIME: 3.5,
   SHARK_BAIT_DURATION: 60.0,
+  /** Solo player death -> fixed-countdown automatic raft respawn (seconds) */
+  RESPAWN_COUNTDOWN_SECONDS: 6.0,
+  /** Team wipe -> fixed-countdown collective raft respawn (never deletes save or destroys room) */
+  WIPE_RESPAWN_COUNTDOWN_SECONDS: 7.0,
+  /** Brief post-respawn damage immunity window (seconds) */
+  RESPAWN_INVULN_SECONDS: 4.0,
+  RESPAWN_HP: 60,
+  RESPAWN_HUNGER_FLOOR: 45,
+  RESPAWN_THIRST_FLOOR: 45,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -309,36 +318,38 @@ export const ISLAND_COLLISION_CONFIG = {
 // ---------------------------------------------------------------------------
 export const SHARK_CONFIG = {
   getMaxHp(playerCount: number): number {
-    return Math.min(30, 14 + Math.max(1, playerCount) * 4);
+    return Math.min(34, 16 + Math.max(1, playerCount) * 4);
   },
   /** Initial grace patrol period before first raft attack (seconds) */
-  PATROL_INITIAL_MIN: 24,
-  PATROL_INITIAL_MAX: 34,
-  /** Independent post-bite / post-retreat cooldown before next raft attack (35-60s Raft rhythm) */
-  BITE_COOLDOWN_MIN: 38,
-  BITE_COOLDOWN_MAX: 58,
+  PATROL_INITIAL_MIN: 14,
+  PATROL_INITIAL_MAX: 22,
+  /** Independent post-bite / post-retreat cooldown before next raft attack (Raft rhythm) */
+  BITE_COOLDOWN_MIN: 22,
+  BITE_COOLDOWN_MAX: 36,
   /** Separate cooldown after biting a swimming player (prevents rapid combo deaths) */
-  PLAYER_BITE_COOLDOWN_MIN: 5.5,
-  PLAYER_BITE_COOLDOWN_MAX: 7.5,
+  PLAYER_BITE_COOLDOWN_MIN: 4.2,
+  PLAYER_BITE_COOLDOWN_MAX: 5.5,
   /** Slower cooldown tick rate when raft is anchored or docked near an island */
-  ANCHORED_COOLDOWN_RATE: 0.55,
+  ANCHORED_COOLDOWN_RATE: 0.6,
   /** Distance from island boundary considered docked near island */
   ISLAND_SAFE_DIST: 18.0,
   /** Max distance from raft where shark will chase swimming players */
-  PLAYER_AGGRO_MAX_DIST: 28.0,
-  RESPAWN_MIN: 45,
-  RESPAWN_MAX: 65,
-  APPROACH_SPEED: 5.0,
+  PLAYER_AGGRO_MAX_DIST: 30.0,
+  RESPAWN_MIN: 40,
+  RESPAWN_MAX: 55,
+  APPROACH_SPEED: 5.3,
   /** Clear telegraph windup before single-settlement bite (seconds) */
-  TELEGRAPH_DURATION: 1.35,
+  TELEGRAPH_DURATION: 1.65,
+  /** Shorter dash telegraph when chasing a swimmer in open water */
+  SWIMMER_TELEGRAPH_DURATION: 1.25,
   /** Single-bite animation window; strictly 1 damage settlement per bite cycle */
-  BITE_ANIM_DURATION: 0.38,
-  BITE_DAMAGE: 22,
-  PLAYER_BITE_DAMAGE: 18,
+  BITE_ANIM_DURATION: 0.42,
+  BITE_DAMAGE: 34,
+  PLAYER_BITE_DAMAGE: 20,
   HIT_FLASH_TIME: 0.18,
   /** Explicit retreat/knockback duration after biting or being interrupted */
-  RETREAT_DURATION: 1.15,
-  RETREAT_SPEED: 5.4,
+  RETREAT_DURATION: 1.25,
+  RETREAT_SPEED: 5.8,
   /** Default spear hits needed during telegraph/bite to interrupt & force full cooldown */
   INTERRUPT_HITS_BASE: 2,
 } as const;

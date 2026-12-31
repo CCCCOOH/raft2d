@@ -759,6 +759,7 @@ export class GameNetwork {
       events: delta.events,
       stats: delta.stats ?? prev.stats,
       gameoverReason: delta.gameoverReason,
+      wipeRespawnTimer: delta.wipeRespawnTimer ?? prev.wipeRespawnTimer,
       perf: delta.perf ?? prev.perf,
       debug: delta.debug ?? prev.debug,
     };

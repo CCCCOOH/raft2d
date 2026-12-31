@@ -48,6 +48,7 @@ export class DebugModifierPanel {
   private resetSharkChk!: HTMLInputElement;
   private godBtn!: HTMLButtonElement;
   private lockBtn!: HTMLButtonElement;
+  private freeBuildBtn!: HTMLButtonElement;
   private lowSpecBtn!: HTMLButtonElement;
   private telemetryBtn!: HTMLButtonElement;
   private anchorBtn!: HTMLButtonElement;
@@ -243,6 +244,7 @@ export class DebugModifierPanel {
     const debrisBtn = mkBtn('刷漂浮物波', () => this.cb.onSendDebug({ kind: 'spawnDebrisWave' }));
     this.godBtn = mkBtn('无敌: 关', () => this.cb.onSendDebug({ kind: 'toggleGodMode' }));
     this.lockBtn = mkBtn('锁饥饿/口渴/血量: 关', () => this.cb.onSendDebug({ kind: 'toggleLockVitals' }));
+    this.freeBuildBtn = mkBtn('建造不消耗材料: 关', () => this.cb.onSendDebug({ kind: 'toggleFreeBuild' }));
     this.lowSpecBtn = mkBtn('低配降载: 关', () => {
       const next = !this.cb.isLowSpec();
       this.cb.onToggleLowSpec(next);
@@ -266,6 +268,7 @@ export class DebugModifierPanel {
       debrisBtn,
       this.godBtn,
       this.lockBtn,
+      this.freeBuildBtn,
       this.lowSpecBtn,
       this.telemetryBtn
     );
@@ -368,6 +371,7 @@ export class DebugModifierPanel {
 
     const god = Boolean(snap.debug?.godMode);
     const lock = Boolean(snap.debug?.lockVitals);
+    const freeBuild = Boolean(snap.debug?.freeBuild);
     const low = this.cb.isLowSpec();
     const telOn = Boolean(this.cb.isTelemetryEnabled?.());
     this.syncOverlayButtons();
@@ -375,6 +379,8 @@ export class DebugModifierPanel {
     this.godBtn.classList.toggle('is-on', god);
     this.lockBtn.textContent = `锁饥饿/口渴/血量: ${lock ? '开' : '关'}`;
     this.lockBtn.classList.toggle('is-on', lock);
+    this.freeBuildBtn.textContent = `建造不消耗材料: ${freeBuild ? '开' : '关'}`;
+    this.freeBuildBtn.classList.toggle('is-on', freeBuild);
     this.lowSpecBtn.textContent = `低配降载: ${low ? '开' : '关'}`;
     this.lowSpecBtn.classList.toggle('is-on', low);
     this.telemetryBtn.textContent = `遥测: ${telOn ? '开' : '关'}`;

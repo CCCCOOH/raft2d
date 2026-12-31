@@ -584,6 +584,8 @@ export interface PlayerState {
   thirst: number;
   bonusThirst: number; // golden hydration bar!
   downed: boolean;
+  respawnTimer?: number;
+  invulnTimer?: number;
   carryingPlayerId: string | null;
   carryingAnimalId: number | null;
   sleeping: boolean;
@@ -947,6 +949,7 @@ export interface ServerPerfMetrics {
 export interface DebugFlags {
   godMode: boolean;
   lockVitals: boolean;
+  freeBuild?: boolean;
 }
 
 export interface ChatMessage {
@@ -970,6 +973,7 @@ export interface DebugCommand {
     | 'giveStarterMats'
     | 'toggleGodMode'
     | 'toggleLockVitals'
+    | 'toggleFreeBuild'
     | 'spawnDebrisWave'
     | 'setTimeOfDay'
     | 'setWeather'
@@ -1008,6 +1012,8 @@ export interface PlayerDeltaState {
   thirst: number;
   bonusThirst: number;
   downed: boolean;
+  respawnTimer?: number;
+  invulnTimer?: number;
   carryingPlayerId: string | null;
   carryingAnimalId: number | null;
   sleeping: boolean;
@@ -1059,6 +1065,7 @@ export interface StateDelta {
   enemies?: EnemyEntity[];
   events: GameEvent[];
   gameoverReason: string;
+  wipeRespawnTimer?: number;
   // Dirty-gated heavy/static fields (omitted when unchanged!)
   tiles?: TileState[];
   tilePatches?: TileState[];
@@ -1112,6 +1119,7 @@ export interface GameSnapshot {
     distanceSailed: number;
   };
   gameoverReason: string;
+  wipeRespawnTimer?: number;
   perf?: ServerPerfMetrics;
   debug?: DebugFlags;
 }

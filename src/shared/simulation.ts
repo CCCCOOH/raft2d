@@ -252,7 +252,8 @@ export class RaftSimulation {
   enemiesKilled = 0;
   distanceSailed = 0;
   gameoverReason = '';
-  debugFlags: DebugFlags = { godMode: false, lockVitals: false };
+  wipeRespawnTimer = 0;
+  debugFlags: DebugFlags = { godMode: false, lockVitals: false, freeBuild: false };
   private debugAnchorOverride = false;
   private nearestIslandClearance = Infinity;
 
@@ -392,6 +393,7 @@ export class RaftSimulation {
     this.enemiesKilled = 0;
     this.distanceSailed = 0;
     this.gameoverReason = '';
+    this.wipeRespawnTimer = 0;
     this.debrisSpawnTimer = 0;
     this.nextSpawnInterval = randRange(
       ECONOMY_CONFIG.SPAWN_INTERVAL_MIN,
@@ -1069,7 +1071,19 @@ export class RaftSimulation {
       });
     }
     this.nextBlueprintSeq = maxBpSeq + 1;
-    this.nav = { ...data.nav };
+    this.nav = {
+      ...data.nav,
+      raftX: Number.isFinite(data.nav?.raftX) ? data.nav.raftX : 0,
+      raftZ: Number.isFinite(data.nav?.raftZ) ? data.nav.raftZ : 0,
+      raftHeading: Number.isFinite(data.nav?.raftHeading) ? data.nav.raftHeading : 0,
+      raftVx: Number.isFinite(data.nav?.raftVx) ? data.nav.raftVx : 0,
+      raftVz: Number.isFinite(data.nav?.raftVz) ? data.nav.raftVz : 0,
+      raftSpeed: Number.isFinite(data.nav?.raftSpeed) ? data.nav.raftSpeed : 0,
+      windAngle: Number.isFinite(data.nav?.windAngle) ? data.nav.windAngle : -Math.PI / 2,
+      windSpeed: Number.isFinite(data.nav?.windSpeed) && data.nav.windSpeed > 0 ? data.nav.windSpeed : 1.8,
+    };
+    this.gameoverReason = '';
+    this.wipeRespawnTimer = 0;
     this.clock = { ...data.clock };
     this.trading = { ...(data.trading || { reputation: 0, tier: 1 }) };
     this.story = {
@@ -1125,6 +1139,43 @@ export class RaftSimulation {
       p.thirst = saved.thirst;
       p.bonusThirst = saved.bonusThirst || 0;
     }
+
+    // Re-hydrate floating debris & player hook pools so loaded saves never freeze debris
+    let maxDebId = 0;
+    const flow = this.computeDebrisFlowLocal();
+    const cleanedDebris: DebrisItem[] = [];
+    for (const d of this.debris) {
+      if (!d || typeof d.id !== 'number' || !Number.isFinite(d.x) || !Number.isFinite(d.z)) continue;
+      if (d.id > maxDebId) maxDebId = d.id;
+      cleanedDebris.push({
+        ...d,
+        vx: Number.isFinite(d.vx) && Math.hypot(d.vx, d.vz) > 0.05 ? d.vx : flow.fx,
+        vz: Number.isFinite(d.vz) && Math.hypot(d.vx, d.vz) > 0.05 ? d.vz : flow.fz,
+        rot: Number.isFinite(d.rot) ? d.rot : 0,
+        swayPhase: Number.isFinite(d.swayPhase) ? d.swayPhase : 0,
+        scale: Number.isFinite(d.scale) && d.scale > 0.1 ? d.scale : 1,
+        hookedBy: null,
+        spawnBounce: 0,
+        strandedTime: 0,
+      });
+    }
+    this.debris = cleanedDebris;
+    this.nextDebrisId = Math.max(this.nextDebrisId, maxDebId + 1);
+    this.debrisSpawnTimer = 0;
+    this.nextSpawnInterval = randRange(
+      ECONOMY_CONFIG.SPAWN_INTERVAL_MIN,
+      ECONOMY_CONFIG.SPAWN_INTERVAL_MAX
+    );
+    if (this.debris.length === 0) {
+      this.seedDebris();
+    }
+    for (const p of this.players.values()) {
+      p.hook = this.createIdleHook(p.x, p.z);
+    }
+    this.invalidateDeltaCache();
+    console.info(
+      `[SaveHydrate] room=${this.roomCode} phase=${this.phase} debris=${this.debris.length} nextDebrisId=${this.nextDebrisId} wind=(${this.nav.windAngle.toFixed(2)}, ${this.nav.windSpeed.toFixed(2)})`
+    );
     return true;
   }
 
@@ -1780,8 +1831,12 @@ export class RaftSimulation {
     if (s.qty <= 0) p.inventory[slotIdx] = null;
   }
 
+  private isFreeBuildEnabled(): boolean {
+    return DIFFICULTY_CONFIGS[this.difficulty].freeBuild || Boolean(this.debugFlags.freeBuild);
+  }
+
   private damageToolInSlot(p: InternalPlayer, slotIdx: number, amount = 1): void {
-    if (DIFFICULTY_CONFIGS[this.difficulty].freeBuild) return;
+    if (this.isFreeBuildEnabled()) return;
     const slot = p.inventory[slotIdx];
     if (!slot || slot.durability === undefined) return;
     slot.durability -= amount;
@@ -2129,7 +2184,7 @@ export class RaftSimulation {
 
   private tryResearch(p: InternalPlayer, item: ResearchMaterial): void {
     if (this.researched.has(item)) return;
-    if (!DIFFICULTY_CONFIGS[this.difficulty].freeBuild && !this.hasStation('researchTable')) {
+    if (!this.isFreeBuildEnabled() && !this.hasStation('researchTable')) {
       this.emitDenied(p, '请先建造研究台');
       return;
     }
@@ -2165,7 +2220,7 @@ export class RaftSimulation {
   private tryCraft(p: InternalPlayer, recipeId: string): void {
     const rec = CRAFT_RECIPES.find((r) => r.id === recipeId);
     if (!rec) return;
-    const isCreative = DIFFICULTY_CONFIGS[this.difficulty].freeBuild;
+    const isCreative = this.isFreeBuildEnabled();
     if (
       !isCreative &&
       !isBlueprintUnlocked(rec.blueprint, this.researched, this.unlockedBlueprints)
@@ -2805,7 +2860,7 @@ export class RaftSimulation {
       this.updateShark(es, dt);
     }
 
-    this.checkGameOver();
+    this.checkGameOver(dt);
   }
 
   private cullDistantWorldEntities(): void {
@@ -3057,6 +3112,17 @@ export class RaftSimulation {
     const blend = Math.min(1, dt * 2.2);
     for (let i = this.debris.length - 1; i >= 0; i--) {
       const d = this.debris[i];
+      if (d.hookedBy) {
+        const holder = this.players.get(d.hookedBy);
+        if (
+          !holder ||
+          holder.downed ||
+          holder.hook.phase !== 'reeling' ||
+          !holder.hook.snaggedIds.includes(d.id)
+        ) {
+          d.hookedBy = null;
+        }
+      }
       if (d.spawnBounce > 0) d.spawnBounce = Math.max(0, d.spawnBounce - dt * 1.4);
       if (!d.hookedBy) {
         // Continuously couple debris velocity to wind/current & raft speed (even while anchored!)
@@ -3268,7 +3334,10 @@ export class RaftSimulation {
         }
       }
 
-      // Downed rescue progress
+      // Downed rescue & fixed-countdown raft respawn progress
+      if ((p.invulnTimer ?? 0) > 0) {
+        p.invulnTimer = Math.max(0, (p.invulnTimer ?? 0) - dt);
+      }
       if (p.downed) {
         p.vx = 0;
         p.vz = 0;
@@ -3286,6 +3355,8 @@ export class RaftSimulation {
           if (p.reviveProgress >= 1) {
             p.downed = false;
             p.reviveProgress = 0;
+            p.respawnTimer = 0;
+            p.invulnTimer = SURVIVAL_CONFIG.RESPAWN_INVULN_SECONDS;
             p.hp = 50;
             p.hunger = Math.max(40, p.hunger);
             p.thirst = Math.max(40, p.thirst);
@@ -3293,6 +3364,13 @@ export class RaftSimulation {
           }
         } else {
           p.reviveProgress = Math.max(0, p.reviveProgress - dt * 0.4);
+        }
+        // Individual fixed-countdown respawn (when not in collective team-wipe countdown)
+        if (p.downed && this.wipeRespawnTimer <= 0) {
+          p.respawnTimer = Math.max(0, (p.respawnTimer ?? SURVIVAL_CONFIG.RESPAWN_COUNTDOWN_SECONDS) - dt);
+          if (p.respawnTimer <= 0) {
+            this.respawnPlayerOnRaft(p, true);
+          }
         }
         continue;
       }
@@ -3496,14 +3574,18 @@ export class RaftSimulation {
         if (p.bonusThirst > 0) p.bonusThirst = Math.max(0, p.bonusThirst - tDrain);
         else p.thirst = Math.max(0, p.thirst - tDrain);
 
-        if (diff.hungerDrainMult > 0) {
+        if (diff.hungerDrainMult > 0 && (p.invulnTimer ?? 0) <= 0) {
           if (p.hunger <= 0) p.hp -= SURVIVAL_CONFIG.STARVE_HP_DRAIN_PER_SEC * dt;
           if (p.thirst <= 0) p.hp -= SURVIVAL_CONFIG.DEHYDRATE_HP_DRAIN_PER_SEC * dt;
         }
       }
       if (this.debugFlags.godMode) {
         p.hp = p.maxHp;
-      } else if (p.hunger >= SURVIVAL_CONFIG.REGEN_THRESHOLD && p.thirst >= SURVIVAL_CONFIG.REGEN_THRESHOLD) {
+      } else if (
+        p.hp > 0 &&
+        p.hunger >= SURVIVAL_CONFIG.REGEN_THRESHOLD &&
+        p.thirst >= SURVIVAL_CONFIG.REGEN_THRESHOLD
+      ) {
         p.hp = Math.min(p.maxHp, p.hp + SURVIVAL_CONFIG.REGEN_HP_PER_SEC * dt);
       }
 
@@ -3511,13 +3593,14 @@ export class RaftSimulation {
         p.hp = 0;
         p.downed = true;
         p.reviveProgress = 0;
+        p.respawnTimer = SURVIVAL_CONFIG.RESPAWN_COUNTDOWN_SECONDS;
         this.releaseHookItems(p);
         p.hook.phase = 'idle';
         this.emitEvent({
           kind: 'playerDown',
           x: p.x,
           z: p.z,
-          text: `${p.name} 倒下了!`,
+          text: `${p.name} 倒下了! ${Math.ceil(p.respawnTimer)} 秒后于木筏复活`,
           color: '#d45a4c',
           playerId: p.id,
         });
@@ -4020,7 +4103,7 @@ export class RaftSimulation {
         check.targetFloor,
         bp.itemId,
         bp.rotation,
-        DIFFICULTY_CONFIGS[this.difficulty].freeBuild
+        this.isFreeBuildEnabled()
       );
       if (!ok) {
         this.spawnRefundToPlayerOrDrop(bp.contributed, p, wc.x, wc.z);
@@ -4095,7 +4178,7 @@ export class RaftSimulation {
       this.emitDenied(p, '水下无法建造或生火！');
       return;
     }
-    const isCreative = DIFFICULTY_CONFIGS[this.difficulty].freeBuild;
+    const isCreative = this.isFreeBuildEnabled();
     const wc = tileToWorld(gx, gz);
 
     // Repair damaged tile in tile mode
@@ -5621,7 +5704,7 @@ export class RaftSimulation {
       let best: InternalPlayer | undefined;
       let bestD = Infinity;
       for (const p of activePlayers) {
-        if (!p.inWater || this.debugFlags.godMode) continue;
+        if (!p.inWater || this.debugFlags.godMode || (p.invulnTimer ?? 0) > 0) continue;
         if (Math.hypot(p.x - orbit.cx, p.z - orbit.cz) > raftOuterR + SHARK_CONFIG.PLAYER_AGGRO_MAX_DIST) continue;
         const wp = localToOceanWorld(p.x, p.z, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
         if (isPointInsideIslandCore(wp.wx, wp.wz, this.islands, 1.0)) continue;
@@ -5754,11 +5837,30 @@ export class RaftSimulation {
           }))
           .filter((c): c is { tile: TileState; anchor: NonNullable<typeof c.anchor> } => c.anchor !== null);
         if (anchoredCandidates.length > 0) {
-          // Prefer closer exposed edges so shark doesn't unnecessarily cross the entire raft width
-          anchoredCandidates.sort(
+          // Prefer closer exposed edges; avoid core stations & freshly-respawned players when alternatives exist
+          const isProtectedEdge = (tile: TileState): boolean => {
+            if (
+              tile.station === 'storageSmall' ||
+              tile.station === 'storageMedium' ||
+              tile.station === 'researchTable' ||
+              tile.station === 'receiver'
+            ) {
+              return true;
+            }
+            const tw = tileToWorld(tile.gx, tile.gz);
+            for (const pl of this.players.values()) {
+              if ((pl.invulnTimer ?? 0) > 0 && Math.hypot(pl.x - tw.x, pl.z - tw.z) < 2.2) {
+                return true;
+              }
+            }
+            return false;
+          };
+          const unprotected = anchoredCandidates.filter((c) => !isProtectedEdge(c.tile));
+          const poolSource = unprotected.length > 0 ? unprotected : anchoredCandidates;
+          poolSource.sort(
             (a, b) => Math.hypot(a.anchor.x - s.x, a.anchor.z - s.z) - Math.hypot(b.anchor.x - s.x, b.anchor.z - s.z)
           );
-          const pickPool = anchoredCandidates.slice(0, Math.min(3, anchoredCandidates.length));
+          const pickPool = poolSource.slice(0, Math.min(3, poolSource.length));
           const picked = pickPool[Math.floor(Math.random() * pickPool.length)];
           s.targetTileKey = picked.anchor.tileKey;
           s.attackAnchorX = picked.anchor.x;
@@ -5910,7 +6012,10 @@ export class RaftSimulation {
         this.keepSharkOutOfNoSwimZones(s);
       }
 
-      s.windupProgress = Math.min(1, s.windupProgress + dt / SHARK_CONFIG.TELEGRAPH_DURATION);
+      const windupDur = s.targetPlayerId
+        ? SHARK_CONFIG.SWIMMER_TELEGRAPH_DURATION
+        : SHARK_CONFIG.TELEGRAPH_DURATION;
+      s.windupProgress = Math.min(1, s.windupProgress + dt / windupDur);
       if (s.windupProgress >= 1) {
         s.phase = 'bite';
         s.biteTimer = SHARK_CONFIG.BITE_ANIM_DURATION;
@@ -5926,7 +6031,14 @@ export class RaftSimulation {
         s.biteResolved = true;
         if (s.targetPlayerId) {
           const tp = this.players.get(s.targetPlayerId);
-          if (tp && !tp.downed && tp.inWater && !this.debugFlags.godMode && Math.hypot(tp.x - s.x, tp.z - s.z) <= 3.6) {
+          if (
+            tp &&
+            !tp.downed &&
+            tp.inWater &&
+            !this.debugFlags.godMode &&
+            (tp.invulnTimer ?? 0) <= 0 &&
+            Math.hypot(tp.x - s.x, tp.z - s.z) <= 3.6
+          ) {
             const dmg =
               SHARK_CONFIG.PLAYER_BITE_DAMAGE *
               diff.enemyDamageMult *
@@ -6003,6 +6115,15 @@ export class RaftSimulation {
       return {
         ok: true,
         message: `锁饥饿/口渴/血量已${this.debugFlags.lockVitals ? '开启' : '关闭'}`,
+      };
+    }
+
+    if (cmd.kind === 'toggleFreeBuild') {
+      this.debugFlags.freeBuild = !this.debugFlags.freeBuild;
+      this.invalidateDeltaCache();
+      return {
+        ok: true,
+        message: `建造不消耗材料已${this.debugFlags.freeBuild ? '开启（制作/扩建/建造免耗材）' : '关闭（恢复正常扣材）'}`,
       };
     }
 
@@ -6526,6 +6647,8 @@ export class RaftSimulation {
         thirst: r2(p.thirst),
         bonusThirst: r2(p.bonusThirst),
         downed: p.downed,
+        respawnTimer: r2(p.respawnTimer ?? 0),
+        invulnTimer: r2(p.invulnTimer ?? 0),
         carryingPlayerId: p.carryingPlayerId,
         carryingAnimalId: p.carryingAnimalId,
         sleeping: p.sleeping,
@@ -6637,6 +6760,7 @@ export class RaftSimulation {
       players: playersDelta,
       events,
       gameoverReason: this.gameoverReason,
+      wipeRespawnTimer: r2(this.wipeRespawnTimer),
       perf,
       debug: { ...this.debugFlags },
     };
@@ -6738,16 +6862,104 @@ export class RaftSimulation {
     return delta;
   }
 
-  private checkGameOver(): void {
+  private findSafeRaftRespawnPoint(): { x: number; z: number } {
+    const baseTiles: TileState[] = [];
+    for (const t of this.tiles.values()) {
+      if (t.floor === 0) baseTiles.push(t);
+    }
+    if (baseTiles.length === 0) {
+      this.tiles.set(tileKey(0, 0, 0), this.makeTile(0, 0, 0, 'square', 1));
+      return tileToWorld(0, 0);
+    }
+    const open = baseTiles.filter((t) => t.station === null);
+    const candidates = open.length > 0 ? open : baseTiles;
+    candidates.sort((a, b) => Math.hypot(a.gx, a.gz) - Math.hypot(b.gx, b.gz));
+    return tileToWorld(candidates[0].gx, candidates[0].gz);
+  }
+
+  private respawnPlayerOnRaft(p: InternalPlayer, applyPenalty: boolean): void {
+    const safe = this.findSafeRaftRespawnPoint();
+    const diffCfg = DIFFICULTY_CONFIGS[this.difficulty];
+    let lostItems = 0;
+    if (applyPenalty && !diffCfg.keepInvOnGiveUp && !this.debugFlags.godMode) {
+      // Raft-style penalty: clear loose non-hotbar backpack slots; keep hotbar tools, raft, chests & save intact
+      for (let i = CONTAINER_CONFIG.HOTBAR_SLOTS; i < p.inventory.length; i++) {
+        if (p.inventory[i]) {
+          lostItems += p.inventory[i]!.qty;
+          p.inventory[i] = null;
+        }
+      }
+    }
+    p.downed = false;
+    p.reviveProgress = 0;
+    p.respawnTimer = 0;
+    p.invulnTimer = SURVIVAL_CONFIG.RESPAWN_INVULN_SECONDS;
+    p.hp = SURVIVAL_CONFIG.RESPAWN_HP;
+    p.hunger = Math.max(SURVIVAL_CONFIG.RESPAWN_HUNGER_FLOOR, p.hunger);
+    p.thirst = Math.max(SURVIVAL_CONFIG.RESPAWN_THIRST_FLOOR, p.thirst);
+    p.oxygen = p.maxOxygen;
+    p.diving = false;
+    p.inWater = false;
+    p.floor = 0;
+    p.x = safe.x;
+    p.z = safe.z;
+    p.vx = 0;
+    p.vz = 0;
+    p.onIslandId = null;
+    p.worldX = undefined;
+    p.worldZ = undefined;
+    p.hook = this.createIdleHook(safe.x, safe.z);
+    this.lastPlayerInvSigs.delete(p.id);
+    this.emitEvent({
+      kind: 'playerRevive',
+      x: safe.x,
+      z: safe.z,
+      text:
+        lostItems > 0
+          ? `${p.name} 已在木筏复活（丢失背包 ${lostItems} 件）`
+          : `${p.name} 已在木筏安全复活`,
+      color: '#8ac46c',
+      playerId: p.id,
+    });
+  }
+
+  private checkGameOver(dt: number): void {
+    // Never delete save, destroy room, or reset raft on player death or team wipe!
     const aliveTiles = Array.from(this.tiles.values()).filter((t) => t.floor === 0).length;
     if (aliveTiles === 0) {
-      this.phase = 'gameover';
-      this.gameoverReason = '木筏地基全部损毁';
-      return;
+      this.tiles.set(tileKey(0, 0, 0), this.makeTile(0, 0, 0, 'square', 1));
     }
-    if (this.players.size > 0 && Array.from(this.players.values()).every((p) => p.downed)) {
-      this.phase = 'gameover';
-      this.gameoverReason = this.difficulty === 'hard' ? '全员倒地 · 困难模式团灭' : '所有船员都倒下了';
+
+    const allDowned =
+      this.players.size > 0 && Array.from(this.players.values()).every((p) => p.downed);
+    if (allDowned) {
+      if (this.wipeRespawnTimer <= 0) {
+        this.wipeRespawnTimer = SURVIVAL_CONFIG.WIPE_RESPAWN_COUNTDOWN_SECONDS;
+        this.emitEvent({
+          kind: 'playerDown',
+          x: 0,
+          z: 0,
+          text: `全员倒地！${Math.ceil(this.wipeRespawnTimer)} 秒后集体在木筏复活（木筏与存档保留）`,
+          color: '#e0895c',
+        });
+      }
+      this.gameoverReason = '';
+      this.wipeRespawnTimer = Math.max(0, this.wipeRespawnTimer - dt);
+      if (this.wipeRespawnTimer <= 0) {
+        for (const p of this.players.values()) {
+          this.respawnPlayerOnRaft(p, true);
+        }
+        this.emitEvent({
+          kind: 'playerRevive',
+          x: 0,
+          z: 0,
+          text: '全员已在木筏安全复活！',
+          color: '#8ee8a4',
+        });
+      }
+    } else {
+      this.wipeRespawnTimer = 0;
+      this.gameoverReason = '';
     }
   }
 
@@ -6796,6 +7008,8 @@ export class RaftSimulation {
       thirst: p.thirst,
       bonusThirst: p.bonusThirst,
       downed: p.downed,
+      respawnTimer: p.respawnTimer ?? 0,
+      invulnTimer: p.invulnTimer ?? 0,
       carryingPlayerId: p.carryingPlayerId,
       carryingAnimalId: p.carryingAnimalId,
       sleeping: p.sleeping,
@@ -6870,6 +7084,7 @@ export class RaftSimulation {
         distanceSailed: Math.round(this.distanceSailed),
       },
       gameoverReason: this.gameoverReason,
+      wipeRespawnTimer: this.wipeRespawnTimer,
       debug: { ...this.debugFlags },
     };
   }
