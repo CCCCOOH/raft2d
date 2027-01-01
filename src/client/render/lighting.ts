@@ -1,4 +1,5 @@
-import { STATION_META, tileToWorld } from '../../shared/constants.js';
+import { oceanWorldToLocal, STATION_META, tileToWorld } from '../../shared/constants.js';
+import { getTradingPostOffset } from '../../shared/systems/collision.js';
 import type { GameSnapshot, PlayerState, WorldClockState } from '../../shared/types.js';
 
 export const LIGHT_CAPACITY_NORMAL = 16;
@@ -256,6 +257,82 @@ export function collectLightSources(
       seed: pr.id * 0.91,
       flicker: 0.12,
     });
+  }
+
+  // Nighttime island light sources: warm campfires, Trading Post lanterns, cave crystals & story beacons!
+  const islands = snapshot.islands ?? [];
+  for (let i = 0; i < islands.length; i++) {
+    const isl = islands[i];
+    if ((isl.sinkProgress ?? 0) >= 0.85) continue;
+    const { lx, lz } = oceanWorldToLocal(
+      isl.wx,
+      isl.wz,
+      snapshot.nav.raftX,
+      snapshot.nav.raftZ,
+      snapshot.nav.raftHeading
+    );
+    if (Math.hypot(lx - fx, lz - fz) > isl.radius + 42) continue;
+
+    if (isl.hasTradingPost) {
+      const tp = getTradingPostOffset(isl);
+      sources.push({
+        id: `isl_tp_${isl.id}`,
+        kind: 'station',
+        x: lx + tp.localX,
+        z: lz + tp.localZ,
+        y: 1.9,
+        radius: 7.5,
+        intensity: 0.98,
+        color: [255, 212, 136],
+        seed: isl.seed * 0.17 + 3.1,
+        flicker: 0.045,
+      });
+    }
+
+    for (let ni = 0; ni < isl.nodes.length; ni++) {
+      const n = isl.nodes[ni];
+      if (n.harvested) continue;
+      if (n.kind === 'campfire') {
+        sources.push({
+          id: `isl_fire_${n.id}`,
+          kind: 'station',
+          x: lx + n.localX,
+          z: lz + n.localZ,
+          y: 1.25,
+          radius: 8.8,
+          intensity: 1.12,
+          color: [255, 178, 96],
+          seed: n.id * 0.73,
+          flicker: 0.095,
+        });
+      } else if (n.kind === 'storyConsole') {
+        sources.push({
+          id: `isl_console_${n.id}`,
+          kind: 'station',
+          x: lx + n.localX,
+          z: lz + n.localZ,
+          y: 1.6,
+          radius: 6.5,
+          intensity: 0.84,
+          color: [164, 232, 214],
+          seed: n.id * 0.41,
+          flicker: 0.03,
+        });
+      } else if (n.kind === 'caveEntrance') {
+        sources.push({
+          id: `isl_cave_${n.id}`,
+          kind: 'station',
+          x: lx + n.localX,
+          z: lz + n.localZ,
+          y: 1.35,
+          radius: 4.8,
+          intensity: 0.68,
+          color: [152, 224, 218],
+          seed: n.id * 0.59,
+          flicker: 0.05,
+        });
+      }
+    }
   }
 
   const distSq = (s: LightSource): number => {

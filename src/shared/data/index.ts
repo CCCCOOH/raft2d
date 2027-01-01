@@ -207,7 +207,7 @@ export function findAvailableFuel(
 
 export function canFitAllItems(
   slots: ReadonlyArray<ContainerSlot>,
-  items: ReadonlyArray<[ItemId, number]>
+  items: ReadonlyArray<readonly [ItemId, number]>
 ): boolean {
   const clone: ContainerSlot[] = slots.map((s) => (s ? { ...s } : null));
   for (const [id, qty] of items) {

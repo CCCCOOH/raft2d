@@ -93,6 +93,7 @@ import {
   collectNearbyIslandColliders,
   completeStoryIsland,
   computeContributionBatch,
+  computeIslandExploration,
   computeMetalDetectorSignal,
   computeRadarBlips,
   SHARK_ISLAND_MARGIN,
@@ -106,6 +107,7 @@ import {
   createInitialStoryState,
   createStoryIslands,
   createSupplyCrateSlots,
+  TREASURE_SAFE_LOOT,
   executeTradeBuy,
   executeTradeSell,
   findSafeIslandPerchPoint,
@@ -113,6 +115,7 @@ import {
   generateProceduralIsland,
   getBlueprintLayer,
   getBlueprintProgress,
+  getCaveDelveStageLoot,
   getDayPhase,
   getDryIslandAtLocal,
   getEmptiedContainer,
@@ -120,6 +123,7 @@ import {
   getIslandCollider,
   getTradingPostOffset,
   getWorldNodeLoot,
+  updateTradingTier,
   isBlueprintPlaceableMode,
   isPointInsideIslandCore,
   isTileSharkProof,
@@ -346,6 +350,7 @@ export class RaftSimulation {
 
   private nextDebrisId = 1;
   private dropCooldowns = new Map<string, number>();
+  private campfireHealCooldowns = new Map<string, number>();
   private nextEventId = 1;
   private nextProjId = 1;
   private nextBaitId = 1;
@@ -476,6 +481,7 @@ export class RaftSimulation {
     this.nextBlueprintSeq = 1;
     this.debris = [];
     this.dropCooldowns.clear();
+    this.campfireHealCooldowns.clear();
     this.researched.clear();
     this.unlockedBlueprints.clear();
     this.extraSharks = [];
@@ -520,6 +526,7 @@ export class RaftSimulation {
       starterIsl.id = 'isl_0_-1';
       starterIsl.biome = 'tropicalSmall';
       starterIsl.name = BIOMES.tropicalSmall.name;
+      starterIsl.poiKind = 'cairn';
       starterIsl.wx = ((this.seed % 19) - 9) * 1.4;
       starterIsl.wz = -52;
       starterIsl.radius = 9.2;
@@ -534,6 +541,7 @@ export class RaftSimulation {
         id: 'isl_0_-1',
         name: BIOMES.tropicalSmall.name,
         biome: 'tropicalSmall',
+        poiKind: 'cairn',
         wx: ((this.seed % 17) - 8) * 1.5,
         wz: -52,
         radius: 9.2,
@@ -542,16 +550,20 @@ export class RaftSimulation {
         nodes: [
           { id: s * 100 + 1, kind: 'palm', localX: -3.2, localZ: -2.4, submerged: false, hp: 4, maxHp: 4, harvested: false },
           { id: s * 100 + 2, kind: 'mango', localX: 3.4, localZ: -1.6, submerged: false, hp: 4, maxHp: 4, harvested: false },
-          { id: s * 100 + 3, kind: 'watermelon', localX: -1.5, localZ: 3.2, submerged: false, hp: 1, maxHp: 1, harvested: false },
-          { id: s * 100 + 4, kind: 'pineapple', localX: 2.6, localZ: 2.8, submerged: false, hp: 1, maxHp: 1, harvested: false },
-          { id: s * 100 + 5, kind: 'crate', localX: 0.4, localZ: -4.2, submerged: false, hp: 1, maxHp: 1, harvested: false, containerSlots: createSupplyCrateSlots() },
-          { id: s * 100 + 6, kind: 'flowerYellow', localX: -4.4, localZ: 1.4, submerged: false, hp: 1, maxHp: 1, harvested: false },
-          { id: s * 100 + 7, kind: 'sand', localX: -11.8, localZ: 2.2, submerged: true, hp: 2, maxHp: 2, harvested: false },
-          { id: s * 100 + 8, kind: 'clay', localX: 11.4, localZ: 3.6, submerged: true, hp: 2, maxHp: 2, harvested: false },
-          { id: s * 100 + 9, kind: 'scrap', localX: -3.5, localZ: 12.2, submerged: true, hp: 2, maxHp: 2, harvested: false },
-          { id: s * 100 + 10, kind: 'metalOre', localX: 4.5, localZ: 11.8, submerged: true, hp: 2, maxHp: 2, harvested: false },
-          { id: s * 100 + 11, kind: 'seaweed', localX: 0.2, localZ: -12.4, submerged: true, hp: 2, maxHp: 2, harvested: false },
-          { id: s * 100 + 12, kind: 'giantClam', localX: 9.8, localZ: -7.6, submerged: true, hp: 2, maxHp: 2, harvested: false },
+          { id: s * 100 + 3, kind: 'bananaTree', localX: -4.2, localZ: 2.2, submerged: false, hp: 4, maxHp: 4, harvested: false },
+          { id: s * 100 + 4, kind: 'watermelon', localX: -1.5, localZ: 3.2, submerged: false, hp: 1, maxHp: 1, harvested: false },
+          { id: s * 100 + 5, kind: 'pineapple', localX: 2.6, localZ: 2.8, submerged: false, hp: 1, maxHp: 1, harvested: false },
+          { id: s * 100 + 6, kind: 'crate', localX: 0.4, localZ: -4.2, submerged: false, hp: 1, maxHp: 1, harvested: false, containerSlots: createSupplyCrateSlots() },
+          { id: s * 100 + 7, kind: 'driftwoodPile', localX: 6.4, localZ: 1.8, submerged: false, hp: 1, maxHp: 1, harvested: false },
+          { id: s * 100 + 8, kind: 'treasure', localX: -5.4, localZ: -3.1, submerged: false, hp: 2, maxHp: 2, harvested: false },
+          { id: s * 100 + 9, kind: 'flowerYellow', localX: -2.2, localZ: 5.2, submerged: false, hp: 1, maxHp: 1, harvested: false },
+          { id: s * 100 + 10, kind: 'sand', localX: -11.8, localZ: 2.2, submerged: true, hp: 2, maxHp: 2, harvested: false },
+          { id: s * 100 + 11, kind: 'clay', localX: 11.4, localZ: 3.6, submerged: true, hp: 2, maxHp: 2, harvested: false },
+          { id: s * 100 + 12, kind: 'scrap', localX: -3.5, localZ: 12.2, submerged: true, hp: 2, maxHp: 2, harvested: false },
+          { id: s * 100 + 13, kind: 'metalOre', localX: 4.5, localZ: 11.8, submerged: true, hp: 2, maxHp: 2, harvested: false },
+          { id: s * 100 + 14, kind: 'seaweed', localX: 0.2, localZ: -12.4, submerged: true, hp: 2, maxHp: 2, harvested: false },
+          { id: s * 100 + 15, kind: 'giantClam', localX: 9.8, localZ: -7.6, submerged: true, hp: 2, maxHp: 2, harvested: false },
+          { id: s * 100 + 16, kind: 'coral', localX: -9.5, localZ: -7.8, submerged: true, hp: 2, maxHp: 2, harvested: false },
         ],
         puzzleProgress: 0,
         completed: false,
@@ -1402,6 +1414,7 @@ export class RaftSimulation {
       });
     }
     this.dropCooldowns.clear();
+    this.campfireHealCooldowns.clear();
     this.debris = cleanedDebris;
     this.nextDebrisId = Math.max(this.nextDebrisId, maxDebId + 1);
     this.debrisSpawnTimer = 0;
@@ -2016,6 +2029,26 @@ export class RaftSimulation {
         this.tryDiveHookHarvest(p);
         return;
       }
+      // Crack open dug-up Treasure Safe (保险箱)
+      if (held.itemId === 'treasureSafe') {
+        if (!canFitAllItems(p.inventory, TREASURE_SAFE_LOOT)) {
+          this.emitInvFull(p);
+          return;
+        }
+        this.consumeOneFromSlot(p, p.selectedHotbar);
+        for (const [itemId, qty] of TREASURE_SAFE_LOOT) {
+          insertIntoSlots(p.inventory, itemId, qty);
+        }
+        this.emitEvent({
+          kind: 'pickup',
+          x: p.x,
+          z: p.z,
+          text: `撬开保险箱! ${TREASURE_SAFE_LOOT.map(([id, q]) => `${ITEMS[id].name}+${q}`).join(' ')}`,
+          color: '#f0cf6e',
+          playerId: p.id,
+        });
+        return;
+      }
       if (
         held.itemId === 'cookedMeat' ||
         held.itemId === 'rawMeat' ||
@@ -2222,9 +2255,37 @@ export class RaftSimulation {
             color: '#a3d17d',
             playerId: actor.id,
           });
+          this.checkIslandExplorationReward(isl, actor);
         }
       }
     }
+  }
+
+  private checkIslandExplorationReward(isl: IslandEntity, actor?: InternalPlayer): void {
+    if (isl.storyId || isl.completed) return;
+    const stats = computeIslandExploration(isl);
+    if (!stats.cleared) return;
+    isl.completed = true;
+    this.trading.reputation += 2;
+    updateTradingTier(this.trading);
+    if (actor) {
+      insertIntoSlots(actor.inventory, 'tradeCoin', 2);
+    }
+    const { lx, lz } = oceanWorldToLocal(
+      isl.wx,
+      isl.wz,
+      this.nav.raftX,
+      this.nav.raftZ,
+      this.nav.raftHeading
+    );
+    this.emitEvent({
+      kind: 'islandCleared',
+      x: actor ? actor.x : lx,
+      z: actor ? actor.z : lz,
+      text: `探索完成 ${isl.name}! 奖励 贸易币+2 · 声望+2`,
+      color: '#f0cf6e',
+      playerId: actor?.id,
+    });
   }
 
   private resolveContainer(p: InternalPlayer, ref?: ContainerRef): ContainerSlot[] | null {
@@ -3199,6 +3260,100 @@ export class RaftSimulation {
       return;
     }
 
+    // Abandoned island campfire: roast held raw meat/fish or warm up & recover HP (never destroyed!)
+    if (node.kind === 'campfire') {
+      const held = this.getHeldItem(p);
+      const roastMap: Partial<Record<ItemId, ItemId>> = {
+        rawMeat: 'cookedMeat',
+        rawFish: 'cookedFish',
+        rawDrumstick: 'cookedDrumstick',
+        rawPomfret: 'cookedFish',
+        rawTilapia: 'cookedFish',
+        rawMackerel: 'cookedFish',
+        rawSalmon: 'cookedFish',
+        rawCatfish: 'cookedFish',
+      };
+      const cookedId = held ? roastMap[held.itemId] : undefined;
+      if (cookedId) {
+        if (!canFitAllItems(p.inventory, [[cookedId, 1]])) {
+          this.emitInvFull(p);
+          return;
+        }
+        this.consumeOneFromSlot(p, p.selectedHotbar);
+        insertIntoSlots(p.inventory, cookedId, 1);
+        this.emitEvent({
+          kind: 'cookDone',
+          x: lx + node.localX,
+          z: lz + node.localZ,
+          text: `篝火烤熟了 ${ITEMS[cookedId].name}!`,
+          color: '#f0cf7d',
+          playerId: p.id,
+        });
+        return;
+      }
+      const lastHealAt = this.campfireHealCooldowns.get(p.id) ?? -999;
+      if (p.hp < p.maxHp && this.time - lastHealAt >= 6.0) {
+        const prevHp = p.hp;
+        p.hp = Math.min(p.maxHp, p.hp + 12);
+        this.campfireHealCooldowns.set(p.id, this.time);
+        const gained = Math.round(p.hp - prevHp);
+        this.emitEvent({
+          kind: 'pickup',
+          x: lx + node.localX,
+          z: lz + node.localZ,
+          text: `篝火取暖休息 (+${gained}生命)`,
+          color: '#f0cf7d',
+          playerId: p.id,
+        });
+      } else {
+        const remain = Math.max(1, Math.ceil(6.0 - (this.time - lastHealAt)));
+        this.emitEvent({
+          kind: 'pickup',
+          x: lx + node.localX,
+          z: lz + node.localZ,
+          text:
+            p.hp < p.maxHp
+              ? `篝火余温尚在 (${remain}秒后可再次恢复) · 手持生肉/生鱼可烤熟`
+              : '温暖的营地篝火 · 手持生肉/生鱼可烤熟',
+          color: '#f0cf7d',
+          playerId: p.id,
+        });
+      }
+      return;
+    }
+
+    // Multi-stage Raft cave delving: yields progressive mineral/mushroom/coin caches (Torch/Headlamp boosts yield!)
+    if (node.kind === 'caveEntrance') {
+      const held = this.getHeldItem(p);
+      const illuminated =
+        held?.itemId === 'torch' ||
+        p.equipment.head?.itemId === 'headlamp' ||
+        p.equipment.head?.itemId === 'headlampAdv';
+      const delve = getCaveDelveStageLoot(node, illuminated);
+      if (!canFitAllItems(p.inventory, delve.loot)) {
+        this.emitInvFull(p);
+        return;
+      }
+      for (const [itemId, qty] of delve.loot) {
+        insertIntoSlots(p.inventory, itemId, qty);
+      }
+      node.hp = Math.max(0, node.hp - 1);
+      if (node.hp <= 0) node.harvested = true;
+      const bonusTag = illuminated ? ' [照明加成]' : '';
+      this.emitEvent({
+        kind: 'pickup',
+        x: lx + node.localX,
+        z: lz + node.localZ,
+        text: `探索岩洞 (${delve.stage}/${delve.totalStages})${bonusTag} ${delve.loot.map(([id, q]) => `${ITEMS[id].name}+${q}`).join(' ')}`,
+        color: illuminated ? '#f0cf6e' : '#8fd4c9',
+        playerId: p.id,
+      });
+      if (node.harvested) {
+        this.checkIslandExplorationReward(isl, p);
+      }
+      return;
+    }
+
     // Supply crates open the shared container UI instead of auto-looting into the backpack.
     if (node.kind === 'crate') {
       const slots = this.ensureSupplyCrateSlots(node);
@@ -3340,6 +3495,7 @@ export class RaftSimulation {
         color: '#a3d17d',
         playerId: p.id,
       });
+      this.checkIslandExplorationReward(isl, p);
     } else {
       this.emitEvent({
         kind: 'break',
@@ -3585,7 +3741,7 @@ export class RaftSimulation {
     // 5. Farming, Beekeeping, Power, Pipe Networks & Livestock
     stepFarmingAndBees(this.tiles, this.clock.weather, dt);
     stepPowerAndAutomation(this.tiles, this.nav.raftSpeed, this.nav.windSpeed, dt);
-    stepLivestock(this.animals, this.tiles, dt);
+    stepLivestock(this.animals, this.tiles, dt, this.islands);
     this.updateSeagulls(dt);
 
     // 6. Stations (grill, purifier, smelter, cooking, recycler, nets)
@@ -3700,7 +3856,19 @@ export class RaftSimulation {
         return hypot2(pwp.wx - isl.wx, pwp.wz - isl.wz) < isl.radius + 14;
       });
       if (dist < isl.radius + 12 || anyPlayerNear) {
-        if (!isl.visited) isl.visited = true;
+        if (!isl.visited) {
+          isl.visited = true;
+          const subtitle = isl.storyId
+            ? STORY_BY_ID[isl.storyId].subtitle
+            : BIOMES[isl.biome].subtitle;
+          this.emitEvent({
+            kind: 'radarPing',
+            x: lx,
+            z: lz,
+            text: `发现 ${isl.name} · ${subtitle}`,
+            color: '#f0cf7d',
+          });
+        }
         if (isl.sinking !== undefined) {
           // Abandoned raft only starts sinking once a player boards or loots it
           if (!isl.sinking) {
@@ -3789,7 +3957,11 @@ export class RaftSimulation {
               color: '#e06c5c',
             });
           }
-        } else if (!isl.storyId && !isl.bossSpawned && BIOMES[isl.biome].enemies.length > 0) {
+        } else if (
+          !isl.storyId &&
+          !isl.bossSpawned &&
+          (BIOMES[isl.biome].enemies.length > 0 || BIOMES[isl.biome].hasReefPuffer)
+        ) {
           isl.bossSpawned = true;
           const biomeEnemies = BIOMES[isl.biome].enemies;
           for (let ei = 0; ei < biomeEnemies.length; ei++) {
@@ -3823,6 +3995,31 @@ export class RaftSimulation {
               isBoss: false,
               targetPlayerId: null,
               submerged: Boolean(ed.submerged),
+            });
+          }
+          // Spawn reef Pufferfish in underwater diving zone on large tropical & evergreen islands!
+          if (BIOMES[isl.biome].hasReefPuffer) {
+            const ed = ENEMIES.puffer;
+            const pAng = ((isl.seed % 360) * Math.PI) / 180 + Math.PI * 0.75;
+            const pr = isl.radius + 4.8;
+            const ewx = isl.wx + Math.cos(pAng) * pr;
+            const ewz = isl.wz + Math.sin(pAng) * pr;
+            const eloc = oceanWorldToLocal(ewx, ewz, this.nav.raftX, this.nav.raftZ, this.nav.raftHeading);
+            this.enemies.push({
+              id: this.nextEnemyId++,
+              kind: 'puffer',
+              islandId: isl.id,
+              x: eloc.lx,
+              z: eloc.lz,
+              hp: ed.hp,
+              maxHp: ed.hp,
+              phase: 'patrol',
+              timer: 1.4,
+              facingX: 1,
+              hitFlash: 0,
+              isBoss: false,
+              targetPlayerId: null,
+              submerged: true,
             });
           }
         }
@@ -7794,7 +7991,7 @@ export class RaftSimulation {
           crateSig += ';';
         }
       }
-      islSig += `${isl.id}:${isl.nodes.length}:${harvestedCount}:${Math.round((isl.sinkProgress ?? 0) * 50)}:${isl.puzzleProgress}:${isl.completed ? 1 : 0}:${crateSig};`;
+      islSig += `${isl.id}:${isl.nodes.length}:${harvestedCount}:${Math.round((isl.sinkProgress ?? 0) * 50)}:${isl.puzzleProgress}:${isl.completed ? 1 : 0}:${isl.visited ? 1 : 0}:${crateSig};`;
     }
     const islandsDirty = forcePeriodicSync || islSig !== this.lastIslandsSig;
     if (islandsDirty) this.lastIslandsSig = islSig;

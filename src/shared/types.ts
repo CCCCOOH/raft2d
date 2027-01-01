@@ -731,15 +731,28 @@ export interface ProjectileEntity {
   ttl: number;
 }
 
+export type IslandPoiKind =
+  | 'cairn'
+  | 'campsite'
+  | 'shipwreck'
+  | 'outpost'
+  | 'glacierCave'
+  | 'ruins';
+
 export interface WorldNode {
   id: number;
   kind:
     | 'palm'
     | 'mango'
     | 'pine'
+    | 'bananaTree'
     | 'watermelon'
     | 'pineapple'
     | 'redBerry'
+    | 'strawberry'
+    | 'mushroom'
+    | 'turmeric'
+    | 'chili'
     | 'flowerRed'
     | 'flowerYellow'
     | 'flowerBlue'
@@ -749,14 +762,19 @@ export interface WorldNode {
     | 'treasure'
     | 'beeSwarm'
     | 'crate'
+    | 'driftwoodPile'
+    | 'campfire'
+    | 'caveEntrance'
     | 'sand'
     | 'clay'
     | 'stone'
     | 'scrap'
     | 'metalOre'
     | 'copperOre'
+    | 'titaniumNode'
     | 'seaweed'
     | 'giantClam'
+    | 'coral'
     | 'vineBarrier'
     | 'storyConsole'
     | 'storyLoot'
@@ -781,6 +799,7 @@ export interface IslandEntity {
   name: string;
   biome: BiomeId;
   storyId?: StoryIslandId;
+  poiKind?: IslandPoiKind;
   wx: number; // absolute ocean world X
   wz: number; // absolute ocean world Z
   radius: number;
@@ -899,6 +918,52 @@ export interface StoryState {
   victoryAchieved: boolean;
 }
 
+export type VoyageBountyMetric =
+  | 'salvage'
+  | 'buildTiles'
+  | 'sharkDefense'
+  | 'islandExplore'
+  | 'reefDive'
+  | 'fishing'
+  | 'cooking'
+  | 'treasureHunt'
+  | 'combatHunt'
+  | 'tradeAction';
+
+export interface VoyageBounty {
+  id: string;
+  metric: VoyageBountyMetric;
+  title: string;
+  desc: string;
+  progress: number;
+  target: number;
+  rewardCoins: number;
+  rewardRep: number;
+  rewardItem?: ItemId;
+  rewardItemQty?: number;
+  tier: 1 | 2 | 3;
+}
+
+export type OceanEventKind = 'flotsamSurge' | 'messageBottle' | 'tailwindBoost';
+
+export interface ActiveOceanEvent {
+  kind: OceanEventKind;
+  title: string;
+  desc: string;
+  remainingSec: number;
+  durationSec: number;
+}
+
+export interface VoyageState {
+  bounties: VoyageBounty[];
+  completedBounties: number;
+  claimedMilestones: string[];
+  islandsCleared: number;
+  bottlesOpened: number;
+  activeEvent: ActiveOceanEvent | null;
+  nextEventTimer: number;
+}
+
 export interface GameEvent {
   id: number;
   kind:
@@ -954,7 +1019,12 @@ export interface GameEvent {
     | 'trade'
     | 'paint'
     | 'anchorToggle'
-    | 'engineToggle';
+    | 'engineToggle'
+    | 'bountyComplete'
+    | 'milestoneComplete'
+    | 'islandCleared'
+    | 'oceanEvent'
+    | 'bottleOpen';
   x: number;
   z: number;
   text?: string;
@@ -1121,6 +1191,7 @@ export interface StateDelta {
   unlockedBlueprints?: BlueprintId[];
   trading?: TradingState;
   story?: StoryState;
+  voyage?: VoyageState;
   radarBlips?: RadarBlip[];
   stats?: GameSnapshot['stats'];
   perf?: ServerPerfMetrics;
@@ -1152,6 +1223,7 @@ export interface GameSnapshot {
   clock: WorldClockState;
   trading: TradingState;
   story: StoryState;
+  voyage?: VoyageState;
   radarBlips: RadarBlip[];
   events: GameEvent[];
   stats: {
@@ -1199,6 +1271,7 @@ export interface SaveFilePayload {
   clock: WorldClockState;
   trading: TradingState;
   story: StoryState;
+  voyage?: VoyageState;
   animals: AnimalEntity[];
   visitedIslands: string[];
   completedIslands: StoryIslandId[];

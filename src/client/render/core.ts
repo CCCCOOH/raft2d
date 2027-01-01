@@ -1487,8 +1487,12 @@ export class GameRenderer {
           if (ev.text) this.spawnFloatingText(ev.x, wy + 2.5, ev.z, ev.text, ev.color);
           break;
         case 'storyUnlock':
+        case 'islandCleared':
         case 'sleepSkip':
           sound.playStoryUnlock();
+          if (ev.kind === 'islandCleared') {
+            this.spawnParticles(ev.x, wy + 1.8, ev.z, 12, this.sprites.effects.particleFire, 2.8, 4.2, 2.8, 1.0, 0.75);
+          }
           if (ev.text) this.spawnFloatingText(ev.x, wy + 2.2, ev.z, ev.text, ev.color);
           break;
         case 'bossSpawn':
@@ -3237,18 +3241,26 @@ export class GameRenderer {
         palm: '砍伐椰子树',
         mango: '砍伐芒果树',
         pine: '砍伐松树',
+        bananaTree: '砍伐香蕉树',
         watermelon: '采摘西瓜',
         pineapple: '采摘菠萝',
         redBerry: '采集红莓',
+        strawberry: '采摘草莓',
+        mushroom: '采摘蘑菇',
+        turmeric: '采集姜黄',
+        chili: '采摘辣椒',
         flowerRed: '采摘红花',
         flowerYellow: '采摘黄花',
         flowerBlue: '采摘蓝花',
         flowerWhite: '采摘白花',
         flowerBlack: '采摘黑花',
         dirt: '挖掘泥土',
-        treasure: '挖掘宝藏',
+        treasure: '挖掘宝藏 (铲子)',
         beeSwarm: '捕捉蜂群 (捕虫网)',
         crate: '打开补给箱',
+        driftwoodPile: '搜刮浮木堆',
+        campfire: '篝火取暖 / 烤熟生肉',
+        caveEntrance: '探索岩洞矿藏',
         vineBarrier: '砍断藤蔓',
         storyConsole: '激活主线控制台',
         storyLoot: '拾取蓝图与笔记',
@@ -3262,8 +3274,10 @@ export class GameRenderer {
         scrap: '拾取废铁',
         metalOre: '开采金属矿',
         copperOre: '开采铜矿',
+        titaniumNode: '开采钛矿脉',
         seaweed: '采集海藻',
         giantClam: '撬开巨蛤',
+        coral: '采集珊瑚礁',
       };
       for (const isl of snapshot.islands) {
         const { lx, lz } = oceanWorldToLocal(

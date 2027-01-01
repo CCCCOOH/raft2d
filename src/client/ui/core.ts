@@ -2429,6 +2429,9 @@ export class GameUI {
           prompt = `[${diveKey}] 下潜探索海底礁石资源`;
         }
       }
+      if (!prompt && me.inventory[me.selectedHotbar]?.itemId === 'treasureSafe') {
+        prompt = '[左键] 撬开保险箱 (获取贸易币/钛矿/零件)';
+      }
       if (!prompt && me.hunger < 45 && hasMeat) {
         prompt = `[${fKey}] 吃生肉 (+12饱食)`;
       }

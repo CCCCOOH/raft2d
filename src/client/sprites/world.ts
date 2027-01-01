@@ -29,38 +29,64 @@ function drawSeabedOre(b: PixelBuffer, rock: string, rockDark: string, vein: str
 
 export const WORLD_NODE_DRAWERS: Record<WorldNode['kind'], WorldNodeDrawer> = {
   palm: (b) => {
-    // Curved segmented palm trunk
-    b.line(16, 38, 14, 28, PALETTE.woodMid, 5);
-    b.line(14, 28, 18, 16, PALETTE.woodLight, 4);
-    b.line(13, 32, 18, 32, PALETTE.woodDark, 1);
-    b.line(13, 26, 17, 26, PALETTE.woodDark, 1);
-    b.line(15, 21, 19, 21, PALETTE.woodDark, 1);
-    // Swaying palm fronds
-    b.ellipse(10, 14, 9, 4, PALETTE.leafMid);
-    b.ellipse(26, 13, 9, 4, PALETTE.leafMid);
-    b.ellipse(18, 10, 10, 4.5, PALETTE.leafLight);
-    b.ellipse(18, 8, 6, 2.5, PALETTE.leafHi);
-    // Hanging coconuts!
-    b.ellipse(15, 18, 2.5, 2.8, '#6e4e32');
-    b.ellipse(20, 18, 2.5, 2.8, '#7d5b3b');
+    // Segmented curving palm trunk with root flare & layered canopy
+    b.ellipse(16, 39, 5, 2.2, PALETTE.woodDark);
+    b.line(16, 39, 13, 29, PALETTE.woodMid, 5);
+    b.line(13, 29, 17, 17, PALETTE.woodLight, 4);
+    b.line(12, 34, 17, 34, PALETTE.woodDark, 1);
+    b.line(12, 28, 16, 28, PALETTE.woodDark, 1);
+    b.line(14, 23, 18, 23, PALETTE.woodDark, 1);
+    b.line(15, 19, 19, 19, PALETTE.woodDark, 1);
+    b.ellipse(9, 15, 9, 4, PALETTE.leafDark);
+    b.ellipse(26, 15, 9, 4, PALETTE.leafDark);
+    b.ellipse(10, 13, 9, 4, PALETTE.leafMid);
+    b.ellipse(25, 13, 9, 4, PALETTE.leafMid);
+    b.ellipse(18, 10, 11, 4.8, PALETTE.leafLight);
+    b.ellipse(17, 8, 7, 2.8, PALETTE.leafHi);
+    b.ellipse(15, 18, 2.6, 2.8, '#6e4e32');
+    b.ellipse(20, 18, 2.6, 2.8, '#7d5b3b');
+    b.set(14, 17, '#a8815b');
+    b.set(19, 17, '#a8815b');
   },
   mango: (b) => {
+    b.ellipse(18, 39, 5.5, 2.2, PALETTE.woodDark);
     b.rect(15, 22, 6, 17, PALETTE.woodMid);
     b.rect(16, 22, 2, 17, PALETTE.woodLight);
-    b.ellipse(18, 16, 13, 10, '#3e6132');
-    b.ellipse(16, 13, 10, 7, PALETTE.leafMid);
-    b.ellipse(14, 11, 6, 4, PALETTE.leafHi);
-    // Golden mangos hanging in canopy
-    b.ellipse(11, 19, 2.5, 3, '#cf9546');
-    b.ellipse(23, 18, 2.5, 3, '#d97a46');
-    b.ellipse(18, 21, 2.5, 3, '#cf9546');
+    b.ellipse(18, 17, 14, 10.5, '#335229');
+    b.ellipse(16, 14, 11.5, 8, PALETTE.leafMid);
+    b.ellipse(14, 11, 7.5, 4.8, PALETTE.leafLight);
+    b.ellipse(13, 9, 4.5, 2.6, PALETTE.leafHi);
+    b.ellipse(11, 19, 2.6, 3.1, '#cf9546');
+    b.ellipse(23, 18, 2.6, 3.1, '#d97a46');
+    b.ellipse(18, 21, 2.6, 3.1, '#cf9546');
+    b.set(10, 18, '#f0cf7d');
+    b.set(22, 17, '#f0b87d');
   },
   pine: (b) => {
+    b.ellipse(18, 39, 5, 2, PALETTE.woodDark);
     b.rect(15, 29, 6, 10, PALETTE.woodDark);
-    b.polygon([[5, 30], [18, 16], [31, 30]], '#2d472e');
-    b.polygon([[7, 23], [18, 10], [29, 23]], '#3b5c3c');
-    b.polygon([[10, 16], [18, 4], [26, 16]], '#4c734d');
-    b.line(18, 5, 14, 14, '#6b946c', 1);
+    b.rect(16, 29, 2, 10, PALETTE.woodMid);
+    b.polygon([[4, 31], [18, 16], [32, 31]], '#243b26');
+    b.polygon([[6, 30], [18, 17], [24, 30]], '#314f33');
+    b.polygon([[6, 23], [18, 10], [30, 23]], '#2e4a30');
+    b.polygon([[8, 22], [18, 11], [23, 22]], '#416643');
+    b.polygon([[9, 15], [18, 3], [27, 15]], '#3c5e3e');
+    b.polygon([[11, 14], [18, 4], [21, 14]], '#578259');
+    b.line(18, 4, 12, 14, '#7ba67c', 1);
+    b.line(17, 11, 10, 21, '#68916a', 1);
+  },
+  bananaTree: (b) => {
+    b.line(17, 38, 16, 25, '#596e3c', 5);
+    b.line(16, 25, 19, 15, '#6e8749', 4);
+    b.ellipse(9, 14, 9, 4, '#4d7a3e');
+    b.ellipse(27, 14, 9, 4, '#4d7a3e');
+    b.ellipse(18, 9, 11, 4.5, PALETTE.leafLight);
+    b.ellipse(18, 7, 6, 2, PALETTE.leafHi);
+    // Hanging golden banana bunch
+    b.rect(13, 18, 3, 6, '#dbb84b');
+    b.rect(17, 19, 3, 6, '#e8ca5e');
+    b.rect(21, 18, 3, 5, '#c9a43c');
+    b.line(14, 24, 22, 24, '#6e4e24', 1);
   },
   watermelon: (b) => {
     b.ellipse(18, 30, 10, 8, '#4c733d');
@@ -85,6 +111,41 @@ export const WORLD_NODE_DRAWERS: Record<WorldNode['kind'], WorldNodeDrawer> = {
     b.ellipse(24, 30, 2.5, 2.5, '#a6383f');
     b.ellipse(16, 32, 2.5, 2.5, '#b84249');
   },
+  strawberry: (b) => {
+    b.ellipse(18, 31, 11, 7, '#3f6334');
+    b.ellipse(15, 28, 8, 5, PALETTE.leafMid);
+    b.polygon([[11, 29], [16, 29], [13, 35]], '#cf4a54');
+    b.polygon([[19, 27], [25, 27], [22, 34]], '#d9545e');
+    b.set(13, 31, '#f2d98c');
+    b.set(21, 30, '#f2d98c');
+    b.set(23, 31, '#f2d98c');
+  },
+  mushroom: (b) => {
+    b.rect(11, 28, 4, 9, '#d6ccb8');
+    b.ellipse(13, 27, 7, 4.5, '#9e473f');
+    b.set(10, 26, PALETTE.paperWhite);
+    b.set(15, 25, PALETTE.paperWhite);
+    b.rect(22, 30, 4, 7, '#cfc4ad');
+    b.ellipse(24, 29, 6, 4, '#b5564d');
+    b.set(22, 28, PALETTE.paperWhite);
+    b.set(26, 28, PALETTE.paperWhite);
+  },
+  turmeric: (b) => {
+    b.line(18, 34, 10, 21, '#4c753d', 2);
+    b.line(18, 34, 18, 17, '#64944e', 3);
+    b.line(18, 34, 26, 22, '#4c753d', 2);
+    b.ellipse(15, 34, 5, 3.2, '#cc9c3b');
+    b.ellipse(22, 35, 4.5, 2.8, '#dba944');
+    b.set(14, 33, '#f2d479');
+  },
+  chili: (b) => {
+    b.ellipse(18, 29, 10, 8, '#3b5e31');
+    b.ellipse(16, 26, 8, 5, PALETTE.leafMid);
+    b.line(12, 27, 10, 34, '#cf3e32', 3);
+    b.line(19, 25, 21, 33, '#e04a3d', 3);
+    b.line(25, 28, 27, 34, '#b83228', 2);
+    b.set(19, 24, '#6e964a');
+  },
   flowerRed: (b) => drawIslandFlower(b, '#c45a50', '#963b33', PALETTE.fireCore),
   flowerYellow: (b) => drawIslandFlower(b, '#d9b54c', '#ab892c', '#7a4b21'),
   flowerBlue: (b) => drawIslandFlower(b, '#5e8ab5', '#3e6287', PALETTE.fireCore),
@@ -97,13 +158,14 @@ export const WORLD_NODE_DRAWERS: Record<WorldNode['kind'], WorldNodeDrawer> = {
     b.rect(21, 31, 2, 2, '#3d2e20');
   },
   treasure: (b, frame) => {
-    b.polygon([[7, 36], [13, 27], [23, 27], [29, 36]], '#8f724d');
-    b.rect(13, 25, 10, 7, '#cfa64c');
-    b.rect(16, 27, 4, 3, PALETTE.fireCore);
-    // Gleaming sparkle star
-    const s = frame === 0 ? 4 : 6;
-    b.line(18 - s, 17, 18 + s, 17, '#fff2b3', 1);
-    b.line(18, 17 - s, 18, 17 + s, '#fff2b3', 1);
+    // Subtle disturbed earth/sand mound with protruding metal corner & gleam pulse
+    b.polygon([[6, 37], [12, 28], [24, 28], [30, 37]], '#7a6345');
+    b.polygon([[10, 36], [17, 29], [25, 36]], '#997e59');
+    b.rect(15, 29, 7, 4, '#b89444');
+    b.rect(17, 30, 3, 2, PALETTE.ironMid);
+    const s = frame === 0 ? 2 : 4;
+    b.line(18 - s, 23, 18 + s, 23, '#f0e2a8', 1);
+    b.line(18, 23 - s, 18, 23 + s, '#f0e2a8', 1);
   },
   beeSwarm: (b, frame) => {
     const o = frame === 0 ? 0 : 2;
@@ -127,6 +189,41 @@ export const WORLD_NODE_DRAWERS: Record<WorldNode['kind'], WorldNodeDrawer> = {
     b.line(27, 20, 9, 36, PALETTE.woodDark, 2);
     b.rect(15, 26, 6, 4, '#d4ab4e');
   },
+  driftwoodPile: (b) => {
+    b.line(6, 34, 29, 29, PALETTE.woodDark, 5);
+    b.line(9, 27, 31, 35, PALETTE.woodMid, 5);
+    b.line(8, 31, 25, 23, PALETTE.woodLight, 4);
+    b.rect(16, 27, 5, 3, PALETTE.ropeMid);
+    b.line(15, 28, 21, 28, PALETTE.ropeHi, 1);
+    b.rect(24, 31, 4, 3, PALETTE.plasticMid);
+  },
+  campfire: (b, frame) => {
+    // Stone ring + crossed charred logs + flickering pixel flame
+    b.ellipse(18, 33, 12, 5.5, PALETTE.stoneDark);
+    b.ellipse(11, 34, 3.5, 2.5, PALETTE.stoneMid);
+    b.ellipse(25, 34, 3.5, 2.5, PALETTE.stoneMid);
+    b.ellipse(18, 36, 4, 2.5, PALETTE.stoneLight);
+    b.line(11, 32, 25, 29, PALETTE.woodDark, 3);
+    b.line(25, 32, 11, 29, PALETTE.woodMid, 3);
+    const sway = frame === 0 ? -1 : 1;
+    b.polygon([[12, 31], [18 + sway, 13], [24, 31]], '#d45a32');
+    b.polygon([[14, 31], [18 - sway, 18], [22, 31]], PALETTE.fireMid);
+    b.polygon([[16, 31], [18, 22 + frame], [20, 31]], PALETTE.fireCore);
+  },
+  caveEntrance: (b, frame) => {
+    // Craggy stone arch with shadowed cavern interior, timber prop & glowing crystal glint
+    b.polygon([[3, 39], [6, 15], [14, 8], [23, 8], [30, 15], [33, 39]], PALETTE.stoneMid);
+    b.polygon([[19, 39], [30, 16], [33, 39]], PALETTE.stoneDark);
+    b.polygon([[7, 16], [15, 9], [22, 11], [12, 18]], PALETTE.stoneLight);
+    b.polygon([[9, 39], [10, 21], [18, 15], [26, 21], [27, 39]], '#161414');
+    b.polygon([[12, 39], [13, 24], [18, 19], [23, 24], [24, 39]], '#0a0909');
+    b.rect(10, 21, 3, 18, PALETTE.woodDark);
+    b.rect(23, 21, 3, 18, PALETTE.woodDark);
+    b.rect(10, 20, 16, 3, PALETTE.woodMid);
+    b.ellipse(11, 13, 4, 2.5, '#4b6b3a');
+    b.ellipse(25, 14, 3.5, 2.2, '#5a7d46');
+    b.ellipse(18, 31, 2.4, 2.4, frame === 0 ? '#7fd4c9' : '#c9f2ed');
+  },
   sand: (b) => drawSeabedOre(b, '#ccb88a', '#9e8b61', '#e6d6ae', PALETTE.paperWhite),
   clay: (b) => drawSeabedOre(b, '#b07b63', '#7d523f', '#cfa089', '#ebd0c1'),
   stone: (b) => drawSeabedOre(b, PALETTE.stoneMid, PALETTE.stoneDark, PALETTE.stoneLight, PALETTE.paperWhite),
@@ -137,6 +234,7 @@ export const WORLD_NODE_DRAWERS: Record<WorldNode['kind'], WorldNodeDrawer> = {
   },
   metalOre: (b) => drawSeabedOre(b, PALETTE.stoneMid, PALETTE.stoneDark, '#82a0b5', '#eef6fc'),
   copperOre: (b) => drawSeabedOre(b, PALETTE.stoneMid, PALETTE.stoneDark, '#cf8150', '#f5caa8'),
+  titaniumNode: (b) => drawSeabedOre(b, '#3e4d59', '#253038', '#8eb6d4', '#eef7ff'),
   seaweed: (b, frame) => {
     const sw = frame === 0 ? -2 : 2;
     b.line(12, 38, 12 + sw, 14, '#365e34', 3);
@@ -153,6 +251,15 @@ export const WORLD_NODE_DRAWERS: Record<WorldNode['kind'], WorldNodeDrawer> = {
     b.line(24, 20 + frame, 22, 28, '#444052', 1);
     b.ellipse(18, 28, 4.2, 4.2, '#f2ede4');
     b.set(17, 26, '#ffffff');
+  },
+  coral: (b, frame) => {
+    const sw = frame === 0 ? 0 : 1;
+    b.ellipse(18, 35, 10, 4, '#594f47');
+    b.line(14, 34, 10 + sw, 18, '#c96b5b', 3);
+    b.line(12, 26, 7 + sw, 21, '#db8272', 2);
+    b.line(18, 34, 19 - sw, 15, '#d97c66', 3);
+    b.line(19, 23, 24 - sw, 18, '#e89884', 2);
+    b.line(23, 34, 27 + sw, 22, '#b35749', 3);
   },
   vineBarrier: (b) => {
     b.rect(5, 8, 26, 30, '#364d27');

@@ -1,11 +1,13 @@
-import { CHARACTER_NAMES } from '../../shared/constants';
+import { CHARACTER_NAMES, oceanWorldToLocal } from '../../shared/constants';
 import {
+  BIOMES,
   BLUEPRINT_REQUIREMENTS,
   COOKING_RECIPES,
   COSTS,
   DIFFICULTY_CONFIGS,
   ITEMS,
   STATION_META,
+  STORY_BY_ID,
   STORY_CHAPTERS,
   TRADING_BUY_CATALOG,
   WEATHER_CONFIG,
@@ -13,6 +15,7 @@ import {
   countItemInSlots,
   isBlueprintUnlocked,
 } from '../../shared/gameConfig';
+import { computeIslandExploration } from '../../shared/systems/voyage';
 import type {
   BlueprintId,
   BuildMode,
@@ -20,6 +23,7 @@ import type {
   CookingRecipeId,
   EquipSlot,
   GameSnapshot,
+  IslandEntity,
   ItemId,
   PlayerState,
   ResourceCost,
@@ -136,6 +140,10 @@ export class ExtendedUIPanels {
   private oxyText: HTMLSpanElement;
   private lastOxyPct = -1;
   private lastOxyVisible = false;
+  private islandBannerEl: HTMLDivElement;
+  private lastIslandBannerHash = '';
+  private detectorHudEl: HTMLDivElement;
+  private lastDetectorHash = '';
   private modalOverlay: HTMLDivElement;
   private modalContent: HTMLDivElement;
   private victoryBanner: HTMLDivElement;
@@ -180,6 +188,26 @@ export class ExtendedUIPanels {
     this.oxyFill = this.oxyWrap.querySelector('.oxy-fill') as HTMLDivElement;
     this.oxyText = this.oxyWrap.querySelector('.oxy-txt') as HTMLSpanElement;
     document.body.appendChild(this.oxyWrap);
+
+    // 2b. Compact Island Exploration Banner (top-left, shown when near or ashore an island)
+    this.islandBannerEl = document.createElement('div');
+    this.islandBannerEl.id = 'raft-island-banner';
+    this.islandBannerEl.style.cssText =
+      'position:fixed;left:calc(14px + env(safe-area-inset-left, 0px));top:calc(12px + env(safe-area-inset-top, 0px));' +
+      'z-index:15;width:min(276px,46vw);padding:8px 10px;background:rgba(32,27,22,0.92);' +
+      'border:2px solid #151210;border-radius:7px;box-shadow:0 3px 0 rgba(0,0,0,0.42);' +
+      'color:#e6deca;font-size:11.5px;line-height:1.4;pointer-events:none;display:none;';
+    document.body.appendChild(this.islandBannerEl);
+
+    // 2c. Metal Detector 3-LED Signal HUD (shown only while holding metalDetector)
+    this.detectorHudEl = document.createElement('div');
+    this.detectorHudEl.id = 'raft-detector-hud';
+    this.detectorHudEl.style.cssText =
+      'position:fixed;left:50%;bottom:150px;transform:translateX(-50%);z-index:26;' +
+      'padding:5px 11px;background:rgba(24,29,26,0.94);border:2px solid #151210;border-radius:7px;' +
+      'box-shadow:0 3px 0 rgba(0,0,0,0.42);display:none;align-items:center;gap:8px;' +
+      'color:#e6deca;font-size:12px;font-weight:700;pointer-events:none;white-space:nowrap;';
+    document.body.appendChild(this.detectorHudEl);
 
     // 3. Shared Paper-Cutout Modal for Notebook / Radar / Trading / Cooking / Engine / Build Drawer
     this.modalOverlay = document.createElement('div');
@@ -316,6 +344,12 @@ export class ExtendedUIPanels {
       }
     }
 
+    // Island Exploration HUD Banner (when near or ashore an active island)
+    this.updateIslandBanner(snap, me);
+
+    // Metal Detector 3-LED Signal HUD (when holding metalDetector)
+    this.updateMetalDetectorHud(me);
+
     // Victory banner
     const showVic = snap.story.victoryAchieved;
     if (showVic !== this.lastVictory) {
@@ -366,6 +400,152 @@ export class ExtendedUIPanels {
     else if (panel === 'cooking' && me) this.renderCooking(snap, me);
     else if (panel === 'engine') this.renderEngineControls(snap);
     else if (panel === 'sign' && me?.openStationKey) this.renderSignEditor(me.openStationKey);
+  }
+
+  private updateIslandBanner(snap: GameSnapshot, me: PlayerState | undefined): void {
+    if (!me) {
+      if (this.lastIslandBannerHash !== '') {
+        this.lastIslandBannerHash = '';
+        this.islandBannerEl.style.display = 'none';
+      }
+      return;
+    }
+    let activeIsl: IslandEntity | null = null;
+    let bestD = Infinity;
+    for (let i = 0; i < snap.islands.length; i++) {
+      const isl = snap.islands[i];
+      if ((isl.sinkProgress ?? 0) >= 0.92) continue;
+      const { lx, lz } = oceanWorldToLocal(
+        isl.wx,
+        isl.wz,
+        snap.nav.raftX,
+        snap.nav.raftZ,
+        snap.nav.raftHeading
+      );
+      const d = Math.hypot(lx - me.x, lz - me.z);
+      if (d <= isl.radius + 14 && d < bestD) {
+        bestD = d;
+        activeIsl = isl;
+      }
+    }
+    if (!activeIsl) {
+      if (this.lastIslandBannerHash !== '') {
+        this.lastIslandBannerHash = '';
+        this.islandBannerEl.style.display = 'none';
+      }
+      return;
+    }
+
+    const exp = computeIslandExploration(activeIsl);
+    let landTotal = 0;
+    let landDone = 0;
+    let reefTotal = 0;
+    let reefDone = 0;
+    let hasCave = false;
+    let hasCampfire = false;
+    let hasTreasure = false;
+    for (let i = 0; i < activeIsl.nodes.length; i++) {
+      const n = activeIsl.nodes[i];
+      if (n.kind === 'campfire') {
+        hasCampfire = true;
+        continue;
+      }
+      if (n.kind === 'caveEntrance' && !n.harvested) hasCave = true;
+      if (n.kind === 'treasure' && !n.harvested) hasTreasure = true;
+      if (n.submerged) {
+        reefTotal += 1;
+        if (n.harvested) reefDone += 1;
+      } else {
+        landTotal += 1;
+        if (n.harvested) landDone += 1;
+      }
+    }
+    const sinkPct = activeIsl.sinking ? Math.round((activeIsl.sinkProgress ?? 0) * 100) : -1;
+    const h = `${activeIsl.id}|${exp.harvested}/${exp.total}|${landDone}/${landTotal}|${reefDone}/${reefTotal}|${activeIsl.completed ? 1 : 0}|${activeIsl.puzzleProgress}|${sinkPct}|${hasCave ? 1 : 0}|${hasTreasure ? 1 : 0}`;
+    if (h === this.lastIslandBannerHash) return;
+    this.lastIslandBannerHash = h;
+
+    const subtitle = activeIsl.storyId
+      ? STORY_BY_ID[activeIsl.storyId].subtitle
+      : BIOMES[activeIsl.biome].subtitle;
+    const statusText =
+      sinkPct >= 0
+        ? `下沉中 ${sinkPct}%`
+        : activeIsl.completed
+          ? '探索完成'
+          : activeIsl.storyId
+            ? `机关 ${activeIsl.puzzleProgress}%`
+            : `探索 ${exp.pct}%`;
+    const statusBg =
+      sinkPct >= 0 ? '#7a332b' : activeIsl.completed ? '#385432' : '#4a3d2a';
+    const statusCol =
+      sinkPct >= 0 ? '#ffc4ba' : activeIsl.completed ? '#b5eb9e' : '#f0cf7d';
+
+    const tags: string[] = [];
+    if (activeIsl.hasTradingPost) tags.push('贸易站');
+    if (hasCave) tags.push('岩洞');
+    if (hasCampfire) tags.push('篝火');
+    if (hasTreasure) tags.push('宝藏');
+    if (activeIsl.poiKind === 'shipwreck') tags.push('沉船');
+    if (activeIsl.storyId) tags.push('主线');
+
+    const pctVal = activeIsl.storyId ? activeIsl.puzzleProgress : exp.pct;
+    const tagHtml = tags
+      .map(
+        (t) =>
+          `<span style="padding:1px 5px;border-radius:3px;background:#3a3228;border:1px solid #151210;color:#dfd4bc;font-size:10px;">${t}</span>`
+      )
+      .join('');
+
+    this.islandBannerEl.innerHTML =
+      `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">` +
+      `<span style="font-weight:700;font-size:13px;color:#f0cf7d;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${activeIsl.name}</span>` +
+      `<span style="padding:1px 6px;border-radius:4px;background:${statusBg};color:${statusCol};font-size:10.5px;font-weight:700;border:1px solid #151210;flex-shrink:0;">${statusText}</span>` +
+      `</div>` +
+      `<div style="font-size:10.5px;color:#c2b69e;margin:2px 0 5px;">${subtitle}</div>` +
+      `<div style="height:6px;background:#161310;border:1px solid #000;border-radius:3px;overflow:hidden;margin-bottom:5px;">` +
+      `<div style="height:100%;width:${Math.max(0, Math.min(100, pctVal))}%;background:${activeIsl.completed ? '#8fd477' : '#d4ab4e'};"></div></div>` +
+      `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">` +
+      `<span style="font-size:10.5px;color:#cfc4ad;">陆地 ${landDone}/${landTotal}${reefTotal > 0 ? ` · 礁盘 ${reefDone}/${reefTotal}` : ''}</span>` +
+      `<span style="display:inline-flex;gap:3px;flex-wrap:wrap;">${tagHtml}</span>` +
+      `</div>`;
+    this.islandBannerEl.style.display = 'block';
+  }
+
+  private updateMetalDetectorHud(me: PlayerState | undefined): void {
+    const held = me ? me.inventory[me.selectedHotbar] : null;
+    if (!me || held?.itemId !== 'metalDetector') {
+      if (this.lastDetectorHash !== '') {
+        this.lastDetectorHash = '';
+        this.detectorHudEl.style.display = 'none';
+      }
+      return;
+    }
+    const sig = me.detectorSignal ?? 0;
+    const level = sig >= 0.95 ? 3 : sig >= 0.6 ? 2 : sig >= 0.25 ? 1 : 0;
+    const h = `det|${level}`;
+    if (h === this.lastDetectorHash) return;
+    this.lastDetectorHash = h;
+
+    const led = (on: boolean, col: string) =>
+      `<span style="display:inline-block;width:10px;height:10px;border-radius:2px;border:1.5px solid #151210;background:${on ? col : '#2b2a26'};box-shadow:${on ? `0 0 6px ${col}` : 'none'};"></span>`;
+    const msg =
+      level === 3
+        ? '强信号！切铲子 [左键/E] 挖掘宝藏'
+        : level === 2
+          ? '信号增强 · 接近埋藏宝藏'
+          : level === 1
+            ? '微弱信号 · 继续搜寻地面'
+            : '金属探测器 · 登岛搜寻宝藏';
+    const textCol =
+      level === 3 ? '#ff9e8a' : level === 2 ? '#f5da7d' : level === 1 ? '#9fe0a6' : '#c7c0ad';
+
+    this.detectorHudEl.innerHTML =
+      `<span style="display:inline-flex;gap:4px;align-items:center;">` +
+      `${led(level >= 1, '#5cd67a')}${led(level >= 2, '#f0cb54')}${led(level >= 3, '#e85d4a')}` +
+      `</span>` +
+      `<span style="color:${textCol};">${msg}</span>`;
+    this.detectorHudEl.style.display = 'flex';
   }
 
   private renderHeader(title: string): void {

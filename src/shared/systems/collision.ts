@@ -63,8 +63,9 @@ export function getTradingPostOffset(island: Pick<IslandEntity, 'radius' | 'seed
       localZ: Math.round(-island.radius * 0.32 * 10) / 10,
     };
   }
+  // Place scenic coastal trading stall & wooden pier near the lower beach cove (clear of raised terrace)
   const ang = ((island.seed % 360) * Math.PI) / 180;
-  const dist = Math.max(3.2, island.radius * 0.42);
+  const dist = Math.max(3.6, island.radius * 0.62);
   return {
     localX: Math.round(Math.cos(ang) * dist * 10) / 10,
     localZ: Math.round(Math.sin(ang) * dist * 10) / 10,
@@ -361,9 +362,14 @@ export function getWorldNodeColliderRadius(kind: WorldNode['kind']): number {
       return 0.95;
     case 'pillarTarget':
       return 0.88;
+    case 'caveEntrance':
+      return 0.86;
+    case 'campfire':
+      return 0.56;
     case 'palm':
     case 'mango':
     case 'pine':
+    case 'bananaTree':
       return 0.42;
     case 'stone':
       return 0.52;

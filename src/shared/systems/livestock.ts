@@ -1,5 +1,6 @@
 import { tileKey, tileToWorld, worldToTile } from '../constants.js';
 import { LIVESTOCK } from '../data/index.js';
+import { getIslandCollider, hasIslandObstacleClearance } from './collision.js';
 import { tileHasBlockingWall } from './walls.js';
 import type { AnimalEntity, IslandEntity, LivestockKind, TileState } from '../types.js';
 
@@ -33,8 +34,8 @@ export function spawnAnimalsForIsland(island: IslandEntity): AnimalEntity[] {
       readyProduce: null,
       facingX: 1,
       walkPhase: 0,
-      targetX: 0,
-      targetZ: 0,
+      targetX: wx,
+      targetZ: wz,
       idleTimer: 2 + i,
     });
   }
@@ -48,10 +49,31 @@ function isAnimalWalkableTile(tiles: Map<string, TileState>, gx: number, gz: num
   return true;
 }
 
+function findHomeIslandForAnimal(
+  a: AnimalEntity,
+  islands: ReadonlyArray<IslandEntity>
+): IslandEntity | null {
+  let best: IslandEntity | null = null;
+  let bestD = Infinity;
+  for (let i = 0; i < islands.length; i++) {
+    const isl = islands[i];
+    if (isl.biome === 'ocean') continue;
+    const col = getIslandCollider(isl);
+    if (!col.active) continue;
+    const d = Math.hypot(a.wx - col.wx, a.wz - col.wz);
+    if (d <= col.coreRadius + 3.5 && d < bestD) {
+      bestD = d;
+      best = isl;
+    }
+  }
+  return best;
+}
+
 export function stepLivestock(
   animals: AnimalEntity[],
   tiles: Map<string, TileState>,
-  dt: number
+  dt: number,
+  islands?: ReadonlyArray<IslandEntity>
 ): void {
   const grassPlots: TileState[] = [];
   const walkableTiles: TileState[] = [];
@@ -66,7 +88,69 @@ export function stepLivestock(
   }
 
   for (const a of animals) {
-    if (!a.onRaft || a.carriedBy) continue;
+    if (a.carriedBy) continue;
+
+    // Wild livestock on islands gently graze & roam within their home island's dry-land core
+    if (!a.onRaft) {
+      if (a.captured || !islands || islands.length === 0) continue;
+      const home = findHomeIslandForAnimal(a, islands);
+      if (!home) continue;
+      const col = getIslandCollider(home);
+      const maxRoamR = Math.max(1.2, col.coreRadius - 1.25);
+
+      // Keep animal safely inside dry land
+      const cdx = a.wx - col.wx;
+      const cdz = a.wz - col.wz;
+      const cd = Math.hypot(cdx, cdz);
+      if (cd > maxRoamR && cd > 1e-4) {
+        a.wx = col.wx + (cdx / cd) * maxRoamR;
+        a.wz = col.wz + (cdz / cd) * maxRoamR;
+      }
+
+      // If targetX/Z hasn't been initialized in world space yet, anchor to current world coords
+      if (Math.hypot(a.targetX - col.wx, a.targetZ - col.wz) > col.coreRadius + 2) {
+        a.targetX = a.wx;
+        a.targetZ = a.wz;
+      }
+
+      a.idleTimer -= dt;
+      const tdx = a.targetX - a.wx;
+      const tdz = a.targetZ - a.wz;
+      const td = Math.hypot(tdx, tdz);
+      if (a.idleTimer <= 0 || td < 0.25) {
+        if (a.idleTimer <= 0) {
+          a.idleTimer = 3.2 + Math.random() * 3.8;
+          for (let attempt = 0; attempt < 6; attempt++) {
+            const ang = Math.random() * Math.PI * 2;
+            const rr = (0.18 + Math.random() * 0.62) * maxRoamR;
+            const lx = Math.cos(ang) * rr;
+            const lz = Math.sin(ang) * rr;
+            if (hasIslandObstacleClearance(home, lx, lz, 0.7)) {
+              a.targetX = col.wx + lx;
+              a.targetZ = col.wz + lz;
+              break;
+            }
+          }
+        }
+      } else {
+        const speed = a.kind === 'clucker' ? 0.92 : 0.66;
+        const step = Math.min(td, speed * dt);
+        const nwx = a.wx + (tdx / td) * step;
+        const nwz = a.wz + (tdz / td) * step;
+        if (Math.hypot(nwx - col.wx, nwz - col.wz) <= maxRoamR) {
+          a.wx = nwx;
+          a.wz = nwz;
+          a.facingX = tdx >= 0 ? 1 : -1;
+          a.walkPhase += dt * 4.8;
+        } else {
+          a.targetX = a.wx;
+          a.targetZ = a.wz;
+          a.idleTimer = 1.2;
+        }
+      }
+      continue;
+    }
+
     const def = LIVESTOCK[a.kind];
 
     // Land livestock must always stand on a real walkable raft tile.

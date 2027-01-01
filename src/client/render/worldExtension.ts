@@ -37,6 +37,7 @@ import {
 } from './stationOrientation';
 import { EntityInterpolationBuffer } from '../interpolation';
 import {
+  createSculptedCliffGeometry,
   disposeCreatureSpriteCache,
   disposeIslandTerrainCache,
   disposeStationSpriteCache,
@@ -45,15 +46,21 @@ import {
   getElevatedFloorTexture,
   getEquipmentOverlayTexture,
   getIslandCliffColor,
+  getIslandCliffWallTexture,
+  getIslandDecorTexture,
   getIslandFoamTexture,
   getIslandLandmarkTexture,
   getIslandReefTexture,
+  getIslandSummitTexture,
   getIslandTerrainTexture,
   getIslandTerraceTexture,
   getLivestockTexture,
   getSailPartTexture,
   getStationTexture,
   getWorldNodeTexture,
+  sampleCoastRadius,
+  sampleTerraceRadius,
+  type IslandDecorKind,
   type IslandLandmarkKind,
   type SpriteLibrary,
 } from '../sprites';
@@ -92,6 +99,18 @@ interface ExtStationLabel {
   visible: boolean;
 }
 
+interface IslandDecorInstance {
+  mesh: THREE.Mesh;
+  shadow: THREE.Mesh | null;
+  kind: IslandDecorKind;
+  flat: boolean;
+  submerged: boolean;
+  swayAmp: number;
+  phase: number;
+  baseScaleX: number;
+  baseScaleY: number;
+}
+
 interface IslandVisualAssembly {
   root: THREE.Group;
   reef: THREE.Mesh;
@@ -100,9 +119,17 @@ interface IslandVisualAssembly {
   topCap: THREE.Mesh;
   terraceCliff: THREE.Mesh | null;
   terraceTop: THREE.Mesh | null;
+  summitCliff: THREE.Mesh | null;
+  summitTop: THREE.Mesh | null;
   landmark: THREE.Mesh | null;
+  landmarkShadow: THREE.Mesh | null;
   tradingPost: THREE.Mesh | null;
+  tradingPostShadow: THREE.Mesh | null;
+  dockPier: THREE.Mesh | null;
+  decor: IslandDecorInstance[];
   landmarkKind: IslandLandmarkKind | null;
+  variant: number;
+  baseRadius: number;
 }
 interface ExtraSharkVis {
   group: THREE.Group;
@@ -135,9 +162,77 @@ function dampSmoothAngle(from: number, to: number, dt: number, rate = 18): numbe
 function pickIslandLandmarkKind(isl: IslandEntity): IslandLandmarkKind {
   if (isl.storyId) return isl.storyId;
   if (isl.biome === 'ocean') return 'abandonedMast';
+  if (isl.poiKind === 'shipwreck') return 'shipwreckHull';
+  if (isl.poiKind === 'campsite') return 'campsiteTent';
+  if (isl.poiKind === 'outpost') return 'outpostTower';
+  if (isl.poiKind === 'glacierCave') return 'glacierArch';
+  if (isl.poiKind === 'ruins') return 'ancientRuins';
   if (isl.biome === 'evergreen') return 'evergreenTotem';
   if (isl.biome === 'arctic') return 'arcticSpire';
   return 'tropicalCairn';
+}
+
+interface WorldNodeVisualSpec {
+  sx: number;
+  sy: number;
+  swayAmp: number;
+  shadowScale: number;
+  hoverY: number;
+}
+
+function getWorldNodeVisualSpec(kind: IslandEntity['nodes'][number]['kind']): WorldNodeVisualSpec {
+  switch (kind) {
+    case 'palm':
+    case 'mango':
+    case 'pine':
+    case 'bananaTree':
+      return { sx: 1.56, sy: 1.72, swayAmp: 0.032, shadowScale: 1.48, hoverY: 0 };
+    case 'caveEntrance':
+      return { sx: 1.42, sy: 1.38, swayAmp: 0, shadowScale: 1.45, hoverY: 0 };
+    case 'vineBarrier':
+    case 'storyConsole':
+    case 'relayStation':
+    case 'waterPump':
+    case 'generator':
+    case 'pillarTarget':
+    case 'bridgeGear':
+      return { sx: 1.18, sy: 1.22, swayAmp: 0, shadowScale: 1.15, hoverY: 0 };
+    case 'storyLoot':
+    case 'crate':
+    case 'campfire':
+    case 'driftwoodPile':
+      return { sx: 0.94, sy: 0.94, swayAmp: 0, shadowScale: 0.95, hoverY: 0 };
+    case 'watermelon':
+    case 'pineapple':
+    case 'redBerry':
+    case 'strawberry':
+    case 'mushroom':
+    case 'turmeric':
+    case 'chili':
+      return { sx: 0.72, sy: 0.72, swayAmp: 0.015, shadowScale: 0.68, hoverY: 0 };
+    case 'flowerRed':
+    case 'flowerYellow':
+    case 'flowerBlue':
+    case 'flowerWhite':
+    case 'flowerBlack':
+      return { sx: 0.56, sy: 0.62, swayAmp: 0.042, shadowScale: 0.42, hoverY: 0 };
+    case 'dirt':
+    case 'treasure':
+      return { sx: 0.72, sy: 0.68, swayAmp: 0, shadowScale: 0.56, hoverY: 0 };
+    case 'beeSwarm':
+      return { sx: 0.84, sy: 0.84, swayAmp: 0.055, shadowScale: 0.42, hoverY: 0.35 };
+    case 'seaweed':
+    case 'coral':
+      return { sx: 0.9, sy: 0.96, swayAmp: 0.045, shadowScale: 0.72, hoverY: 0 };
+    default:
+      // Seabed ores, giant clam, scrap, sand, clay, stone
+      return { sx: 0.84, sy: 0.84, swayAmp: 0, shadowScale: 0.74, hoverY: 0 };
+  }
+}
+
+function decorHash(i: number, salt: number, seed: number): number {
+  const x = Math.sin(i * 127.1 + salt * 311.7 + seed * 74.7) * 43758.5453123;
+  return x - Math.floor(x);
 }
 
 /**
@@ -228,20 +323,38 @@ export class WorldRenderExtension {
   private sprites: SpriteLibrary | null;
 
   private islandCliffGeo = new THREE.CylinderGeometry(0.86, 0.94, 0.44, 24, 1, true);
+  private coastCliffGeos = new Map<number, THREE.BufferGeometry>();
+  private terraceCliffGeos = new Map<number, THREE.BufferGeometry>();
+  private summitCliffGeos = new Map<number, THREE.BufferGeometry>();
   private islandPlaneGeo = (() => {
     const g = new THREE.PlaneGeometry(2.0, 2.0);
     g.rotateX(-Math.PI / 2);
     return g;
   })();
   private islandTerraceCliffGeo = new THREE.CylinderGeometry(0.42, 0.49, 0.34, 18, 1, true);
+  private dockPierGeo = (() => {
+    const g = new THREE.PlaneGeometry(2.8, 3.6);
+    g.rotateX(-Math.PI / 2);
+    return g;
+  })();
+  private decorSpriteGeo = (() => {
+    const g = new THREE.PlaneGeometry(1.35, 1.35);
+    g.translate(0, 0.62, 0);
+    return g;
+  })();
+  private nodeSpriteGeo = (() => {
+    const g = new THREE.PlaneGeometry(1.8, 2.0);
+    g.translate(0, 0.92, 0);
+    return g;
+  })();
   private landmarkGeo = (() => {
-    const g = new THREE.PlaneGeometry(3.4, 3.95);
-    g.translate(0, 1.9, 0);
+    const g = new THREE.PlaneGeometry(3.5, 4.1);
+    g.translate(0, 1.98, 0);
     return g;
   })();
   private tradingPostGeo = (() => {
-    const g = new THREE.PlaneGeometry(2.6, 3.0);
-    g.translate(0, 1.45, 0);
+    const g = new THREE.PlaneGeometry(2.7, 3.15);
+    g.translate(0, 1.5, 0);
     return g;
   })();
   private spriteGeo = new THREE.PlaneGeometry(1.8, 2.0);
@@ -309,6 +422,7 @@ export class WorldRenderExtension {
 
   private islandMeshes = new Map<string, IslandVisualAssembly>();
   private nodeMeshes = new Map<number, THREE.Mesh>();
+  private nodeShadows = new Map<number, THREE.Mesh>();
   private stationMeshes = new Map<string, THREE.Mesh>();
   private sailClothMeshes = new Map<string, THREE.Mesh>();
   private overlayTileMeshes = new Map<string, THREE.Mesh>();
@@ -542,6 +656,78 @@ export class WorldRenderExtension {
     return m;
   }
 
+  private getCoastCliffGeo(variant: number): THREE.BufferGeometry {
+    let geo = this.coastCliffGeos.get(variant);
+    if (!geo) {
+      // Matches topCap (scale = landR * 1.08, maxR/halfSize = 0.96 => 1.0368) with natural outward flare below waterline
+      geo = createSculptedCliffGeometry(
+        sampleCoastRadius,
+        variant + 1,
+        0.45,
+        -0.24,
+        1.032,
+        1.095,
+        56,
+        5
+      );
+      this.coastCliffGeos.set(variant, geo);
+    }
+    return geo;
+  }
+
+  private getTerraceCliffGeo(variant: number): THREE.BufferGeometry {
+    let geo = this.terraceCliffGeos.get(variant);
+    if (!geo) {
+      // Matches terraceTop (scale = landR * 0.56, maxR/halfSize = 0.90 => 0.504)
+      geo = createSculptedCliffGeometry(
+        sampleTerraceRadius,
+        variant + 1,
+        0.80,
+        0.43,
+        0.504,
+        0.558,
+        44,
+        3
+      );
+      this.terraceCliffGeos.set(variant, geo);
+    }
+    return geo;
+  }
+
+  private getSummitCliffGeo(variant: number): THREE.BufferGeometry {
+    let geo = this.summitCliffGeos.get(variant);
+    if (!geo) {
+      // Matches summitTop (scale = landR * 0.24, maxR/halfSize = 0.88 => 0.211)
+      geo = createSculptedCliffGeometry(
+        (ang, s) => sampleTerraceRadius(ang + 0.7, s + 19),
+        variant + 1,
+        1.18,
+        0.78,
+        0.212,
+        0.256,
+        32,
+        2
+      );
+      this.summitCliffGeos.set(variant, geo);
+    }
+    return geo;
+  }
+
+  private getIslandCliffWallMat(biome: IslandEntity['biome'], seed: number): THREE.MeshBasicMaterial {
+    const v = Math.abs(seed) % 4;
+    const k = `cliffwall_${biome}_${v}`;
+    let m = this.islandMats.get(k);
+    if (!m) {
+      const tex = getIslandCliffWallTexture(biome, seed);
+      m = new THREE.MeshBasicMaterial({
+        map: tex,
+        side: THREE.DoubleSide,
+      });
+      this.islandMats.set(k, m);
+    }
+    return m;
+  }
+
   private getOrCreateIslandVisual(isl: IslandEntity): IslandVisualAssembly {
     let entry = this.islandMeshes.get(isl.id);
     if (entry) return entry;
@@ -550,11 +736,12 @@ export class WorldRenderExtension {
     const isAbandoned = isl.biome === 'ocean';
     const hasTerrace = !isAbandoned && isl.radius >= 12.5;
     const variant = Math.abs(isl.seed) % 8;
+    const landR = Math.max(2.2, isl.radius * 0.96);
 
     const reefTex = getIslandReefTexture(isl.biome, isl.seed);
     const reefMat = this.getIslandFlatMat(`reef_${isl.biome}_${Math.abs(isl.seed) % 4}`, reefTex, {
       transparent: true,
-      opacity: 0.84,
+      opacity: 0.88,
       alphaTest: 0.02,
       depthWrite: false,
     });
@@ -565,7 +752,7 @@ export class WorldRenderExtension {
     const foamTex = getIslandFoamTexture(isl.seed, 0);
     const foamMat = this.getIslandFlatMat(`foam_${variant}_0`, foamTex, {
       transparent: true,
-      opacity: 0.88,
+      opacity: 0.9,
       alphaTest: 0.02,
       depthWrite: false,
     });
@@ -573,9 +760,15 @@ export class WorldRenderExtension {
     foam.position.y = 0.05;
     foam.renderOrder = 2;
 
-    const cliffCol = getIslandCliffColor(isl.biome);
-    const cliff = new THREE.Mesh(this.islandCliffGeo, this.getIslandColorMat(cliffCol));
-    cliff.position.y = 0.22;
+    // Sculpted organic cliff wall matching coastline contour (for real islands) or flat raft skirt (for abandoned raft)
+    const cliffMat = isAbandoned
+      ? this.getIslandColorMat(getIslandCliffColor(isl.biome))
+      : this.getIslandCliffWallMat(isl.biome, isl.seed);
+    const cliff = new THREE.Mesh(
+      isAbandoned ? this.islandCliffGeo : this.getCoastCliffGeo(variant),
+      cliffMat
+    );
+    cliff.position.y = isAbandoned ? 0.22 : 0;
 
     const topTex = getIslandTerrainTexture(isl.biome, isl.seed);
     const topMat = this.getIslandFlatMat(`top_${isl.biome}_${variant}`, topTex, {
@@ -592,9 +785,12 @@ export class WorldRenderExtension {
 
     let terraceCliff: THREE.Mesh | null = null;
     let terraceTop: THREE.Mesh | null = null;
+    let summitCliff: THREE.Mesh | null = null;
+    let summitTop: THREE.Mesh | null = null;
     if (hasTerrace) {
-      terraceCliff = new THREE.Mesh(this.islandTerraceCliffGeo, this.getIslandColorMat(cliffCol));
-      terraceCliff.position.set(0, 0.62, -0.08);
+      const terWallMat = this.getIslandCliffWallMat(isl.biome, isl.seed + 1);
+      terraceCliff = new THREE.Mesh(this.getTerraceCliffGeo(variant), terWallMat);
+      terraceCliff.position.set(0, 0, -0.08);
       const terTex = getIslandTerraceTexture(isl.biome, isl.seed);
       const terMat = this.getIslandFlatMat(`ter_${isl.biome}_${variant}`, terTex, {
         transparent: true,
@@ -606,6 +802,22 @@ export class WorldRenderExtension {
       terraceTop.position.set(0, 0.80, -0.08);
       terraceTop.renderOrder = 4;
       root.add(terraceCliff, terraceTop);
+
+      // Tier-3 sculpted summit crag pedestal seated under the central landmark for authentic 3-tier island silhouette!
+      const summitZ = isl.storyId ? -isl.radius * 0.24 : -isl.radius * 0.12;
+      summitCliff = new THREE.Mesh(this.getSummitCliffGeo(variant), terWallMat);
+      summitCliff.position.set(0, 0, summitZ);
+      const sumTex = getIslandSummitTexture(isl.biome, isl.seed);
+      const sumMat = this.getIslandFlatMat(`sum_${isl.biome}_${variant}`, sumTex, {
+        transparent: true,
+        opacity: 1,
+        alphaTest: 0.12,
+        depthWrite: true,
+      });
+      summitTop = new THREE.Mesh(this.islandPlaneGeo, sumMat);
+      summitTop.position.set(0, 1.18, summitZ);
+      summitTop.renderOrder = 5;
+      root.add(summitCliff, summitTop);
     }
 
     const landmarkKind = pickIslandLandmarkKind(isl);
@@ -614,12 +826,178 @@ export class WorldRenderExtension {
     const landmark = new THREE.Mesh(this.landmarkGeo, lmMat);
     root.add(landmark);
 
+    let landmarkShadow: THREE.Mesh | null = null;
+    if (this.sprites) {
+      landmarkShadow = new THREE.Mesh(
+        this.animalShadowGeo,
+        this.getSpriteMat('island_shadow_055', this.sprites.effects.shadow, 0.55)
+      );
+      landmarkShadow.renderOrder = 6;
+      root.add(landmarkShadow);
+    }
+
     let tradingPost: THREE.Mesh | null = null;
+    let tradingPostShadow: THREE.Mesh | null = null;
+    let dockPier: THREE.Mesh | null = null;
     if (isl.hasTradingPost) {
       const tpTex = getIslandLandmarkTexture('tradingPost', 0);
       const tpMat = this.getSpriteMat('lm_tradingPost_0', tpTex);
       tradingPost = new THREE.Mesh(this.tradingPostGeo, tpMat);
       root.add(tradingPost);
+
+      if (this.sprites) {
+        tradingPostShadow = new THREE.Mesh(
+          this.animalShadowGeo,
+          this.getSpriteMat('island_shadow_050', this.sprites.effects.shadow, 0.5)
+        );
+        tradingPostShadow.renderOrder = 5;
+        root.add(tradingPostShadow);
+      }
+
+      // Scenic weathered wooden jetty projecting into shallow cove beside Trading Post!
+      const tpOff = getTradingPostOffset(isl);
+      const tpAng = Math.atan2(tpOff.localZ, tpOff.localX);
+      const coastAtTp = sampleCoastRadius(tpAng, variant + 1) * landR * 1.04;
+      const pierTex = getIslandDecorTexture('dockPier');
+      const pierMat = this.getIslandFlatMat('decor_dockPier', pierTex, {
+        transparent: true,
+        opacity: 1,
+        alphaTest: 0.1,
+        depthWrite: true,
+      });
+      dockPier = new THREE.Mesh(this.dockPierGeo, pierMat);
+      dockPier.position.set(
+        Math.cos(tpAng) * (coastAtTp + 0.55),
+        0.22,
+        Math.sin(tpAng) * (coastAtTp + 0.55)
+      );
+      dockPier.rotation.y = -tpAng + Math.PI / 2;
+      dockPier.renderOrder = 4;
+      root.add(dockPier);
+    }
+
+    // Deterministic ambient micro-scenery (boulders, mossy crags, ice floes, swaying grass/ferns, submerged coral)
+    const decor: IslandDecorInstance[] = [];
+    if (!isAbandoned) {
+      const isArctic = isl.biome === 'arctic';
+      const isEvergreen = isl.biome === 'evergreen';
+      const rockKinds: IslandDecorKind[] = isArctic
+        ? ['iceFloe', 'snowDrift', 'boulder']
+        : isEvergreen
+          ? ['mossRock', 'boulder', 'driftLog']
+          : ['boulder', 'mossRock', 'driftLog'];
+      const floraKinds: IslandDecorKind[] = isArctic
+        ? ['snowDrift', 'pineShrub']
+        : isEvergreen
+          ? ['pineShrub', 'fernTuft']
+          : ['beachGrass', 'fernTuft'];
+
+      const rockCount = hasTerrace ? 9 : 5;
+      for (let i = 0; i < rockCount; i++) {
+        const ang = (i / rockCount) * Math.PI * 2 + decorHash(i, 3, isl.seed) * 0.55;
+        const coastR = sampleCoastRadius(ang, variant + 1) * landR * 0.96;
+        const frac = i % 3 === 0 && hasTerrace ? 0.44 : 0.72 + decorHash(i, 5, isl.seed) * 0.18;
+        const rx = Math.cos(ang) * coastR * frac;
+        const rz = Math.sin(ang) * coastR * frac;
+        // Keep clear of Trading Post and central landmark
+        if (Math.hypot(rx, rz + isl.radius * 0.12) < 2.5) continue;
+        if (isl.hasTradingPost) {
+          const tp = getTradingPostOffset(isl);
+          if (Math.hypot(rx - tp.localX, rz - tp.localZ) < 2.6) continue;
+        }
+        const onTer = hasTerrace && Math.hypot(rx, rz + 0.08) < landR * 0.47;
+        const kind = rockKinds[i % rockKinds.length];
+        const tex = getIslandDecorTexture(kind);
+        const mat = this.getSpriteMat(`dec_${kind}`, tex);
+        const m = new THREE.Mesh(this.decorSpriteGeo, mat);
+        const sc = 0.72 + decorHash(i, 7, isl.seed) * 0.48;
+        const baseY = onTer ? 0.80 : 0.45;
+        m.position.set(rx, baseY - 0.03, rz);
+        m.scale.set(decorHash(i, 11, isl.seed) > 0.5 ? sc : -sc, sc * 0.9, sc);
+        root.add(m);
+
+        let sh: THREE.Mesh | null = null;
+        if (this.sprites) {
+          sh = new THREE.Mesh(
+            this.animalShadowGeo,
+            this.getSpriteMat('island_shadow_045', this.sprites.effects.shadow, 0.45)
+          );
+          sh.position.set(rx, baseY + 0.015, rz);
+          sh.scale.set(sc * 0.9, 1, sc * 0.72);
+          sh.renderOrder = 5;
+          root.add(sh);
+        }
+        decor.push({
+          mesh: m,
+          shadow: sh,
+          kind,
+          flat: false,
+          submerged: false,
+          swayAmp: 0,
+          phase: i * 1.3,
+          baseScaleX: m.scale.x,
+          baseScaleY: m.scale.y,
+        });
+      }
+
+      const floraCount = hasTerrace ? 12 : 7;
+      for (let i = 0; i < floraCount; i++) {
+        const ang = (i / floraCount) * Math.PI * 2 + decorHash(i, 19, isl.seed) * 0.45;
+        const coastR = sampleCoastRadius(ang, variant + 1) * landR * 0.94;
+        const frac = 0.28 + decorHash(i, 23, isl.seed) * 0.54;
+        const fx = Math.cos(ang) * coastR * frac;
+        const fz = Math.sin(ang) * coastR * frac;
+        if (Math.hypot(fx, fz + isl.radius * 0.14) < 2.2) continue;
+        const onTer = hasTerrace && Math.hypot(fx, fz + 0.08) < landR * 0.46;
+        const kind = floraKinds[i % floraKinds.length];
+        const tex = getIslandDecorTexture(kind);
+        const mat = this.getSpriteMat(`dec_${kind}`, tex);
+        const m = new THREE.Mesh(this.decorSpriteGeo, mat);
+        const sc = 0.54 + decorHash(i, 29, isl.seed) * 0.34;
+        const baseY = onTer ? 0.80 : 0.45;
+        m.position.set(fx, baseY - 0.02, fz);
+        m.scale.set(decorHash(i, 31, isl.seed) > 0.5 ? sc : -sc, sc, sc);
+        root.add(m);
+        decor.push({
+          mesh: m,
+          shadow: null,
+          kind,
+          flat: false,
+          submerged: false,
+          swayAmp: kind === 'snowDrift' ? 0 : 0.045,
+          phase: i * 1.7 + isl.seed * 0.1,
+          baseScaleX: m.scale.x,
+          baseScaleY: m.scale.y,
+        });
+      }
+
+      // Submerged coral fans / floating sea-ice plates on the reef shelf!
+      const reefDecorCount = hasTerrace ? 8 : 5;
+      const reefKind: IslandDecorKind = isArctic ? 'iceFloe' : 'coralDecor';
+      const reefTex = getIslandDecorTexture(reefKind);
+      for (let i = 0; i < reefDecorCount; i++) {
+        const ang = (i / reefDecorCount) * Math.PI * 2 + decorHash(i, 41, isl.seed) * 0.5;
+        const rr = isl.radius + 1.6 + decorHash(i, 43, isl.seed) * 4.4;
+        const cx = Math.cos(ang) * rr;
+        const cz = Math.sin(ang) * rr;
+        const mat = this.getSpriteMat(`dec_${reefKind}_sub`, reefTex, isArctic ? 0.92 : 0.52);
+        const m = new THREE.Mesh(this.decorSpriteGeo, mat);
+        const sc = isArctic ? 0.85 + decorHash(i, 47, isl.seed) * 0.55 : 0.65 + decorHash(i, 47, isl.seed) * 0.35;
+        m.position.set(cx, isArctic ? -0.05 : -0.18, cz);
+        m.scale.set(decorHash(i, 53, isl.seed) > 0.5 ? sc : -sc, sc * (isArctic ? 0.72 : 1.0), sc);
+        root.add(m);
+        decor.push({
+          mesh: m,
+          shadow: null,
+          kind: reefKind,
+          flat: false,
+          submerged: !isArctic,
+          swayAmp: isArctic ? 0.015 : 0.04,
+          phase: i * 2.1,
+          baseScaleX: m.scale.x,
+          baseScaleY: m.scale.y,
+        });
+      }
     }
 
     this.group.add(root);
@@ -631,9 +1009,17 @@ export class WorldRenderExtension {
       topCap,
       terraceCliff,
       terraceTop,
+      summitCliff,
+      summitTop,
       landmark,
+      landmarkShadow,
       tradingPost,
+      tradingPostShadow,
+      dockPier,
+      decor,
       landmarkKind,
+      variant,
+      baseRadius: isl.radius,
     };
     this.islandMeshes.set(isl.id, entry);
     return entry;
@@ -844,22 +1230,30 @@ export class WorldRenderExtension {
       entry.cliff.scale.set(landR, 1, landR);
       entry.topCap.scale.set(landR * 1.08, 1, landR * 1.08);
 
-      // Raised 2.5D hill terrace on large/evergreen/arctic/story islands
+      // Raised 2.5D hill terrace & Tier-3 summit crag on large/evergreen/arctic/story islands
       if (entry.terraceCliff && entry.terraceTop) {
         entry.terraceCliff.scale.set(landR, 1, landR);
         entry.terraceTop.scale.set(landR * 0.56, 1, landR * 0.56);
       }
+      if (entry.summitCliff && entry.summitTop) {
+        entry.summitCliff.scale.set(landR, 1, landR);
+        entry.summitTop.scale.set(landR * 0.24, 1, landR * 0.24);
+      }
 
-      // Recognizable 2.5D landmark billboard (story monument / cairn / totem / glacier / snapped mast)
+      // Recognizable 2.5D landmark billboard seated on summit crag (or lower ground on small islands)
       if (entry.landmark && entry.landmarkKind) {
         const lmTex = getIslandLandmarkTexture(entry.landmarkKind, animFrame);
         entry.landmark.material = this.getSpriteMat(`lm_${entry.landmarkKind}_${animFrame}`, lmTex);
-        const lmY = entry.terraceTop ? 0.82 : 0.46;
-        const lmScale = isl.storyId ? 1.38 : isl.biome === 'ocean' ? 0.92 : 1.02;
+        const lmY = entry.summitTop ? 1.18 : entry.terraceTop ? 0.80 : 0.45;
+        const lmScale = isl.storyId ? 1.45 : isl.biome === 'ocean' ? 0.96 : 1.12;
         const lmOffsetZ = isl.storyId ? -isl.radius * 0.24 : -isl.radius * 0.12;
-        entry.landmark.position.set(0, lmY, lmOffsetZ);
+        entry.landmark.position.set(0, lmY - 0.03, lmOffsetZ);
         entry.landmark.scale.setScalar(lmScale);
         if (this.camera) entry.landmark.quaternion.copy(this.camera.quaternion);
+        if (entry.landmarkShadow) {
+          entry.landmarkShadow.position.set(0, lmY + 0.018, lmOffsetZ);
+          entry.landmarkShadow.scale.set(lmScale * 2.2, 1, lmScale * 1.45);
+        }
       }
 
       // Dedicated Trading Post kiosk sprite at authoritative getTradingPostOffset(isl)!
@@ -867,16 +1261,48 @@ export class WorldRenderExtension {
         const tpOff = getTradingPostOffset(isl);
         const tpTex = getIslandLandmarkTexture('tradingPost', animFrame);
         entry.tradingPost.material = this.getSpriteMat(`lm_tradingPost_${animFrame}`, tpTex);
-        entry.tradingPost.position.set(tpOff.localX, 0.46, tpOff.localZ);
+        const tpOnTerrace =
+          entry.terraceTop !== null &&
+          Math.hypot(tpOff.localX, tpOff.localZ + 0.08) < landR * 0.48;
+        const tpY = tpOnTerrace ? 0.80 : 0.45;
+        entry.tradingPost.position.set(tpOff.localX, tpY - 0.03, tpOff.localZ);
         if (this.camera) entry.tradingPost.quaternion.copy(this.camera.quaternion);
+        if (entry.tradingPostShadow) {
+          entry.tradingPostShadow.position.set(tpOff.localX, tpY + 0.018, tpOff.localZ);
+          entry.tradingPostShadow.scale.set(1.9, 1, 1.3);
+        }
       }
+
+      // Ambient micro-scenery billboards, gentle breeze sway & diving coral visibility
+      for (let di = 0; di < entry.decor.length; di++) {
+        const d = entry.decor[di];
+        if (!d.flat) {
+          if (this.camera) d.mesh.quaternion.copy(this.camera.quaternion);
+          else d.mesh.rotation.set(-0.55, 0, 0);
+          if (d.swayAmp > 0) {
+            d.mesh.rotateZ(Math.sin(smoothTime * 2.2 + d.phase) * d.swayAmp);
+          }
+          if (d.submerged) {
+            const subOp = diving ? 0.96 : 0.42;
+            const dTex = getIslandDecorTexture(d.kind);
+            d.mesh.material = this.getSpriteMat(`dec_${d.kind}_sub`, dTex, subOp);
+            d.mesh.position.y = diving ? -0.02 - sinkY : -0.18;
+          }
+        }
+      }
+
+      const holdingDetector =
+        Boolean(me && me.inventory[me.selectedHotbar]?.itemId === 'metalDetector');
 
       for (const n of isl.nodes) {
         if (n.harvested) continue;
-        if (n.submerged && !diving && Math.hypot(lx + n.localX, lz + n.localZ) > 22) continue;
+        if (n.submerged && !diving && Math.hypot(lx + n.localX, lz + n.localZ) > 24) continue;
         seenNodes.add(n.id);
         const nf: 0 | 1 =
           n.kind === 'seaweed' ||
+          n.kind === 'coral' ||
+          n.kind === 'campfire' ||
+          n.kind === 'caveEntrance' ||
           n.kind === 'beeSwarm' ||
           n.kind === 'treasure' ||
           n.kind === 'giantClam' ||
@@ -892,20 +1318,65 @@ export class WorldRenderExtension {
         const mat = this.getSpriteMat(`node_${n.kind}_${nf}`, tex, op);
         let nm = this.nodeMeshes.get(n.id);
         if (!nm) {
-          nm = new THREE.Mesh(this.spriteGeo, mat);
+          nm = new THREE.Mesh(this.nodeSpriteGeo, mat);
           this.group.add(nm);
           this.nodeMeshes.set(n.id, nm);
         } else {
           nm.material = mat;
         }
+        const spec = getWorldNodeVisualSpec(n.kind);
         const onTerrace =
           !n.submerged &&
           entry.terraceTop !== null &&
-          Math.hypot(n.localX, n.localZ + 0.08) < landR * 0.44;
-        const nodeY = n.submerged ? 0.25 : (onTerrace ? 1.48 : 1.18) + sinkY;
-        nm.position.set(lx + n.localX, nodeY, lz + n.localZ);
+          Math.hypot(n.localX, n.localZ + 0.08) < landR * 0.48;
+        const surfaceY = n.submerged ? -0.35 : (onTerrace ? 0.80 : 0.45) + sinkY;
+        const hoverBob =
+          spec.hoverY > 0 ? spec.hoverY + Math.sin(smoothTime * 5.2 + n.id) * 0.08 : 0;
+        nm.position.set(lx + n.localX, surfaceY + hoverBob - 0.03, lz + n.localZ);
         if (this.camera) nm.quaternion.copy(this.camera.quaternion);
         else nm.rotation.set(-0.55, 0, 0);
+
+        // Subtle wind sway on trees, foliage & seabed kelp; detector pulse on buried treasure!
+        if (spec.swayAmp > 0) {
+          nm.rotateZ(Math.sin(smoothTime * 1.9 + n.id * 1.37) * spec.swayAmp);
+        }
+        const mirror = (n.id % 2 === 0 ? 1 : -1) * (n.kind === 'storyConsole' || n.kind === 'crate' ? 1 : 1);
+        const flipX =
+          n.kind === 'palm' || n.kind === 'mango' || n.kind === 'pine' || n.kind === 'bananaTree' || n.kind === 'driftwoodPile'
+            ? n.id % 2 === 0
+              ? 1
+              : -1
+            : mirror;
+        const detectorBoost =
+          n.kind === 'treasure' && holdingDetector
+            ? 1.15 + Math.sin(smoothTime * 7.5 + n.id) * 0.12
+            : n.kind === 'campfire'
+              ? 1.0 + Math.sin(smoothTime * 9.0 + n.id) * 0.03
+              : 1.0;
+        nm.scale.set(spec.sx * flipX * detectorBoost, spec.sy * detectorBoost, 1);
+
+        // Grounded contact shadow under every above-ground island node (grounds trees/crates/caves in 2.5D!)
+        if (!n.submerged && this.sprites) {
+          let nsh = this.nodeShadows.get(n.id);
+          if (!nsh) {
+            nsh = new THREE.Mesh(
+              this.animalShadowGeo,
+              this.getSpriteMat('island_shadow_045', this.sprites.effects.shadow, 0.45)
+            );
+            nsh.renderOrder = 5;
+            this.group.add(nsh);
+            this.nodeShadows.set(n.id, nsh);
+          }
+          nsh.position.set(lx + n.localX, surfaceY + 0.018, lz + n.localZ);
+          nsh.scale.set(spec.shadowScale, 1, spec.shadowScale * 0.78);
+          nsh.visible = true;
+        } else {
+          const oldSh = this.nodeShadows.get(n.id);
+          if (oldSh) {
+            this.group.remove(oldSh);
+            this.nodeShadows.delete(n.id);
+          }
+        }
       }
     }
 
@@ -919,6 +1390,11 @@ export class WorldRenderExtension {
       if (!seenNodes.has(id)) {
         this.group.remove(nm);
         this.nodeMeshes.delete(id);
+        const sh = this.nodeShadows.get(id);
+        if (sh) {
+          this.group.remove(sh);
+          this.nodeShadows.delete(id);
+        }
       }
     }
 
@@ -1701,10 +2177,20 @@ export class WorldRenderExtension {
   dispose(): void {
     this.scene.remove(this.group);
     this.islandCliffGeo.dispose();
+    for (const g of this.coastCliffGeos.values()) g.dispose();
+    for (const g of this.terraceCliffGeos.values()) g.dispose();
+    for (const g of this.summitCliffGeos.values()) g.dispose();
+    this.coastCliffGeos.clear();
+    this.terraceCliffGeos.clear();
+    this.summitCliffGeos.clear();
     this.islandPlaneGeo.dispose();
     this.islandTerraceCliffGeo.dispose();
+    this.dockPierGeo.dispose();
+    this.decorSpriteGeo.dispose();
+    this.nodeSpriteGeo.dispose();
     this.landmarkGeo.dispose();
     this.tradingPostGeo.dispose();
+    this.nodeShadows.clear();
     this.spriteGeo.dispose();
     this.equipGeo.dispose();
     this.armorTrimGeo.dispose();
