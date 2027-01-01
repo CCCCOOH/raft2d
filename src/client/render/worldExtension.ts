@@ -74,6 +74,11 @@ export interface PlayerRenderTransform {
   facingX: number;
   floor: FloorLevel;
   inWater: boolean;
+  diving: boolean;
+  moving: boolean;
+  swayZ: number;
+  scaleX: number;
+  scaleY: number;
 }
 
 const EQUIP_LAYER_ORDER: ReadonlyArray<EquipSlot> = ['back', 'accessory', 'legs', 'body', 'feet', 'head'];
@@ -1934,8 +1939,13 @@ export class WorldRenderExtension {
       const pFacing = pt ? pt.facingX : p.facingX;
       const pFloor = pt ? pt.floor : p.floor;
       const pInWater = pt ? pt.inWater : p.inWater;
+      const pDiving = pt ? pt.diving : p.diving;
+      const pMoving = pt ? pt.moving : false;
+      const pSwayZ = pt ? pt.swayZ : 0;
+      const pScaleX = pt ? pt.scaleX : 1;
+      const pScaleY = pt ? pt.scaleY : 1;
       const pwy = sampleWaveHeight(px, pz, smoothTime);
-      const baseY = pt ? pt.y : pwy + (pFloor === 1 ? 2.38 : pInWater ? -0.26 : 0.13);
+      const baseY = pt ? pt.y : pwy + (pFloor === 1 ? 2.38 : pInWater ? -0.5 : 0.13);
 
       // Fishing bobber & line
       if (p.fishing.active) {
@@ -1975,11 +1985,25 @@ export class WorldRenderExtension {
         });
         this.playerEquipMeshes.set(p.id, eqMeshes);
       }
+      const isSurfSwim = pInWater && !pDiving;
+      const isDiveSwim = pInWater && pDiving;
+      const faceDir = pFacing >= 0 ? 1 : -1;
+      const yawC = Math.cos(this.cameraYaw);
+      const yawS = Math.sin(this.cameraYaw);
       for (let i = 0; i < EQUIP_LAYER_ORDER.length; i++) {
         const slotName = EQUIP_LAYER_ORDER[i];
         const eq = p.equipment[slotName];
         const m = eqMeshes[i];
         if (!eq || p.downed) {
+          m.visible = false;
+          continue;
+        }
+        // Hide submerged lower-body overlays while surface swimming, and upright torso/legs while diving angled
+        if (isSurfSwim && (slotName === 'feet' || slotName === 'legs')) {
+          m.visible = false;
+          continue;
+        }
+        if (isDiveSwim && (slotName === 'feet' || slotName === 'legs' || slotName === 'body')) {
           m.visible = false;
           continue;
         }
@@ -1991,14 +2015,26 @@ export class WorldRenderExtension {
         m.visible = true;
         m.material = this.getSpriteMat(`eq_${eq.itemId}`, tex);
         const zLayer = slotName === 'back' || slotName === 'accessory' ? -0.06 : 0.06 + i * 0.01;
-        const yawC = Math.cos(this.cameraYaw);
-        const yawS = Math.sin(this.cameraYaw);
-        // Layer offset always points toward the orbit camera so back/front gear stays correctly stacked.
-        m.position.set(px + yawS * zLayer, baseY, pz + yawC * zLayer);
-        // Match the player's upright vertical billboard (yawed to the orbit camera) so equipment
-        // stays aligned and never depth-clips through adjacent walls.
+        // Pose-matched local offsets aligned to the swim/dive sprite canvas head & chest anchor
+        let offRight = 0;
+        let offUp = 0;
+        if (isSurfSwim) {
+          offRight = pMoving ? faceDir * 0.075 : 0;
+          offUp = pMoving ? -0.04 : -0.08;
+        } else if (isDiveSwim) {
+          offRight = faceDir * (pMoving ? 0.155 : 0.075);
+          offUp = pMoving ? 0.075 : 0.0;
+        }
+        // Layer offset always points toward the orbit camera; horizontal pose offset aligns to camera right axis.
+        m.position.set(
+          px + yawS * zLayer + yawC * offRight,
+          baseY + offUp * playerUprightScaleY,
+          pz + yawC * zLayer - yawS * offRight
+        );
+        // Match the player's upright vertical billboard + swayZ so equipment stays glued during strokes & steps.
         m.quaternion.setFromAxisAngle(WORLD_UP, this.cameraYaw);
-        m.scale.set(pFacing >= 0 ? 1 : -1, playerUprightScaleY, 1);
+        m.rotateZ(pSwayZ);
+        m.scale.set(faceDir * pScaleX, playerUprightScaleY * pScaleY, 1);
       }
     }
     for (const [id, fb] of this.bobberMeshes.entries()) {

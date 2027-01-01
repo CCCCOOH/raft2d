@@ -17,6 +17,7 @@ import type {
   IslandEntity,
   NavigationState,
   PlayerEquipment,
+  StationKind,
   SurfaceZone,
   TileState,
   WorldNode,
@@ -516,8 +517,21 @@ export function isBlockingStationTile(tile: TileState | undefined): boolean {
  */
 export const WALL_BLOCK_MARGIN = 0.58;
 
-/** Circle solid radius for non-walkable stations (prevents player sprite clipping through buildings). */
-export const STATION_SOLID_RADIUS = 0.82;
+/** Default circle solid radius for non-walkable stations without an explicit colliderRadius. */
+export const STATION_SOLID_RADIUS = 0;
+
+/**
+ * Authoritative SSOT solid collision radius for a station center collider (meters).
+ * Returns 0 for walkable stations and edge walls (walls use WALL_BLOCK_MARGIN capsule checks).
+ */
+export function getStationColliderRadius(kind: StationKind): number {
+  const meta = STATION_META[kind];
+  if (!meta || meta.walkable || meta.isWall) return 0;
+  if (typeof meta.colliderRadius === 'number') {
+    return Math.max(0, meta.colliderRadius);
+  }
+  return STATION_SOLID_RADIUS;
+}
 
 /** Maximum penetration depth (0 = clean) of the player body circle into nearby blocking wall edges. */
 function wallPenetrationDepth(
@@ -564,9 +578,10 @@ export function isPositionBlockedByWallShared(
 }
 
 /**
- * Resolve solid non-walkable station colliders (chests, grills, smelters, tanks, turbines...)
- * as world-space circles centered on their host tile, so players slide smoothly around them and
- * never render through building models. Walkable station metadata (net/pipe/stairs/door) is exempt.
+ * Resolve solid non-walkable station colliders (chests, smelters, tanks, turbines...)
+ * as world-space circles centered on their host tile using per-station SSOT radii from
+ * STATION_META, so players slide smoothly around bulky structures while walking freely
+ * over/through simple facilities (grill, purifier, fireplace, sail, plots, lantern, etc.).
  */
 function resolveSolidStationCollisions(
   x: number,
@@ -580,14 +595,14 @@ function resolveSolidStationCollisions(
   };
   let currentWallPen = wallPenAt(x, z);
   const { gx: cgx, gz: cgz } = worldToTile(x, z);
-  const minSep = STATION_SOLID_RADIUS + PLAYER_RADIUS;
   for (let gx = cgx - 1; gx <= cgx + 1; gx++) {
     for (let gz = cgz - 1; gz <= cgz + 1; gz++) {
       const t = getTile(gx, gz, floor);
       if (!t || !t.station) continue;
       if (isBlockingStationTile(t)) continue;
-      const meta = STATION_META[t.station];
-      if (!meta || meta.walkable) continue;
+      const stationRadius = getStationColliderRadius(t.station);
+      if (stationRadius <= 0) continue;
+      const minSep = stationRadius + PLAYER_RADIUS;
       const c = tileToWorld(gx, gz);
       let dx = x - c.x;
       let dz = z - c.z;

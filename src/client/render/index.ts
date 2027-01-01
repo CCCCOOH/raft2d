@@ -3,6 +3,7 @@ import type { BuildMode, GameSnapshot, PlayerState } from '../../shared/types';
 import type { PredictedLocalState } from '../prediction';
 import { AtmosphereOverlay } from './atmosphere';
 import { LightingSystem } from './lighting';
+import { StatusEffectsOverlay } from './statusEffectsOverlay';
 import { GameRenderer as CoreRenderer, type HoverInfo, type PerfStats } from './core';
 import { WorldRenderExtension } from './worldExtension';
 
@@ -18,6 +19,7 @@ export class GameRenderer extends CoreRenderer {
   private worldExt: WorldRenderExtension;
   private atmosphere: AtmosphereOverlay;
   private lighting: LightingSystem;
+  private statusOverlay: StatusEffectsOverlay;
 
   constructor(
     sceneCanvas: HTMLCanvasElement,
@@ -37,12 +39,14 @@ export class GameRenderer extends CoreRenderer {
     );
     this.atmosphere = new AtmosphereOverlay();
     this.lighting = new LightingSystem();
+    this.statusOverlay = new StatusEffectsOverlay();
   }
 
   override setLowSpecMode(enabled: boolean): void {
     super.setLowSpecMode(enabled);
     this.atmosphere.setLowSpec(enabled);
     this.lighting.setLowSpec(enabled);
+    this.statusOverlay.setLowSpec(enabled);
   }
 
   protected override onBeforeWebGLRender(
@@ -101,12 +105,14 @@ export class GameRenderer extends CoreRenderer {
       (x, y, z) => this.worldToScreen(x, y, z),
       visible
     );
+    this.statusOverlay.render(snap, me, dt);
   }
 
   override dispose(): void {
     this.worldExt.dispose();
     this.atmosphere.dispose();
     this.lighting.dispose();
+    this.statusOverlay.dispose();
     super.dispose();
   }
 }

@@ -2,8 +2,13 @@ import {
   DT_FIXED,
   HOOK_STATS,
   SPEAR_STATS,
+  advanceHookCharge,
+  getHookArcHeight,
+  getHookFlightDuration,
+  getHookThrowDistance,
   localToOceanWorld,
   oceanWorldToLocal,
+  sampleHookFlightHeight,
   tileKey,
   tileToWorld,
 } from '../shared/constants.js';
@@ -192,12 +197,20 @@ export class LocalPlayerPredictor {
   private localHookTargetX = 0;
   private localHookTargetZ = 0;
   private localHookX = 0;
-  private localHookY = 0.9;
+  private localHookY = 0.72;
   private localHookZ = 0;
   private localHookFlightT = 0;
   private localHookFlightDur = 0.35;
+  private localHookFlightDist = 2.4;
+  private localHookServerSeenCast = false;
   private localHookExpireAt = 0;
+  private localHookReleaseAt = 0;
   private localHookId: HookId = 'hookPlastic';
+  // Per-cast generation tracking so stale snapshots from the previous cast never hijack/stutter the next cast
+  private lastServerHookCastId = 0;
+  private lastServerHookPhase: HookPhase = 'idle';
+  private localHookIgnoredCastId = -1;
+  private localHookMatchedCastId: number | null = null;
 
   // Cached tile lookup map rebuilt only when snapshot tiles reference changes
   private cachedTilesRef: TileState[] | null = null;
@@ -240,6 +253,13 @@ export class LocalPlayerPredictor {
     this.localSpearCooldown = 0;
     this.localHookActive = false;
     this.localHookPhase = 'idle';
+    this.localHookCharge = 0;
+    this.localHookServerSeenCast = false;
+    this.localHookReleaseAt = 0;
+    this.lastServerHookCastId = 0;
+    this.lastServerHookPhase = 'idle';
+    this.localHookIgnoredCastId = -1;
+    this.localHookMatchedCastId = null;
     this.pendingDrops.clear();
     this.sailOverrides.clear();
   }
@@ -596,42 +616,109 @@ export class LocalPlayerPredictor {
     return true;
   }
 
+  /** Whether the local predicted hook is currently reeling back. */
+  isLocalHookReeling(): boolean {
+    return this.localHookActive && this.localHookPhase === 'reeling';
+  }
+
+  private getHeldHookIdFromServer(serverMe: PlayerState): HookId | null {
+    const item = serverMe.inventory[serverMe.selectedHotbar];
+    if (
+      item &&
+      (item.itemId === 'hookPlastic' ||
+        item.itemId === 'hookScrap' ||
+        item.itemId === 'hookTitanium')
+    ) {
+      return item.itemId;
+    }
+    return null;
+  }
+
+  private adoptServerHook(serverHook: HookState, nowMs: number, heldHookId: HookId | null): void {
+    const serverCastId = serverHook.castId ?? 0;
+    if (heldHookId) this.localHookId = heldHookId;
+    this.localHookActive = true;
+    this.localHookPhase = serverHook.phase;
+    this.localHookCharge = serverHook.charge;
+    this.localHookX = serverHook.x;
+    this.localHookY = serverHook.y;
+    this.localHookZ = serverHook.z;
+    this.localHookStartX = serverHook.startX;
+    this.localHookStartZ = serverHook.startZ;
+    this.localHookTargetX = serverHook.targetX;
+    this.localHookTargetZ = serverHook.targetZ;
+    this.localHookFlightT = serverHook.flightT;
+    this.localHookFlightDur = Math.max(0.18, serverHook.flightDuration);
+    this.localHookFlightDist = Math.hypot(
+      serverHook.targetX - serverHook.startX,
+      serverHook.targetZ - serverHook.startZ
+    );
+    this.localHookMatchedCastId = serverCastId;
+    this.localHookServerSeenCast = serverHook.phase === 'flying' || serverHook.phase === 'reeling';
+    this.localHookExpireAt = nowMs + (serverHook.phase === 'charging' ? 3000 : 2600);
+  }
+
   /** Trigger immediate local hook charge on pointerdown (frame 0). */
-  startLocalHookCharge(hookId: HookId, aimAngle: number): void {
+  startLocalHookCharge(hookId: HookId, aimAngle: number, nowMs = performance.now()): void {
     if (this.predDiving) return;
+    if (this.localHookActive && (this.localHookPhase === 'flying' || this.localHookPhase === 'reeling')) {
+      return;
+    }
+    // Guard against in-flight snapshots from the previous cast hijacking this new cast
+    if (this.lastServerHookPhase !== 'idle') {
+      this.localHookIgnoredCastId = Math.max(this.localHookIgnoredCastId, this.lastServerHookCastId);
+    }
     this.localHookId = hookId;
     this.localHookActive = true;
     this.localHookPhase = 'charging';
     this.localHookCharge = 0.08;
-    this.localHookX = this.predX;
-    this.localHookY = 0.9;
-    this.localHookZ = this.predZ;
+    this.localHookServerSeenCast = false;
+    this.localHookMatchedCastId = null;
+    this.localHookX = this.predX + this.errX;
+    this.localHookY = 0.72;
+    this.localHookZ = this.predZ + this.errZ;
     this.predAimAngle = aimAngle;
-    this.localHookExpireAt = performance.now() + 1800;
+    this.localHookExpireAt = nowMs + 3000;
   }
 
   /** Trigger immediate local hook release/flight on pointerup (frame 0). */
-  releaseLocalHook(aimX: number, aimZ: number): boolean {
+  releaseLocalHook(aimX: number, aimZ: number, nowMs = performance.now()): boolean {
     if (!this.localHookActive || this.localHookPhase !== 'charging') return false;
-    const stat = HOOK_STATS[this.localHookId];
-    const dist = stat.minDist + (stat.maxDist - stat.minDist) * Math.max(0.15, this.localHookCharge);
-    const ang = Math.atan2(aimZ - this.predZ, aimX - this.predX);
-    this.localHookStartX = this.predX;
-    this.localHookStartZ = this.predZ;
-    this.localHookTargetX = this.predX + Math.cos(ang) * dist;
-    this.localHookTargetZ = this.predZ + Math.sin(ang) * dist;
+    const ox = this.predX + this.errX;
+    const oz = this.predZ + this.errZ;
+    const dist = getHookThrowDistance(this.localHookId, this.localHookCharge);
+    const ang = Math.atan2(aimZ - oz, aimX - ox);
+    this.localHookStartX = ox;
+    this.localHookStartZ = oz;
+    this.localHookTargetX = ox + Math.cos(ang) * dist;
+    this.localHookTargetZ = oz + Math.sin(ang) * dist;
+    this.localHookFlightDist = dist;
     this.localHookFlightT = 0;
-    this.localHookFlightDur = Math.max(0.24, Math.min(0.68, dist / stat.flySpeed));
+    this.localHookFlightDur = getHookFlightDuration(this.localHookId, dist);
+    this.localHookX = ox;
+    this.localHookZ = oz;
+    this.localHookY = 0.72;
+    this.localHookServerSeenCast = false;
+    this.localHookReleaseAt = nowMs;
     this.localHookPhase = 'flying';
-    this.localHookExpireAt = performance.now() + Math.round(this.localHookFlightDur * 1000) + 320;
+    this.localHookExpireAt = nowMs + Math.round(this.localHookFlightDur * 1000) + 1200;
     return true;
   }
 
   /** Cancel local hook prediction (right-click or switching item/build mode). */
   cancelLocalHook(): void {
+    if (this.lastServerHookPhase !== 'idle' || this.localHookMatchedCastId !== null) {
+      this.localHookIgnoredCastId = Math.max(
+        this.localHookIgnoredCastId,
+        this.lastServerHookCastId,
+        this.localHookMatchedCastId ?? -1
+      );
+    }
     this.localHookActive = false;
     this.localHookPhase = 'idle';
     this.localHookCharge = 0;
+    this.localHookServerSeenCast = false;
+    this.localHookMatchedCastId = null;
   }
 
   /**
@@ -960,19 +1047,6 @@ export class LocalPlayerPredictor {
           this.predOnIsland = rIsland;
         }
       }
-
-      // Sync local hook predictor once server hook catches up
-      if (this.localHookActive) {
-        if (
-          (this.localHookPhase === 'charging' && serverMe.hook.phase === 'charging') ||
-          (this.localHookPhase === 'flying' &&
-            (serverMe.hook.phase === 'flying' || serverMe.hook.phase === 'reeling'))
-        ) {
-          if (serverMe.hook.phase === 'reeling') {
-            this.localHookActive = false;
-          }
-        }
-      }
     }
 
     this.reconcilePendingDrops(serverMe, nowMs);
@@ -1093,43 +1167,178 @@ export class LocalPlayerPredictor {
     if (this.localSpearSwing > 0) this.localSpearSwing = Math.max(0, this.localSpearSwing - dt);
     if (this.localSpearCooldown > 0) this.localSpearCooldown = Math.max(0, this.localSpearCooldown - dt);
 
-    let effectiveHook: HookState = serverMe.hook;
+    const serverHook = serverMe.hook;
+    const serverCastId = serverHook.castId ?? 0;
+    this.lastServerHookCastId = serverCastId;
+    this.lastServerHookPhase = serverHook.phase;
+    const heldHookId = this.getHeldHookIdFromServer(serverMe);
+    const canHoldCast =
+      Boolean(heldHookId) &&
+      !serverMe.downed &&
+      serverMe.buildMode === 'none' &&
+      !this.predDiving &&
+      !serverMe.diving &&
+      !serverMe.openChestKey;
+
+    const isFreshServerCast = serverCastId > this.localHookIgnoredCastId;
+    let serverMatchesCurrentCast =
+      this.localHookMatchedCastId !== null
+        ? serverCastId === this.localHookMatchedCastId
+        : isFreshServerCast;
+    const serverHasNewerCast =
+      this.localHookMatchedCastId !== null && serverCastId > this.localHookMatchedCastId;
+
+    // Seamless adoption: never let an active local hook fall back to raw 20Hz server stepping
+    let adoptedThisFrame = false;
+    if (!this.localHookActive && serverHook.phase !== 'idle' && isFreshServerCast) {
+      if (
+        !serverMe.downed &&
+        serverMe.buildMode === 'none' &&
+        (serverHook.phase !== 'charging' || (canHoldCast && input.hookHeld))
+      ) {
+        this.adoptServerHook(serverHook, nowMs, heldHookId);
+        serverMatchesCurrentCast = true;
+        adoptedThisFrame = true;
+      }
+    }
+
+    let effectiveHook: HookState = serverHook;
+    if (!this.localHookActive && serverHook.phase !== 'idle' && !isFreshServerCast) {
+      // Hide stale snapshot from a previous cancelled/finished cast until server catches up
+      effectiveHook = {
+        ...serverHook,
+        phase: 'idle',
+        charge: 0,
+        x: visX,
+        y: 0.72,
+        z: visZ,
+      };
+    }
+
     if (this.localHookActive) {
-      if (nowMs > this.localHookExpireAt || serverMe.downed || serverMe.buildMode !== 'none') {
-        this.localHookActive = false;
-      } else if (this.localHookPhase === 'charging') {
-        if (!input.hookHeld && serverMe.hook.phase === 'idle') {
-          this.releaseLocalHook(input.aimX, input.aimZ);
-        } else if (serverMe.hook.phase === 'flying' || serverMe.hook.phase === 'reeling') {
-          this.localHookActive = false;
-        } else {
-          const stat = HOOK_STATS[this.localHookId];
-          this.localHookCharge = Math.min(
-            1,
-            this.localHookCharge + (dt * stat.chargeRate) / (stat.maxDist - stat.minDist)
+      const chargingHeld = this.localHookPhase === 'charging' && input.hookHeld;
+      if (
+        serverMe.downed ||
+        serverMe.buildMode !== 'none' ||
+        (!chargingHeld && nowMs > this.localHookExpireAt)
+      ) {
+        if (this.localHookMatchedCastId !== null) {
+          this.localHookIgnoredCastId = Math.max(
+            this.localHookIgnoredCastId,
+            this.localHookMatchedCastId
           );
+        }
+        this.localHookActive = false;
+        this.localHookPhase = 'idle';
+        this.localHookServerSeenCast = false;
+        this.localHookMatchedCastId = null;
+        if (serverHook.phase !== 'idle' && !isFreshServerCast) {
+          effectiveHook = { ...serverHook, phase: 'idle', charge: 0, x: visX, y: 0.72, z: visZ };
+        }
+      } else if (serverHasNewerCast && serverHook.phase !== 'idle') {
+        // Server already transitioned into a newer cast (e.g., auto-chained after fast reel)
+        this.localHookIgnoredCastId = Math.max(
+          this.localHookIgnoredCastId,
+          this.localHookMatchedCastId ?? -1
+        );
+        if (serverHook.phase !== 'charging' || (canHoldCast && input.hookHeld)) {
+          this.adoptServerHook(serverHook, nowMs, heldHookId);
+          serverMatchesCurrentCast = true;
+          if (serverHook.phase === 'charging') {
+            this.localHookCharge = advanceHookCharge(this.localHookId, this.localHookCharge, dt);
+            this.localHookX = visX;
+            this.localHookY = 0.72;
+            this.localHookZ = visZ;
+            effectiveHook = {
+              ...serverHook,
+              phase: 'charging',
+              charge: this.localHookCharge,
+              x: this.localHookX,
+              y: this.localHookY,
+              z: this.localHookZ,
+            };
+          } else {
+            effectiveHook = {
+              ...serverHook,
+              phase: this.localHookPhase,
+              x: this.localHookX,
+              y: this.localHookY,
+              z: this.localHookZ,
+            };
+          }
+        } else {
+          this.localHookActive = false;
+          this.localHookPhase = 'idle';
+          this.localHookServerSeenCast = false;
+          this.localHookMatchedCastId = null;
+        }
+      } else if (this.localHookPhase === 'charging') {
+        if (!canHoldCast) {
+          if (serverHook.phase !== 'idle') {
+            this.localHookIgnoredCastId = Math.max(this.localHookIgnoredCastId, serverCastId);
+          }
+          this.localHookActive = false;
+          this.localHookPhase = 'idle';
+          this.localHookServerSeenCast = false;
+          this.localHookMatchedCastId = null;
+          effectiveHook = { ...serverHook, phase: 'idle', charge: 0, x: visX, y: 0.72, z: visZ };
+        } else if (!input.hookHeld && (!serverMatchesCurrentCast || serverHook.phase === 'idle')) {
+          // Released locally (even if a stale previous-cast snapshot is still in flight!)
+          this.releaseLocalHook(input.aimX, input.aimZ, nowMs);
+        } else if (
+          serverMatchesCurrentCast &&
+          (serverHook.phase === 'flying' || serverHook.phase === 'reeling')
+        ) {
+          // Authoritative server already launched/reeled this exact cast
+          this.adoptServerHook(serverHook, nowMs, heldHookId);
+        } else {
+          if (serverMatchesCurrentCast && serverHook.phase === 'charging') {
+            this.localHookMatchedCastId = serverCastId;
+          }
+          // Keep charging smoothly at 60fps with zero snap back to 20Hz
+          this.localHookExpireAt = nowMs + 3000;
+          if (!adoptedThisFrame || serverHook.phase === 'charging') {
+            this.localHookCharge = advanceHookCharge(this.localHookId, this.localHookCharge, dt);
+          }
           this.localHookX = visX;
+          this.localHookY = 0.72;
           this.localHookZ = visZ;
           effectiveHook = {
-            ...serverMe.hook,
+            ...serverHook,
             phase: 'charging',
-            charge: Math.max(this.localHookCharge, serverMe.hook.charge),
+            charge: this.localHookCharge,
             x: this.localHookX,
-            y: 0.9,
+            y: this.localHookY,
             z: this.localHookZ,
           };
         }
       } else if (this.localHookPhase === 'flying') {
-        if (serverMe.hook.phase === 'reeling') {
-          this.localHookActive = false;
+        if (serverMatchesCurrentCast && serverHook.phase === 'reeling') {
+          // Transition seamlessly into predicted reeling from current position (zero pop!)
+          this.localHookMatchedCastId = serverCastId;
+          this.localHookServerSeenCast = true;
+          this.localHookPhase = 'reeling';
+          this.localHookExpireAt = nowMs + 2600;
         } else {
+          if (
+            serverMatchesCurrentCast &&
+            (serverHook.phase === 'charging' || serverHook.phase === 'flying')
+          ) {
+            this.localHookMatchedCastId = serverCastId;
+            if (serverHook.phase === 'flying') this.localHookServerSeenCast = true;
+          }
           this.localHookFlightT += dt / this.localHookFlightDur;
           const u = Math.min(1, this.localHookFlightT);
           this.localHookX = this.localHookStartX + (this.localHookTargetX - this.localHookStartX) * u;
           this.localHookZ = this.localHookStartZ + (this.localHookTargetZ - this.localHookStartZ) * u;
-          this.localHookY = 0.9 + Math.sin(u * Math.PI) * 2.8;
+          this.localHookY = sampleHookFlightHeight(
+            u,
+            getHookArcHeight(this.localHookFlightDist),
+            0.72,
+            0.1
+          );
           effectiveHook = {
-            ...serverMe.hook,
+            ...serverHook,
             phase: 'flying',
             x: this.localHookX,
             y: this.localHookY,
@@ -1141,9 +1350,95 @@ export class LocalPlayerPredictor {
             flightT: u,
             flightDuration: this.localHookFlightDur,
           };
-          if (u >= 1 && serverMe.hook.phase !== 'idle') {
-            this.localHookActive = false;
+          if (u >= 1) {
+            this.localHookPhase = 'reeling';
+            this.localHookY = 0.1;
+            this.localHookExpireAt = nowMs + 2600;
           }
+        }
+      }
+
+      if (this.localHookActive && this.localHookPhase === 'reeling') {
+        const stat = HOOK_STATS[this.localHookId];
+        const dx = visX - this.localHookX;
+        const dz = visZ - this.localHookZ;
+        const dist = Math.hypot(dx, dz);
+        const reelSpeed = input.hookHeld ? stat.fastReelSpeed : stat.reelSpeed;
+        if (dist > 0.001) {
+          const move = Math.min(dist, reelSpeed * dt);
+          this.localHookX += (dx / dist) * move;
+          this.localHookZ += (dz / dist) * move;
+        }
+        // Smooth exponential reconciliation only toward THIS cast's authoritative reeling hook
+        if (serverMatchesCurrentCast && serverHook.phase === 'reeling') {
+          this.localHookMatchedCastId = serverCastId;
+          this.localHookServerSeenCast = true;
+          this.localHookExpireAt = nowMs + 1200;
+          const ex = serverHook.x - this.localHookX;
+          const ez = serverHook.z - this.localHookZ;
+          const err = Math.hypot(ex, ez);
+          if (err > 4.0) {
+            this.localHookX = serverHook.x;
+            this.localHookZ = serverHook.z;
+          } else if (err > 0.015) {
+            const blend = 1 - Math.exp(-dt * 10);
+            this.localHookX += ex * blend;
+            this.localHookZ += ez * blend;
+          }
+        }
+        this.localHookY += (0.1 - this.localHookY) * (1 - Math.exp(-dt * 16));
+
+        const postDist = Math.hypot(visX - this.localHookX, visZ - this.localHookZ);
+        const serverDoneCurrent =
+          serverMatchesCurrentCast && serverHook.phase === 'idle' && this.localHookServerSeenCast;
+        const localArrivedWithoutServer =
+          !this.localHookServerSeenCast &&
+          postDist <= 1.25 &&
+          nowMs - this.localHookReleaseAt > 200;
+        if (serverDoneCurrent || localArrivedWithoutServer) {
+          if (serverDoneCurrent) {
+            this.localHookIgnoredCastId = Math.max(this.localHookIgnoredCastId, serverCastId);
+          } else if (this.lastServerHookPhase !== 'idle') {
+            this.localHookIgnoredCastId = Math.max(
+              this.localHookIgnoredCastId,
+              this.lastServerHookCastId
+            );
+          }
+          this.localHookActive = false;
+          this.localHookPhase = 'idle';
+          this.localHookServerSeenCast = false;
+          this.localHookMatchedCastId = null;
+
+          // Seamless auto-chain: if player is still holding LMB with a valid hook, start next predicted charge immediately!
+          if (input.hookHeld && canHoldCast && heldHookId) {
+            this.startLocalHookCharge(heldHookId, this.predAimAngle, nowMs);
+            effectiveHook = {
+              ...serverHook,
+              phase: 'charging',
+              charge: this.localHookCharge,
+              x: this.localHookX,
+              y: this.localHookY,
+              z: this.localHookZ,
+            };
+          } else {
+            effectiveHook = {
+              ...serverHook,
+              phase: 'idle',
+              charge: 0,
+              x: visX,
+              y: 0.72,
+              z: visZ,
+            };
+          }
+        } else {
+          effectiveHook = {
+            ...serverHook,
+            phase: 'reeling',
+            x: this.localHookX,
+            y: this.localHookY,
+            z: this.localHookZ,
+            flightT: 1,
+          };
         }
       }
     }

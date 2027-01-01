@@ -338,11 +338,11 @@ export function renderGuideEntries(container: HTMLDivElement, snapshot: GameSnap
       icon: 'spearMetal',
       title: '4. 应对鲨鱼与探索岛屿',
       body: [
-        `鲨鱼会定期锁定木筏边缘地块发起啃咬（前摇 ${SHARK_CONFIG.TELEGRAPH_DURATION.toFixed(1)} 秒并有明显红圈与警示音）；在咬碎前用长矛击中即可打断驱赶！`,
-        '下水后鲨鱼会优先追击游泳玩家，注意观察冲刺前摇并及时爬回木筏或用长矛反制。',
+        `鲨鱼每隔约 ${Math.round((SHARK_CONFIG.BITE_COOLDOWN_MIN + SHARK_CONFIG.BITE_COOLDOWN_MAX) / 2)} 秒锁定未加固边缘地块啃咬（困难约 2 分钟），每次啃咬扣 ${SHARK_CONFIG.BITE_DAMAGE} 耐久并持续咀嚼直至咬碎或被驱离。`,
+        `在鲨鱼扑向或啃咬木筏期间，用矛累计造成 ${SHARK_CONFIG.INTERRUPT_DAMAGE} 伤害即可驱离：木矛 3 下 / 金属长矛 2 下 / 钛矛或砍刀 1 下！下水时精准挥矛也可直接打断扑咬。`,
         '靠近岛屿时可登岛砍树采集作物，或下潜采集沙子、黏土、废金属、金属矿与海草等海底资源。',
       ],
-      meta: `当前鲨鱼参考：血量 ${sharkHp} · 咬船伤害 ${SHARK_CONFIG.BITE_DAMAGE}/次 · 咬人伤害 ${SHARK_CONFIG.PLAYER_BITE_DAMAGE}/次 · 掉落：${sharkLoot}`,
+      meta: `当前鲨鱼参考：血量 ${sharkHp} · 咬船 ${SHARK_CONFIG.BITE_DAMAGE}/口 · 咬人 ${SHARK_CONFIG.PLAYER_BITE_DAMAGE}/口 (困难 1.5×) · 击杀重生 ${SHARK_CONFIG.RESPAWN_MIN}s · 掉落：${sharkLoot}`,
     },
     {
       icon: 'circuit',

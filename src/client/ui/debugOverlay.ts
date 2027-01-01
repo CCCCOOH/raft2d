@@ -1,5 +1,5 @@
-import { TILE_SIZE, oceanWorldToLocal, tileToWorld } from '../../shared/constants';
-import { getIslandCollider } from '../../shared/systems/collision';
+import { SHARK_CONFIG, TILE_SIZE, oceanWorldToLocal, tileToWorld } from '../../shared/constants';
+import { getIslandCollider, getStationColliderRadius } from '../../shared/systems/collision';
 import type { GameSnapshot } from '../../shared/types';
 import type { GameRenderer } from '../render';
 import type { NetTelemetryReport } from '../telemetry';
@@ -18,6 +18,7 @@ export class DebugOverlay {
   private gridOn = false;
   private collisionOn = false;
   private rttOn = false;
+  private sharkOn = false;
   private readonly onResize = () => this.resize();
 
   constructor() {
@@ -57,6 +58,10 @@ export class DebugOverlay {
     this.rttOn = enabled;
   }
 
+  setSharkEnabled(enabled: boolean): void {
+    this.sharkOn = enabled;
+  }
+
   isGridEnabled(): boolean {
     return this.gridOn;
   }
@@ -69,8 +74,12 @@ export class DebugOverlay {
     return this.rttOn;
   }
 
+  isSharkEnabled(): boolean {
+    return this.sharkOn;
+  }
+
   isAnyEnabled(): boolean {
-    return this.gridOn || this.collisionOn || this.rttOn;
+    return this.gridOn || this.collisionOn || this.rttOn || this.sharkOn;
   }
 
   update(
@@ -96,6 +105,7 @@ export class DebugOverlay {
     if (snap) {
       if (this.gridOn) this.drawGrid(snap, renderer, w, h);
       if (this.collisionOn) this.drawCollision(snap, renderer);
+      if (this.sharkOn) this.drawSharkDebug(snap, renderer);
     }
 
     if (this.rttOn) {
@@ -164,6 +174,13 @@ export class DebugOverlay {
       for (let i = 1; i < corners.length; i++) ctx.lineTo(corners[i].sx, corners[i].sy);
       ctx.closePath();
       ctx.stroke();
+
+      if (t.station) {
+        const sr = getStationColliderRadius(t.station);
+        if (sr > 0) {
+          this.strokeCircle(renderer, wc.x, wc.z, sr, 'rgba(255, 198, 92, 0.85)');
+        }
+      }
     }
 
     // 2. Island colliders (core walkable land + visual radius) projected into raft-local coords
@@ -191,6 +208,93 @@ export class DebugOverlay {
     // 4. Player foot colliders
     for (const p of snap.players) {
       this.strokeCircle(renderer, p.x, p.z, 0.45, 'rgba(126, 224, 178, 0.9)');
+    }
+    ctx.restore();
+  }
+
+  private drawSharkDebug(snap: GameSnapshot, renderer: GameRenderer): void {
+    const ctx = this.ctx;
+    const sharks = [snap.shark, ...snap.extraSharks];
+    ctx.save();
+    ctx.font = 'bold 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textBaseline = 'bottom';
+
+    for (let idx = 0; idx < sharks.length; idx++) {
+      const s = sharks[idx];
+      const sp = renderer.worldToScreen(s.x, 0.25, s.z);
+      if (!sp.visible) continue;
+
+      if (s.phase !== 'dead') {
+        // High-priority swimmer aggro radius
+        ctx.save();
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([5, 5]);
+        this.strokeCircle(renderer, s.x, s.z, SHARK_CONFIG.PLAYER_HIGH_PRIORITY_DIST, 'rgba(92, 206, 255, 0.42)');
+        ctx.restore();
+
+        // Target line & anchor
+        if (s.targetPlayerId) {
+          const tp = snap.players.find((pl) => pl.id === s.targetPlayerId);
+          if (tp) {
+            const psp = renderer.worldToScreen(tp.x, 0.25, tp.z);
+            if (psp.visible) {
+              ctx.save();
+              ctx.strokeStyle = 'rgba(255, 96, 86, 0.92)';
+              ctx.lineWidth = 2;
+              ctx.setLineDash([6, 4]);
+              ctx.beginPath();
+              ctx.moveTo(sp.sx, sp.sy);
+              ctx.lineTo(psp.sx, psp.sy);
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
+        } else if (s.attackAnchorX !== undefined && s.attackAnchorZ !== undefined) {
+          const asp = renderer.worldToScreen(s.attackAnchorX, 0.16, s.attackAnchorZ);
+          if (asp.visible) {
+            ctx.save();
+            ctx.strokeStyle = 'rgba(255, 198, 92, 0.9)';
+            ctx.lineWidth = 2;
+            ctx.setLineDash([5, 3]);
+            ctx.beginPath();
+            ctx.moveTo(sp.sx, sp.sy);
+            ctx.lineTo(asp.sx, asp.sy);
+            ctx.stroke();
+            ctx.fillStyle = 'rgba(255, 198, 92, 0.95)';
+            ctx.beginPath();
+            ctx.arc(asp.sx, asp.sy, 4.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
+        }
+      }
+
+      // Facing vector arrow
+      const nose = renderer.worldToScreen(s.x + Math.cos(s.angle) * 2.4, 0.2, s.z + Math.sin(s.angle) * 2.4);
+      if (nose.visible) {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(sp.sx, sp.sy);
+        ctx.lineTo(nose.sx, nose.sy);
+        ctx.stroke();
+      }
+
+      // Compact debug readout badge above shark
+      const tag =
+        `#${idx === 0 ? 'M' : idx} ${s.phase.toUpperCase()} HP:${Math.ceil(s.hp)}/${s.maxHp} ` +
+        `CD:${s.biteCooldown.toFixed(1)} PCD:${(s.playerAggroCooldown ?? 0).toFixed(1)}` +
+        (s.windupProgress > 0 ? ` W:${Math.round(s.windupProgress * 100)}%` : '');
+      const tw = ctx.measureText(tag).width + 10;
+      const bx = sp.sx - tw / 2;
+      const by = sp.sy - 26;
+      ctx.fillStyle = 'rgba(16, 18, 22, 0.88)';
+      ctx.strokeStyle = s.targetPlayerId ? '#ff6a5e' : s.targetTileKey ? '#f0cb54' : '#63c5e8';
+      ctx.lineWidth = 1.5;
+      ctx.fillRect(bx, by, tw, 18);
+      ctx.strokeRect(bx, by, tw, 18);
+      ctx.fillStyle = '#f2ede0';
+      ctx.fillText(tag, bx + 5, by + 14);
     }
     ctx.restore();
   }

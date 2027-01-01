@@ -18,6 +18,8 @@ export interface DebugPanelCallbacks {
   onToggleCollisionOverlay?: (enabled: boolean) => void;
   isRttOverlayEnabled?: () => boolean;
   onToggleRttOverlay?: (enabled: boolean) => void;
+  isSharkOverlayEnabled?: () => boolean;
+  onToggleSharkOverlay?: (enabled: boolean) => void;
   isPlayerLabelsForced?: () => boolean;
   onTogglePlayerLabelsForced?: (enabled: boolean) => void;
 }
@@ -60,9 +62,14 @@ export class DebugModifierPanel {
   private forceSaveBtn!: HTMLButtonElement;
   private spawnSharkBtn!: HTMLButtonElement;
   private clearSharksBtn!: HTMLButtonElement;
+  private sharkNoRaftBtn!: HTMLButtonElement;
+  private sharkNoPlayerBtn!: HTMLButtonElement;
+  private sharkFrozenBtn!: HTMLButtonElement;
+  private sharkStatusEl!: HTMLDivElement;
   private gridBtn!: HTMLButtonElement;
   private collisionBtn!: HTMLButtonElement;
   private rttBtn!: HTMLButtonElement;
+  private sharkOverlayBtn!: HTMLButtonElement;
   private playerLabelsBtn!: HTMLButtonElement;
   private permissionEl!: HTMLDivElement;
   private metricsEl!: HTMLDivElement;
@@ -238,10 +245,6 @@ export class DebugModifierPanel {
     };
 
     this.anchorBtn = mkBtn('一键抛锚', () => this.cb.onSendDebug({ kind: 'toggleAnchor' }));
-    const resetSharkBtn = mkBtn('重置冷却', () => this.cb.onSendDebug({ kind: 'resetSharkCooldown' }));
-    const triggerSharkBtn = mkBtn('测试咬船', () => this.cb.onSendDebug({ kind: 'triggerSharkAttack' }));
-    this.spawnSharkBtn = mkBtn('生成鲨鱼', () => this.cb.onSendDebug({ kind: 'spawnShark' }));
-    this.clearSharksBtn = mkBtn('清理鲨鱼', () => this.cb.onSendDebug({ kind: 'clearSharks' }));
     this.unlockAllBtn = mkBtn('全物品一键解锁', () => this.cb.onSendDebug({ kind: 'unlockAllItems' }));
     const matsBtn = mkBtn('刷常用资源与工具', () => this.cb.onSendDebug({ kind: 'giveStarterMats' }));
     const debrisBtn = mkBtn('刷漂浮物波', () => this.cb.onSendDebug({ kind: 'spawnDebrisWave' }));
@@ -263,10 +266,6 @@ export class DebugModifierPanel {
 
     grid.append(
       this.anchorBtn,
-      resetSharkBtn,
-      triggerSharkBtn,
-      this.spawnSharkBtn,
-      this.clearSharksBtn,
       this.unlockAllBtn,
       matsBtn,
       debrisBtn,
@@ -277,6 +276,37 @@ export class DebugModifierPanel {
       this.telemetryBtn
     );
     sec2.append(h2, grid);
+
+    // Section 2b: Shark behavior debug options
+    const secShark = document.createElement('div');
+    secShark.className = 'dbg-section';
+    const hShark = document.createElement('div');
+    hShark.className = 'dbg-title';
+    hShark.textContent = '鲨鱼行为调试';
+    const sharkGrid = document.createElement('div');
+    sharkGrid.className = 'dbg-btn-grid';
+    const triggerSharkBtn = mkBtn('测试咬船', () => this.cb.onSendDebug({ kind: 'triggerSharkAttack' }));
+    const triggerPlayerBtn = mkBtn('测试咬人', () => this.cb.onSendDebug({ kind: 'triggerSharkPlayerAttack' }));
+    const resetSharkBtn = mkBtn('重置冷却', () => this.cb.onSendDebug({ kind: 'resetSharkCooldown' }));
+    this.spawnSharkBtn = mkBtn('生成鲨鱼', () => this.cb.onSendDebug({ kind: 'spawnShark' }));
+    this.clearSharksBtn = mkBtn('清理鲨鱼', () => this.cb.onSendDebug({ kind: 'clearSharks' }));
+    this.sharkNoRaftBtn = mkBtn('禁止咬船: 关', () => this.cb.onSendDebug({ kind: 'toggleSharkNoRaftAttack' }));
+    this.sharkNoPlayerBtn = mkBtn('禁止咬人: 关', () => this.cb.onSendDebug({ kind: 'toggleSharkNoPlayerAttack' }));
+    this.sharkFrozenBtn = mkBtn('冻结鲨鱼: 关', () => this.cb.onSendDebug({ kind: 'toggleSharkFrozen' }));
+    sharkGrid.append(
+      triggerSharkBtn,
+      triggerPlayerBtn,
+      resetSharkBtn,
+      this.spawnSharkBtn,
+      this.clearSharksBtn,
+      this.sharkNoRaftBtn,
+      this.sharkNoPlayerBtn,
+      this.sharkFrozenBtn
+    );
+    this.sharkStatusEl = document.createElement('div');
+    this.sharkStatusEl.className = 'dbg-metrics';
+    this.sharkStatusEl.textContent = '鲨鱼状态待同步…';
+    secShark.append(hShark, sharkGrid, this.sharkStatusEl);
 
     // Section 3: World environment + cloud save snapshot
     const secEnv = document.createElement('div');
@@ -316,12 +346,23 @@ export class DebugModifierPanel {
       this.cb.onToggleRttOverlay?.(next);
       this.syncOverlayButtons();
     });
+    this.sharkOverlayBtn = mkBtn('鲨鱼调试叠加: 关', () => {
+      const next = !(this.cb.isSharkOverlayEnabled?.() ?? false);
+      this.cb.onToggleSharkOverlay?.(next);
+      this.syncOverlayButtons();
+    });
     this.playerLabelsBtn = mkBtn('角色标签常驻: 关', () => {
       const next = !(this.cb.isPlayerLabelsForced?.() ?? false);
       this.cb.onTogglePlayerLabelsForced?.(next);
       this.syncOverlayButtons();
     });
-    localGrid.append(this.gridBtn, this.collisionBtn, this.rttBtn, this.playerLabelsBtn);
+    localGrid.append(
+      this.gridBtn,
+      this.collisionBtn,
+      this.rttBtn,
+      this.sharkOverlayBtn,
+      this.playerLabelsBtn
+    );
     secLocal.append(hLocal, localGrid);
 
     // Section 5: Live telemetry
@@ -334,7 +375,7 @@ export class DebugModifierPanel {
     this.metricsEl.className = 'dbg-metrics';
     sec3.append(h3, this.metricsEl);
 
-    this.body.append(secPerm, sec1, sec2, secEnv, secLocal, sec3);
+    this.body.append(secPerm, sec1, sec2, secShark, secEnv, secLocal, sec3);
   }
 
   private syncOverlayButtons(): void {
@@ -347,6 +388,9 @@ export class DebugModifierPanel {
     this.collisionBtn.classList.toggle('is-on', colOn);
     this.rttBtn.textContent = `RTT 调试叠加: ${rttOn ? '开' : '关'}`;
     this.rttBtn.classList.toggle('is-on', rttOn);
+    const sharkOvOn = Boolean(this.cb.isSharkOverlayEnabled?.());
+    this.sharkOverlayBtn.textContent = `鲨鱼调试叠加: ${sharkOvOn ? '开' : '关'}`;
+    this.sharkOverlayBtn.classList.toggle('is-on', sharkOvOn);
     const labelsOn = Boolean(this.cb.isPlayerLabelsForced?.());
     this.playerLabelsBtn.textContent = `角色标签常驻: ${labelsOn ? '开' : '关'}`;
     this.playerLabelsBtn.classList.toggle('is-on', labelsOn);
@@ -406,6 +450,25 @@ export class DebugModifierPanel {
 
     const sp = snap.perf;
     const shark = snap.shark;
+    const noRaft = Boolean(snap.debug?.sharkNoRaftAttack);
+    const noPlayer = Boolean(snap.debug?.sharkNoPlayerAttack);
+    const frozen = Boolean(snap.debug?.sharkFrozen);
+    this.sharkNoRaftBtn.textContent = `禁止咬船: ${noRaft ? '开' : '关'}`;
+    this.sharkNoRaftBtn.classList.toggle('is-on', noRaft);
+    this.sharkNoPlayerBtn.textContent = `禁止咬人: ${noPlayer ? '开' : '关'}`;
+    this.sharkNoPlayerBtn.classList.toggle('is-on', noPlayer);
+    this.sharkFrozenBtn.textContent = `冻结鲨鱼: ${frozen ? '开' : '关'}`;
+    this.sharkFrozenBtn.classList.toggle('is-on', frozen);
+    const targetTxt = shark.targetPlayerId
+      ? `玩家:${snap.players.find((pl) => pl.id === shark.targetPlayerId)?.name ?? shark.targetPlayerId}`
+      : shark.targetTileKey
+        ? `地基:${shark.targetTileKey}`
+        : '无';
+    const extraCount = snap.extraSharks.length;
+    this.sharkStatusEl.textContent =
+      `主鲨: ${SHARK_PHASE_LABELS[shark.phase]} · HP ${Math.ceil(shark.hp)}/${shark.maxHp}${extraCount > 0 ? ` · 额外鲨 ${extraCount}` : ''}\n` +
+      `咬船CD: ${shark.biteCooldown.toFixed(1)}s · 咬人CD: ${(shark.playerAggroCooldown ?? 0).toFixed(1)}s · 前摇 ${Math.round(shark.windupProgress * 100)}%\n` +
+      `目标: ${targetTxt}${shark.aggroSuppressed ? ' [离船/和平抑制]' : ''}${frozen ? ' [已冻结]' : ''}`;
     const payloadKB = sp ? (sp.lastPayloadBytes / 1024).toFixed(2) : '-';
     const fullKB = sp ? (sp.fullPayloadBytes / 1024).toFixed(2) : '-';
     const tickStr = sp ? `${sp.tickMsAvg}ms (峰 ${sp.tickMsMax}ms)` : '-';

@@ -243,6 +243,8 @@ const debugPanel = new DebugModifierPanel({
   onToggleCollisionOverlay: (enabled) => debugOverlay.setCollisionEnabled(enabled),
   isRttOverlayEnabled: () => debugOverlay.isRttEnabled(),
   onToggleRttOverlay: (enabled) => debugOverlay.setRttEnabled(enabled),
+  isSharkOverlayEnabled: () => debugOverlay.isSharkEnabled(),
+  onToggleSharkOverlay: (enabled) => debugOverlay.setSharkEnabled(enabled),
   isPlayerLabelsForced: () => renderer.isForcePlayerLabels(),
   onTogglePlayerLabelsForced: (enabled) => renderer.setForcePlayerLabels(enabled),
 });
@@ -804,6 +806,16 @@ const unifiedSettings = new UnifiedSettingsUI({
     Boolean(network.isOp || network.isHost || network.debugAllowed || import.meta.env.DEV || urlDebugRequested),
   isDebugPanelEnabled: () => debugPanel.isEnabled(),
   onToggleDebugPanel: (enabled) => debugPanel.setEnabled(enabled),
+  onOpen: () => {
+    if (appView === 'playing' && latestSnapshot?.phase === 'playing') {
+      stopPlayerMovement();
+      network.sendSetPaused(true);
+    }
+  },
+  onClose: () => {
+    network.sendSetPaused(false);
+    unifiedSettings.setPaused(false);
+  },
 });
 
 const pauseMenu = new PauseMenuUI({
@@ -1939,10 +1951,12 @@ sceneCanvas.addEventListener('pointerdown', (e) => {
   const hookId = getHeldHookId();
   const spearId = getHeldSpearId();
   if (hookId) {
-    if (me && (me.hook.phase === 'reeling' || me.diving)) {
+    if (me?.diving) {
       network.sendAction('primary', { aimX: wp.x, aimZ: wp.z });
     } else {
       const aimAng = me ? Math.atan2(wp.z - me.z, wp.x - me.x) : 0;
+      // Never gate on stale server `me.hook.phase === 'reeling'`; predictor keeps flying/reeling intact
+      // while `sendCurrentInput(true, 0)` smoothly engages fast-reel or starts the next cast immediately.
       predictor.startLocalHookCharge(hookId, aimAng);
       sendCurrentInput(true, 0);
     }
@@ -2036,10 +2050,13 @@ function frame(now: number): void {
       hover = renderer.computeHover(latestSnapshot, me, pointerX, pointerY, buildMode, buildRotation);
     }
 
+    const isPaused = Boolean(latestSnapshot.paused);
+    unifiedSettings.setPaused(isPaused);
+
     const aimWorld = renderer.screenToWorld(pointerX, pointerY);
     const smoothNav = renderer.getSmoothNav(latestSnapshot.nav.raftHeading);
     const predictedLocal =
-      appView === 'playing' && latestSnapshot.phase === 'playing' && me
+      appView === 'playing' && latestSnapshot.phase === 'playing' && me && !isPaused
         ? predictor.stepAndReconcile(
             latestSnapshot,
             me,
@@ -2057,19 +2074,23 @@ function frame(now: number): void {
             smoothNav
           )
         : undefined;
-    latestPredicted = predictedLocal;
+    latestPredicted = isPaused ? latestPredicted : predictedLocal;
 
-    inputAccum += dt;
-    while (
-      inputAccum >= DT_FIXED &&
-      appView === 'playing' &&
-      latestSnapshot.phase === 'playing'
-    ) {
-      inputAccum -= DT_FIXED;
-      sendCurrentInput(false, DT_FIXED);
-    }
-    if (appView !== 'playing' || latestSnapshot.phase !== 'playing') {
+    if (isPaused) {
       inputAccum = 0;
+    } else {
+      inputAccum += dt;
+      while (
+        inputAccum >= DT_FIXED &&
+        appView === 'playing' &&
+        latestSnapshot.phase === 'playing'
+      ) {
+        inputAccum -= DT_FIXED;
+        sendCurrentInput(false, DT_FIXED);
+      }
+      if (appView !== 'playing' || latestSnapshot.phase !== 'playing') {
+        inputAccum = 0;
+      }
     }
 
     if (predictedLocal) {
@@ -2221,6 +2242,7 @@ function frame(now: number): void {
     grid: debugOverlay.isGridEnabled(),
     collision: debugOverlay.isCollisionEnabled(),
     rtt: debugOverlay.isRttEnabled(),
+    shark: debugOverlay.isSharkEnabled(),
     playerLabelsForced: renderer.isForcePlayerLabels(),
   },
   serverBuildId: latestMeta?.serverBuildId ?? knownServerBuildId,

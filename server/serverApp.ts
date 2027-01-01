@@ -56,6 +56,7 @@ export interface ClientConn {
   authToken: string | null;
   alive: boolean;
   lastChatAt: number;
+  settingsOpen: boolean;
 }
 
 export type Room = ManagedRoom<ClientConn>;
@@ -940,6 +941,26 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     }
   }
 
+  function syncRoomPauseState(room: Room, notifyNow = true): void {
+    const shouldPause =
+      room.sim.phase === 'playing' &&
+      room.clients.size === 1 &&
+      Array.from(room.clients.values()).some((c) => c.settingsOpen);
+    if (room.sim.paused === shouldPause) return;
+    room.sim.paused = shouldPause;
+    room.sim.invalidateDeltaCache();
+    if (!notifyNow || room.clients.size === 0) return;
+    const perf = buildPerfMetrics(room);
+    const delta = room.sim.buildDelta(perf);
+    const payload = JSON.stringify({ type: 'delta', delta } satisfies ServerMessage);
+    room.lastPayloadBytes = Buffer.byteLength(payload, 'utf8');
+    for (const c of room.clients.values()) {
+      if (c.ws.readyState === WebSocket.OPEN && c.ws.bufferedAmount < MAX_WS_BUFFERED_BYTES) {
+        c.ws.send(payload);
+      }
+    }
+  }
+
   async function removeClientFromRoom(
     conn: ClientConn,
     optsRemove?: { awaitSave?: boolean; silent?: boolean }
@@ -971,6 +992,7 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
     if (room.clients.size > 0) {
       broadcastRoomInfo(room);
     }
+    syncRoomPauseState(room);
 
     const extraSaves = leavingPlayerSave ? [leavingPlayerSave] : [];
     const savePromise = saveRoomNow(room, extraSaves, false);
@@ -1852,6 +1874,7 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
       authToken: socketToken,
       alive: true,
       lastChatAt: 0,
+      settingsOpen: false,
     };
     registerUserConnection(conn);
 
@@ -2098,6 +2121,10 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
           profile: accounts.loadProfile(conn.userId) ?? liveProfile,
         });
 
+        // Update pause state BEFORE sending initial snapshot so joining player immediately
+        // sees `paused: false` and solo player waiting in settings receives the resume delta.
+        syncRoomPauseState(room, true);
+
         const snap = room.sim.snapshot();
         snap.perf = buildPerfMetrics(room);
         const fullBytes = send(ws, { type: 'state', state: snap });
@@ -2123,6 +2150,9 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
 
       if (msg.type === 'saveNow') {
         void saveRoomNow(room, [], true);
+      } else if (msg.type === 'setPaused') {
+        conn.settingsOpen = Boolean(msg.paused);
+        syncRoomPauseState(room);
       } else if (msg.type === 'updateProfile') {
         const now = Date.now();
         const name = sanitizeDisplayName(msg.name);
@@ -2339,6 +2369,20 @@ export function createRaftServer(opts: RaftServerOptions = {}): RaftServerInstan
 
       const prevDay = room.sim.clock.day;
       const prevPhase = room.sim.phase;
+      if (room.sim.paused && room.sim.phase === 'playing') {
+        if (!shouldBroadcast) continue;
+        const perf = buildPerfMetrics(room);
+        const delta = room.sim.buildDelta(perf);
+        const payload = JSON.stringify({ type: 'delta', delta } satisfies ServerMessage);
+        room.lastPayloadBytes = Buffer.byteLength(payload, 'utf8');
+        if (room.fullPayloadBytes === 0) room.fullPayloadBytes = room.lastPayloadBytes;
+        for (const c of room.clients.values()) {
+          if (c.ws.readyState === WebSocket.OPEN && c.ws.bufferedAmount < MAX_WS_BUFFERED_BYTES) {
+            c.ws.send(payload);
+          }
+        }
+        continue;
+      }
       const t0 = performance.now();
       try {
         room.sim.step(DT_FIXED);

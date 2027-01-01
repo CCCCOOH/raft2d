@@ -501,6 +501,12 @@ export class GameNetwork {
     }
   }
 
+  sendSetPaused(paused: boolean): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.roomCode) {
+      this.send({ type: 'setPaused', paused });
+    }
+  }
+
   saveAndLeave(timeoutMs = 2800): Promise<{ savedAt?: number }> {
     this.lastJoinPayload = null;
     this.reconnectAttempts = 0;
@@ -778,6 +784,7 @@ export class GameNetwork {
       seed: prev.seed,
       difficulty: delta.difficulty,
       phase: delta.phase,
+      paused: delta.paused ?? prev.paused,
       time: delta.time,
       elapsed: delta.elapsed,
       tick: delta.tick,

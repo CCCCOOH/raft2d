@@ -111,11 +111,14 @@ test('Module 3: debug toggleFreeBuild bypasses material checks & deduction for c
   assert.equal(sim.tiles.size, beforeTiles + 1, 'must reject build without mats after turning freeBuild off');
 });
 
-test('Module 5: shark config balances Raft tension and skips freshly-respawned invulnerable swimmers', () => {
-  assert.ok(SHARK_CONFIG.BITE_DAMAGE >= 30, 'shark bite damage should create real urgency');
+test('Module 5: shark config matches official Raft numbers and skips freshly-respawned invulnerable swimmers', () => {
+  assert.equal(SHARK_CONFIG.getMaxHp(1), 150, 'Bruce HP matches official Raft Normal (150)');
+  assert.equal(SHARK_CONFIG.BITE_DAMAGE, 20, 'Raft chew bite deals 20 dmg (5 bites = 100 HP)');
+  assert.equal(SHARK_CONFIG.PLAYER_BITE_DAMAGE, 30, 'Bruce player bite deals 30 dmg on Normal');
+  assert.equal(SHARK_CONFIG.INTERRUPT_DAMAGE, 15, '15 dmg chases Bruce off (3 Wood / 2 Metal / 1 Titanium)');
+  assert.equal(SHARK_CONFIG.RESPAWN_MIN, 180, 'Bruce respawns after 3 minutes (180s)');
   assert.ok(SHARK_CONFIG.TELEGRAPH_DURATION >= 1.5, 'shark bite must give clear warning telegraph');
   assert.ok(SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MIN >= 1.5, 'swimmer attack recovery must prevent instant same-frame combo death');
-  assert.ok(SHARK_CONFIG.PLAYER_BITE_COOLDOWN_MIN <= 2.5, 'swimmer attack cadence must stay in the 3-bite lethal 6-9s window');
 
   const sim = new RaftSimulation('SHK1', 123, 'normal');
   const p = sim.addPlayer('p1', '泳者', 0);

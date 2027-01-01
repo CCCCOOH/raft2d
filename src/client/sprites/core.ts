@@ -12,6 +12,14 @@ export interface CharacterSpriteSet {
   woundedWalk: [THREE.CanvasTexture, THREE.CanvasTexture];
   criticalIdle: [THREE.CanvasTexture, THREE.CanvasTexture];
   criticalWalk: [THREE.CanvasTexture, THREE.CanvasTexture];
+  swimIdle: [THREE.CanvasTexture, THREE.CanvasTexture];
+  swimMove: [THREE.CanvasTexture, THREE.CanvasTexture];
+  woundedSwimIdle: [THREE.CanvasTexture, THREE.CanvasTexture];
+  woundedSwimMove: [THREE.CanvasTexture, THREE.CanvasTexture];
+  criticalSwimIdle: [THREE.CanvasTexture, THREE.CanvasTexture];
+  criticalSwimMove: [THREE.CanvasTexture, THREE.CanvasTexture];
+  diveIdle: [THREE.CanvasTexture, THREE.CanvasTexture];
+  diveMove: [THREE.CanvasTexture, THREE.CanvasTexture];
   downed: THREE.CanvasTexture;
   flash: THREE.CanvasTexture;
   portraitCanvas: HTMLCanvasElement;
@@ -73,6 +81,8 @@ export interface SpriteLibrary {
     particleFire: THREE.CanvasTexture;
     particleWater: THREE.CanvasTexture;
     particleMeat: THREE.CanvasTexture;
+    particleBubble: THREE.CanvasTexture;
+    swimRing: [THREE.CanvasTexture, THREE.CanvasTexture];
     badgeMeat: THREE.CanvasTexture;
     badgeWater: THREE.CanvasTexture;
     badgeAlert: THREE.CanvasTexture;
@@ -248,9 +258,178 @@ function drawRaftTriangleTile(seed: number, dmgLevel: 0 | 1 | 2): THREE.CanvasTe
   return buf.toTexture();
 }
 
+type SurvivorPose =
+  | 'idle0'
+  | 'idle1'
+  | 'walk0'
+  | 'walk1'
+  | 'swimIdle0'
+  | 'swimIdle1'
+  | 'swimMove0'
+  | 'swimMove1'
+  | 'diveIdle0'
+  | 'diveIdle1'
+  | 'diveMove0'
+  | 'diveMove1'
+  | 'downed';
+
+function drawSurvivorHead(
+  buf: PixelBuffer,
+  charIndex: number,
+  hx: number,
+  hy: number,
+  c: (typeof PALETTE.chars)[number],
+  eyeShiftX = 0,
+  mouthSmile: 'grim' | 'breath' | 'determined' = 'grim'
+): void {
+  // Oversized expressive head (classic Don't Starve proportion!)
+  buf.ellipse(hx, hy, 9.5, 8.2, PALETTE.skinShade);
+  buf.ellipse(hx - 0.5, hy - 0.5, 8.8, 7.6, PALETTE.skin);
+
+  // Hair tuft behind/around head
+  if (charIndex === 0) {
+    buf.rect(hx - 9, hy - 5, 3, 5, PALETTE.hairDark);
+    buf.rect(hx + 6, hy - 5, 3, 5, PALETTE.hairDark);
+    // Peaked Captain Sailor Cap
+    buf.ellipse(hx, hy - 8, 10.5, 4.5, c.main);
+    buf.rect(hx - 8, hy - 8, 16, 3.5, c.accent);
+    buf.polygon([[hx - 9, hy - 6], [hx + 11, hy - 5], [hx + 10, hy - 3.5], [hx - 8, hy - 4]], PALETTE.inkSoft);
+    buf.rect(hx - 1, hy - 11, 3, 2.5, c.hi);
+  } else if (charIndex === 1) {
+    buf.rect(hx - 9, hy - 4, 2.5, 4, PALETTE.hairAuburn);
+    buf.rect(hx + 6.5, hy - 4, 2.5, 4, PALETTE.hairAuburn);
+    // Knit beanie + bobble
+    buf.ellipse(hx, hy - 8, 9.5, 5.5, c.main);
+    buf.rect(hx - 9.5, hy - 7, 19, 3.5, c.dark);
+    buf.line(hx - 5, hy - 12, hx - 5, hy - 5, c.hi, 1);
+    buf.line(hx, hy - 13, hx, hy - 5, c.hi, 1);
+    buf.line(hx + 5, hy - 12, hx + 5, hy - 5, c.hi, 1);
+    buf.ellipse(hx, hy - 13.5, 3, 3, c.accent);
+  } else if (charIndex === 2) {
+    // Wild spiky Wilson-style hair!
+    buf.polygon(
+      [
+        [hx - 10, hy - 3],
+        [hx - 12, hy - 10],
+        [hx - 6, hy - 8],
+        [hx - 3, hy - 15],
+        [hx + 1, hy - 9],
+        [hx + 6, hy - 14],
+        [hx + 8, hy - 8],
+        [hx + 12, hy - 9],
+        [hx + 10, hy - 3],
+      ],
+      PALETTE.hairBrown
+    );
+  } else {
+    // Wide-brimmed oilskin rain hat
+    buf.ellipse(hx, hy - 5.5, 13.5, 3.2, c.dark);
+    buf.ellipse(hx, hy - 9.2, 7.6, 5.2, c.main);
+    buf.rect(hx - 7, hy - 7.5, 14, 2, c.accent);
+    buf.line(hx - 5, hy - 12, hx + 1, hy - 12.5, c.hi, 1);
+  }
+
+  // Expressive Don't Starve eyes (big white ovals, tiny pupils, slightly quirky offset)
+  const eyeY = hy;
+  buf.ellipse(hx - 3.2 + eyeShiftX * 0.4, eyeY, 2.5, 3.0, PALETTE.paperWhite);
+  buf.ellipse(hx + 3.6 + eyeShiftX * 0.4, eyeY, 2.5, 3.0, PALETTE.paperWhite);
+  // Dark rings around eyes for moody hand-inked charm
+  buf.line(hx - 5.5 + eyeShiftX * 0.4, eyeY - 2.6, hx - 1 + eyeShiftX * 0.4, eyeY - 2.8, PALETTE.inkSoft, 1);
+  buf.line(hx + 1.2 + eyeShiftX * 0.4, eyeY - 2.8, hx + 5.8 + eyeShiftX * 0.4, eyeY - 2.4, PALETTE.inkSoft, 1);
+  // Pupils looking slightly forward-right
+  buf.rect(hx - 3 + eyeShiftX, eyeY - 0.5, 2, 2.2, PALETTE.ink);
+  buf.rect(hx + 3.8 + eyeShiftX, eyeY - 0.5, 2, 2.2, PALETTE.ink);
+
+  // Round spectacles for Shipwright!
+  if (charIndex === 2) {
+    buf.ellipse(hx - 3.2 + eyeShiftX * 0.4, eyeY, 3.2, 3.5, PALETTE.ink, 0);
+    buf.line(hx - 6 + eyeShiftX * 0.4, eyeY - 3, hx - 0.5 + eyeShiftX * 0.4, eyeY - 3, PALETTE.ink, 1);
+    buf.line(hx - 6 + eyeShiftX * 0.4, eyeY + 3, hx - 0.5 + eyeShiftX * 0.4, eyeY + 3, PALETTE.ink, 1);
+    buf.line(hx - 6.5 + eyeShiftX * 0.4, eyeY - 2, hx - 6.5 + eyeShiftX * 0.4, eyeY + 2, PALETTE.ink, 1);
+    buf.line(hx - 0.2 + eyeShiftX * 0.4, eyeY - 2, hx - 0.2 + eyeShiftX * 0.4, eyeY + 2, PALETTE.ink, 1);
+    buf.line(hx + 0.5 + eyeShiftX * 0.4, eyeY - 3, hx + 6.5 + eyeShiftX * 0.4, eyeY - 3, PALETTE.ink, 1);
+    buf.line(hx + 0.5 + eyeShiftX * 0.4, eyeY + 3, hx + 6.5 + eyeShiftX * 0.4, eyeY + 3, PALETTE.ink, 1);
+    buf.line(hx + 0.5 + eyeShiftX * 0.4, eyeY - 2, hx + 0.5 + eyeShiftX * 0.4, eyeY + 2, PALETTE.ink, 1);
+    buf.line(hx + 6.8 + eyeShiftX * 0.4, eyeY - 2, hx + 6.8 + eyeShiftX * 0.4, eyeY + 2, PALETTE.ink, 1);
+    buf.line(hx - 0.5 + eyeShiftX * 0.4, eyeY, hx + 0.5 + eyeShiftX * 0.4, eyeY, PALETTE.ink, 1);
+  }
+
+  if (mouthSmile === 'breath') {
+    // Small rounded O-mouth for breathing / treading water
+    buf.ellipse(hx + 1.0, hy + 5, 1.4, 1.2, PALETTE.inkSoft);
+  } else if (mouthSmile === 'determined') {
+    buf.line(hx - 1.0, hy + 5.2, hx + 3.2, hy + 4.4, PALETTE.inkSoft, 1);
+  } else {
+    buf.line(hx - 1.5, hy + 5, hx + 2.5, hy + 4.8, PALETTE.inkSoft, 1);
+  }
+}
+
+function drawSurvivorAccent(
+  buf: PixelBuffer,
+  charIndex: number,
+  cx: number,
+  torsoTop: number,
+  c: (typeof PALETTE.chars)[number],
+  clipped: boolean
+): void {
+  if (charIndex === 0) {
+    buf.rect(cx - 2, torsoTop + 2, 1.5, 1.5, PALETTE.paperDim);
+    buf.rect(cx + 1, torsoTop + 2, 1.5, 1.5, PALETTE.paperDim);
+    if (!clipped) {
+      buf.rect(cx - 2, torsoTop + 6, 1.5, 1.5, PALETTE.paperDim);
+      buf.rect(cx + 1, torsoTop + 6, 1.5, 1.5, PALETTE.paperDim);
+    }
+    buf.rect(cx - 5, torsoTop - 1, 10, 3, c.accent);
+  } else if (charIndex === 1) {
+    buf.rect(cx - 7, torsoTop - 1, 14, 3.5, c.accent);
+    buf.polygon(
+      [
+        [cx + 3, torsoTop + 1],
+        [cx + 7, torsoTop + 1],
+        [cx + 9, torsoTop + (clipped ? 6 : 8)],
+        [cx + 5, torsoTop + (clipped ? 6 : 8)],
+      ],
+      c.accent
+    );
+    buf.line(cx - 6, torsoTop + 1, cx + 6, torsoTop + 1, c.dark, 1);
+  } else if (charIndex === 2) {
+    buf.rect(cx - 5, torsoTop + 2, 10, clipped ? 5 : 9, c.accent);
+    buf.line(cx - 4, torsoTop, cx - 4, torsoTop + 3, c.accent, 2);
+    buf.line(cx + 4, torsoTop, cx + 4, torsoTop + 3, c.accent, 2);
+    if (!clipped) buf.rect(cx - 2, torsoTop + 5, 4, 3, PALETTE.woodLight);
+  } else {
+    buf.rect(cx - 6, torsoTop + 3, 12, 2, PALETTE.paperDim);
+    if (!clipped) {
+      buf.rect(cx - 7, torsoTop + 7, 14, 2, PALETTE.paperDim);
+      buf.rect(cx - 8, torsoTop + 9, 16, 2, PALETTE.woodDark);
+      buf.rect(cx - 1, torsoTop + 9, 3, 2, c.accent);
+    }
+  }
+}
+
+function drawSurfaceWaterlineOverlay(buf: PixelBuffer, cx: number, waterY: number, frame: 0 | 1, moving: boolean): void {
+  // Soft foam waterline masking the submerged torso seam so character visibly sits IN the water
+  const shift = frame === 0 ? 0 : 1;
+  if (moving) {
+    buf.ellipse(cx - 2, waterY + 1, 14, 2.3, PALETTE.oceanCrest, 155);
+    buf.line(cx - 16, waterY + 1, cx + 11, waterY + 1, PALETTE.waterLight, 2);
+    buf.line(cx - 14 + shift, waterY, cx + 9 - shift, waterY, PALETTE.foamLight, 1);
+    // Trailing wake droplets behind shoulders
+    buf.rect(cx - 17, waterY - 2 + shift, 3, 2, PALETTE.foamLight);
+    buf.rect(cx - 14, waterY - 4 + (1 - shift), 2, 2, PALETTE.waterHi);
+    buf.rect(cx + 10, waterY - 1 + shift, 2, 1, PALETTE.foamLight);
+  } else {
+    buf.ellipse(cx, waterY + 1, 13, 2.1, PALETTE.oceanCrest, 145);
+    buf.line(cx - 12, waterY + 1, cx + 12, waterY + 1, PALETTE.waterLight, 2);
+    buf.line(cx - 10 + shift, waterY, cx + 10 - shift, waterY, PALETTE.foamLight, 1);
+    buf.rect(cx - 12 + shift, waterY + 2, 4, 1, PALETTE.foamMid);
+    buf.rect(cx + 7 - shift, waterY + 2, 4, 1, PALETTE.foamMid);
+  }
+}
+
 function drawSurvivorFrame(
   charIndex: number,
-  pose: 'idle0' | 'idle1' | 'walk0' | 'walk1' | 'downed',
+  pose: SurvivorPose,
   woundStage: 0 | 1 | 2 = 0
 ): PixelBuffer {
   const W = 40;
@@ -258,6 +437,191 @@ function drawSurvivorFrame(
   const buf = new PixelBuffer(W, H);
   const c = PALETTE.chars[charIndex % PALETTE.chars.length];
   const cx = 20;
+
+  // --- Surface Swimming & Treading Water Poses (lower body submerged cleanly at waterY = 35) ---
+  if (pose === 'swimIdle0' || pose === 'swimIdle1' || pose === 'swimMove0' || pose === 'swimMove1') {
+    const isMove = pose === 'swimMove0' || pose === 'swimMove1';
+    const frame: 0 | 1 = pose === 'swimIdle1' || pose === 'swimMove1' ? 1 : 0;
+    const bob = frame === 1 ? 1 : 0;
+    const waterY = 35;
+    const hx = isMove ? cx + 2 : cx;
+    const hy = (isMove ? 19 : 20) + bob;
+    const torsoTop = hy + 8;
+
+    // Back arm drawn behind torso during forward reach / scull
+    if (isMove) {
+      if (frame === 0) {
+        // Back arm pulling behind through the water
+        buf.line(hx - 6, torsoTop + 2, hx - 14, waterY - 2, PALETTE.ink, 2);
+        buf.ellipse(hx - 14, waterY - 2, 2.2, 1.8, PALETTE.skinShade);
+      } else {
+        // Back arm reaching high forward into entry splash
+        buf.line(hx + 3, torsoTop + 1, hx + 13, hy + 4, PALETTE.ink, 2);
+        buf.ellipse(hx + 13, hy + 4, 2.1, 1.9, PALETTE.skin);
+      }
+    } else {
+      // Gentle treading-water arms out to the sides
+      const lArmY = frame === 0 ? waterY - 4 : waterY - 1;
+      const rArmY = frame === 0 ? waterY - 1 : waterY - 4;
+      buf.line(hx - 6, torsoTop + 2, hx - 13, lArmY, PALETTE.ink, 2);
+      buf.ellipse(hx - 13, lArmY, 2.0, 1.8, PALETTE.skin);
+      buf.line(hx + 6, torsoTop + 2, hx + 13, rArmY, PALETTE.ink, 2);
+      buf.ellipse(hx + 13, rArmY, 2.0, 1.8, PALETTE.skin);
+    }
+
+    // Upper torso submerged right at waterY (no legs/boots!)
+    buf.polygon(
+      [
+        [hx - (isMove ? 7 : 6), torsoTop],
+        [hx + (isMove ? 6 : 6), torsoTop],
+        [hx + (isMove ? 5 : 7), waterY],
+        [hx - (isMove ? 9 : 7), waterY],
+      ],
+      c.main
+    );
+    buf.polygon(
+      [
+        [hx + 1, torsoTop],
+        [hx + 6, torsoTop],
+        [hx + (isMove ? 5 : 7), waterY],
+        [hx + 1, waterY],
+      ],
+      c.dark
+    );
+    buf.line(hx - 4, torsoTop + 2, hx - (isMove ? 6 : 5), waterY - 1, c.hi, 1);
+    drawSurvivorAccent(buf, charIndex, hx, torsoTop, c, true);
+
+    // Front head & hair
+    drawSurvivorHead(
+      buf,
+      charIndex,
+      hx,
+      hy,
+      c,
+      isMove ? 1.0 : 0.4,
+      isMove ? 'determined' : 'breath'
+    );
+
+    // Front freestyle stroke arm sweeping across surface!
+    if (isMove) {
+      if (frame === 0) {
+        // Front arm sweeping forward & up over water crest
+        buf.line(hx - 1, torsoTop + 2, hx + 9, hy + 1, PALETTE.ink, 2);
+        buf.ellipse(hx + 10, hy + 1, 2.2, 2.0, PALETTE.skin);
+        // Tiny water entry splash
+        buf.rect(hx + 12, hy + 3, 2, 2, PALETTE.foamLight);
+        buf.set(hx + 14, hy + 1, PALETTE.waterHi);
+      } else {
+        // Front arm pulling back down along hip through water
+        buf.line(hx - 4, torsoTop + 2, hx - 14, waterY - 4, PALETTE.ink, 2);
+        buf.ellipse(hx - 14, waterY - 4, 2.2, 1.9, PALETTE.skin);
+        // Splash behind pulled hand
+        buf.rect(hx - 16, waterY - 6, 2, 2, PALETTE.foamLight);
+        buf.set(hx - 15, waterY - 8, PALETTE.waterHi);
+      }
+    }
+
+    if (woundStage >= 1) {
+      buf.rect(hx - 5, torsoTop + 3, 4, 2, PALETTE.paperDim);
+      buf.line(hx + 4, hy + 3, hx + 7, hy + 5, PALETTE.meatDark, 1);
+    }
+    if (woundStage >= 2) {
+      buf.line(hx - 5, hy + 5, hx - 1, hy + 8, PALETTE.meatDark, 2);
+      buf.rect(hx - 7, hy + 4, 5, 2, PALETTE.paperDim);
+    }
+
+    buf.weather(6, charIndex * 31 + (isMove ? 19 : 11) + frame);
+    buf.crosshatch(16);
+    buf.outline(PALETTE.ink, 2);
+    // Draw soft foam crest AFTER outline so the bottom edge blends smoothly into the sea surface
+    drawSurfaceWaterlineOverlay(buf, hx, waterY, frame, isMove);
+    return buf;
+  }
+
+  // --- Underwater Diving Poses (leaning forward 30-38° streamlined swim with kicking legs & bubbles) ---
+  if (pose === 'diveIdle0' || pose === 'diveIdle1' || pose === 'diveMove0' || pose === 'diveMove1') {
+    const isMove = pose === 'diveMove0' || pose === 'diveMove1';
+    const frame: 0 | 1 = pose === 'diveIdle1' || pose === 'diveMove1' ? 1 : 0;
+    const bob = frame === 1 ? 1 : 0;
+    const hx = (isMove ? cx + 4 : cx + 2);
+    const hy = (isMove ? 16 : 18) + bob;
+    const kick = isMove ? (frame === 0 ? 4 : -4) : frame === 0 ? 2 : -2;
+
+    // Back leg kicking behind
+    buf.line(hx - 9, hy + 13, hx - (isMove ? 19 : 15), hy + 19 - kick, PALETTE.ink, 2);
+    buf.ellipse(hx - (isMove ? 20 : 16), hy + 20 - kick, 2.8, 1.8, PALETTE.inkSoft);
+
+    // Back arm reaching/balancing underwater
+    if (isMove) {
+      const rx = frame === 0 ? hx + 11 : hx - 8;
+      const ry = frame === 0 ? hy + 7 : hy + 14;
+      buf.line(hx - 1, hy + 9, rx, ry, PALETTE.ink, 2);
+      buf.ellipse(rx, ry, 2.0, 1.8, PALETTE.skinShade);
+    } else {
+      buf.line(hx + 2, hy + 9, hx + 11, hy + 12 + (frame === 0 ? -1 : 1), PALETTE.ink, 2);
+      buf.ellipse(hx + 11, hy + 12 + (frame === 0 ? -1 : 1), 1.9, 1.7, PALETTE.skinShade);
+    }
+
+    // Streamlined angled torso
+    buf.polygon(
+      [
+        [hx - 6, hy + 6],
+        [hx + 3, hy + 8],
+        [hx - 4, hy + 18],
+        [hx - 13, hy + 14],
+      ],
+      c.main
+    );
+    buf.polygon(
+      [
+        [hx - 2, hy + 8],
+        [hx + 3, hy + 8],
+        [hx - 4, hy + 18],
+        [hx - 8, hy + 15],
+      ],
+      c.dark
+    );
+    buf.line(hx - 5, hy + 8, hx - 10, hy + 14, c.hi, 1);
+    buf.rect(hx - 5, hy + 7, 7, 2.5, c.accent);
+
+    // Front leg kicking opposite phase
+    buf.line(hx - 6, hy + 15, hx - (isMove ? 17 : 13), hy + 23 + kick * 0.7, PALETTE.ink, 2);
+    buf.ellipse(hx - (isMove ? 18 : 14), hy + 24 + kick * 0.7, 2.8, 1.8, PALETTE.inkSoft);
+
+    // Head looking forward-right along swim path
+    drawSurvivorHead(buf, charIndex, hx, hy, c, 1.1, isMove ? 'determined' : 'breath');
+
+    // Front stroking arm
+    if (isMove) {
+      const fx = frame === 0 ? hx - 9 : hx + 12;
+      const fy = frame === 0 ? hy + 17 : hy + 5;
+      buf.line(hx - 4, hy + 10, fx, fy, PALETTE.ink, 2);
+      buf.ellipse(fx, fy, 2.0, 1.9, PALETTE.skin);
+    } else {
+      buf.line(hx - 5, hy + 10, hx - 13, hy + 15 + (frame === 0 ? 1 : -1), PALETTE.ink, 2);
+      buf.ellipse(hx - 13, hy + 15 + (frame === 0 ? 1 : -1), 1.9, 1.7, PALETTE.skin);
+    }
+
+    if (woundStage >= 1) {
+      buf.line(hx + 3, hy + 3, hx + 6, hy + 5, PALETTE.meatDark, 1);
+    }
+
+    buf.weather(6, charIndex * 31 + 29 + frame);
+    buf.crosshatch(16);
+    buf.outline(PALETTE.ink, 2);
+
+    // Rising underwater pixel bubbles (drawn crisp after outline)
+    buf.ellipse(hx + 9, hy - 3 - frame, 1.6, 1.6, PALETTE.waterHi);
+    buf.set(hx + 8, hy - 4 - frame, PALETTE.paperWhite);
+    if (isMove) {
+      buf.ellipse(hx - 12, hy + 6 + frame * 2, 1.3, 1.3, PALETTE.waterLight);
+      buf.ellipse(hx - 16, hy + 2 - frame, 1.8, 1.8, PALETTE.waterHi);
+      buf.set(hx - 17, hy + 1 - frame, PALETTE.paperWhite);
+    } else if (frame === 1) {
+      buf.ellipse(hx + 12, hy - 8, 1.2, 1.2, PALETTE.waterLight);
+    }
+    return buf;
+  }
 
   if (pose === 'downed') {
     // Collapsed sideways Don't Starve cutout with dizzy X-eyes
@@ -330,31 +694,7 @@ function drawSurvivorFrame(
   buf.line(cx - 4, 28 + bob, cx - 5, 35 + bob, c.hi, 1);
 
   // Outfit accent details
-  if (charIndex === 0) {
-    // Captain double-breasted buttons & dark collar
-    buf.rect(cx - 2, 28 + bob, 1.5, 1.5, PALETTE.paperDim);
-    buf.rect(cx + 1, 28 + bob, 1.5, 1.5, PALETTE.paperDim);
-    buf.rect(cx - 2, 32 + bob, 1.5, 1.5, PALETTE.paperDim);
-    buf.rect(cx + 1, 32 + bob, 1.5, 1.5, PALETTE.paperDim);
-    buf.rect(cx - 5, 25 + bob, 10, 3, c.accent);
-  } else if (charIndex === 1) {
-    // Cozy ragged scarf draping down
-    buf.rect(cx - 7, 25 + bob, 14, 3.5, c.accent);
-    buf.polygon([[cx + 3, 27 + bob], [cx + 7, 27 + bob], [cx + 9, 34 + bob], [cx + 5, 34 + bob]], c.accent);
-    buf.line(cx - 6, 27 + bob, cx + 6, 27 + bob, c.dark, 1);
-  } else if (charIndex === 2) {
-    // Shipwright leather apron over sage tunic
-    buf.rect(cx - 5, 28 + bob, 10, 9, c.accent);
-    buf.line(cx - 4, 26 + bob, cx - 4, 29 + bob, c.accent, 2);
-    buf.line(cx + 4, 26 + bob, cx + 4, 29 + bob, c.accent, 2);
-    buf.rect(cx - 2, 31 + bob, 4, 3, PALETTE.woodLight);
-  } else {
-    // Lookout horizontal sailor stripes & brass buckle belt
-    buf.rect(cx - 6, 29 + bob, 12, 2, PALETTE.paperDim);
-    buf.rect(cx - 7, 33 + bob, 14, 2, PALETTE.paperDim);
-    buf.rect(cx - 8, 35 + bob, 16, 2, PALETTE.woodDark);
-    buf.rect(cx - 1, 35 + bob, 3, 2, c.accent);
-  }
+  drawSurvivorAccent(buf, charIndex, cx, 26 + bob, c, false);
 
   // Tiny stick arms
   const armWave = pose === 'walk0' ? 2 : pose === 'walk1' ? -2 : 0;
@@ -363,80 +703,8 @@ function drawSurvivorFrame(
   buf.ellipse(cx - 10, 33 + bob + armWave, 1.8, 1.8, PALETTE.skin);
   buf.ellipse(cx + 11, 32 + bob - armWave, 1.8, 1.8, PALETTE.skin);
 
-  // Oversized expressive head (classic Don't Starve proportion!)
-  buf.ellipse(cx, 18 + bob, 9.5, 8.2, PALETTE.skinShade);
-  buf.ellipse(cx - 0.5, 17.5 + bob, 8.8, 7.6, PALETTE.skin);
-
-  // Hair tuft behind/around head
-  if (charIndex === 0) {
-    buf.rect(cx - 9, 13 + bob, 3, 5, PALETTE.hairDark);
-    buf.rect(cx + 6, 13 + bob, 3, 5, PALETTE.hairDark);
-    // Peaked Captain Sailor Cap
-    buf.ellipse(cx, 10 + bob, 10.5, 4.5, c.main);
-    buf.rect(cx - 8, 10 + bob, 16, 3.5, c.accent);
-    buf.polygon([[cx - 9, 12 + bob], [cx + 11, 13 + bob], [cx + 10, 14.5 + bob], [cx - 8, 14 + bob]], PALETTE.inkSoft);
-    buf.rect(cx - 1, 7 + bob, 3, 2.5, c.hi);
-  } else if (charIndex === 1) {
-    buf.rect(cx - 9, 14 + bob, 2.5, 4, PALETTE.hairAuburn);
-    buf.rect(cx + 6.5, 14 + bob, 2.5, 4, PALETTE.hairAuburn);
-    // Knit beanie + bobble
-    buf.ellipse(cx, 10 + bob, 9.5, 5.5, c.main);
-    buf.rect(cx - 9.5, 11 + bob, 19, 3.5, c.dark);
-    buf.line(cx - 5, 6 + bob, cx - 5, 13 + bob, c.hi, 1);
-    buf.line(cx, 5 + bob, cx, 13 + bob, c.hi, 1);
-    buf.line(cx + 5, 6 + bob, cx + 5, 13 + bob, c.hi, 1);
-    buf.ellipse(cx, 4.5 + bob, 3, 3, c.accent);
-  } else if (charIndex === 2) {
-    // Wild spiky Wilson-style hair!
-    buf.polygon(
-      [
-        [cx - 10, 15 + bob],
-        [cx - 12, 8 + bob],
-        [cx - 6, 10 + bob],
-        [cx - 3, 3 + bob],
-        [cx + 1, 9 + bob],
-        [cx + 6, 4 + bob],
-        [cx + 8, 10 + bob],
-        [cx + 12, 9 + bob],
-        [cx + 10, 15 + bob],
-      ],
-      PALETTE.hairBrown
-    );
-  } else {
-    // Wide-brimmed oilskin rain hat
-    buf.ellipse(cx, 12.5 + bob, 13.5, 3.2, c.dark);
-    buf.ellipse(cx, 8.8 + bob, 7.6, 5.2, c.main);
-    buf.rect(cx - 7, 10.5 + bob, 14, 2, c.accent);
-    buf.line(cx - 5, 6 + bob, cx + 1, 5.5 + bob, c.hi, 1);
-  }
-
-  // Expressive Don't Starve eyes (big white ovals, tiny pupils, slightly quirky offset)
-  const eyeY = 18 + bob;
-  buf.ellipse(cx - 3.2, eyeY, 2.5, 3.0, PALETTE.paperWhite);
-  buf.ellipse(cx + 3.6, eyeY, 2.5, 3.0, PALETTE.paperWhite);
-  // Dark rings around eyes for moody hand-inked charm
-  buf.line(cx - 5.5, eyeY - 2.6, cx - 1, eyeY - 2.8, PALETTE.inkSoft, 1);
-  buf.line(cx + 1.2, eyeY - 2.8, cx + 5.8, eyeY - 2.4, PALETTE.inkSoft, 1);
-  // Pupils looking slightly forward-right
-  buf.rect(cx - 3, eyeY - 0.5, 2, 2.2, PALETTE.ink);
-  buf.rect(cx + 3.8, eyeY - 0.5, 2, 2.2, PALETTE.ink);
-
-  // Round spectacles for Shipwright!
-  if (charIndex === 2) {
-    buf.ellipse(cx - 3.2, eyeY, 3.2, 3.5, PALETTE.ink, 0);
-    buf.line(cx - 6, eyeY - 3, cx - 0.5, eyeY - 3, PALETTE.ink, 1);
-    buf.line(cx - 6, eyeY + 3, cx - 0.5, eyeY + 3, PALETTE.ink, 1);
-    buf.line(cx - 6.5, eyeY - 2, cx - 6.5, eyeY + 2, PALETTE.ink, 1);
-    buf.line(cx - 0.2, eyeY - 2, cx - 0.2, eyeY + 2, PALETTE.ink, 1);
-    buf.line(cx + 0.5, eyeY - 3, cx + 6.5, eyeY - 3, PALETTE.ink, 1);
-    buf.line(cx + 0.5, eyeY + 3, cx + 6.5, eyeY + 3, PALETTE.ink, 1);
-    buf.line(cx + 0.5, eyeY - 2, cx + 0.5, eyeY + 2, PALETTE.ink, 1);
-    buf.line(cx + 6.8, eyeY - 2, cx + 6.8, eyeY + 2, PALETTE.ink, 1);
-    buf.line(cx - 0.5, eyeY, cx + 0.5, eyeY, PALETTE.ink, 1);
-  }
-
-  // Subtle grim/determined tiny mouth
-  buf.line(cx - 1.5, 23 + bob, cx + 2.5, 22.8 + bob, PALETTE.inkSoft, 1);
+  // Oversized expressive head & face
+  drawSurvivorHead(buf, charIndex, cx, 18 + bob, c, 0, 'grim');
 
   if (woundStage >= 1) {
     // Field bandage + fresh scratch across the cheek
@@ -1013,6 +1281,56 @@ function drawPixelSquare(hex: string, outlineHex?: string): THREE.CanvasTexture 
   return b.toTexture();
 }
 
+function drawBubbleParticle(): THREE.CanvasTexture {
+  const b = new PixelBuffer(12, 12);
+  b.ellipse(6, 6, 3.6, 3.6, PALETTE.waterLight, 190);
+  b.ellipse(6, 6, 2.5, 2.5, PALETTE.oceanCrest, 110);
+  b.rect(4, 4, 2, 2, PALETTE.paperWhite);
+  b.outline(PALETTE.waterDark, 1);
+  return b.toTexture();
+}
+
+function drawSwimRing(phase: 0 | 1): THREE.CanvasTexture {
+  const W = 48;
+  const H = 32;
+  const b = new PixelBuffer(W, H);
+  const cx = 24;
+  const cy = 16;
+  // Soft hand-inked oval foam ring matching shark wake aesthetic
+  const rxOuter = phase === 0 ? 18.5 : 20.5;
+  const ryOuter = phase === 0 ? 10.5 : 11.8;
+  const rxInner = rxOuter - 3.2;
+  const ryInner = ryOuter - 2.3;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const dx = x - cx;
+      const dy = y - cy;
+      const ang = Math.atan2(dy, dx);
+      // Slight storybook hand-drawn break gaps & wave wobble
+      const wob = Math.sin(ang * 3 + phase * 2.1) * 0.08 + Math.cos(ang * 5 - phase * 1.4) * 0.05;
+      const dOut = Math.hypot(dx / rxOuter, dy / ryOuter) + wob;
+      const dIn = Math.hypot(dx / rxInner, dy / ryInner) + wob;
+      if (dOut <= 1.0 && dIn >= 1.0) {
+        const gap = Math.sin(ang * 2.0 + phase * 1.6);
+        if (gap < -0.78) continue;
+        const core = dOut <= 0.94 && dIn >= 1.08;
+        const hex = core ? PALETTE.foamLight : PALETTE.foamMid;
+        const alpha = core ? 210 : 125;
+        b.set(x, y, hex, alpha);
+      }
+    }
+  }
+  // Tiny inner waterline sparkle arcs hugging torso
+  if (phase === 0) {
+    b.line(cx - 10, cy + 4, cx - 5, cy + 5, PALETTE.waterHi, 1);
+    b.line(cx + 5, cy - 5, cx + 10, cy - 4, PALETTE.waterHi, 1);
+  } else {
+    b.line(cx - 11, cy - 4, cx - 6, cy - 5, PALETTE.waterHi, 1);
+    b.line(cx + 6, cy + 5, cx + 11, cy + 4, PALETTE.waterHi, 1);
+  }
+  return b.toTexture();
+}
+
 function drawBadge(kind: 'meat' | 'water' | 'alert' | 'ingot' | 'net'): THREE.CanvasTexture {
   const b = new PixelBuffer(24, 24);
   if (kind === 'alert') {
@@ -1296,6 +1614,22 @@ export function buildSpriteLibrary(): SpriteLibrary {
     const ci1 = drawSurvivorFrame(i, 'idle1', 2);
     const cw0 = drawSurvivorFrame(i, 'walk0', 2);
     const cw1 = drawSurvivorFrame(i, 'walk1', 2);
+    const si0 = drawSurvivorFrame(i, 'swimIdle0');
+    const si1 = drawSurvivorFrame(i, 'swimIdle1');
+    const sm0 = drawSurvivorFrame(i, 'swimMove0');
+    const sm1 = drawSurvivorFrame(i, 'swimMove1');
+    const wsi0 = drawSurvivorFrame(i, 'swimIdle0', 1);
+    const wsi1 = drawSurvivorFrame(i, 'swimIdle1', 1);
+    const wsm0 = drawSurvivorFrame(i, 'swimMove0', 1);
+    const wsm1 = drawSurvivorFrame(i, 'swimMove1', 1);
+    const csi0 = drawSurvivorFrame(i, 'swimIdle0', 2);
+    const csi1 = drawSurvivorFrame(i, 'swimIdle1', 2);
+    const csm0 = drawSurvivorFrame(i, 'swimMove0', 2);
+    const csm1 = drawSurvivorFrame(i, 'swimMove1', 2);
+    const di0 = drawSurvivorFrame(i, 'diveIdle0');
+    const di1 = drawSurvivorFrame(i, 'diveIdle1');
+    const dm0 = drawSurvivorFrame(i, 'diveMove0');
+    const dm1 = drawSurvivorFrame(i, 'diveMove1');
     const dn = drawSurvivorFrame(i, 'downed');
     const fl = i0.makeFlashCopy();
     return {
@@ -1305,6 +1639,14 @@ export function buildSpriteLibrary(): SpriteLibrary {
       woundedWalk: [ww0.toTexture(), ww1.toTexture()],
       criticalIdle: [ci0.toTexture(), ci1.toTexture()],
       criticalWalk: [cw0.toTexture(), cw1.toTexture()],
+      swimIdle: [si0.toTexture(), si1.toTexture()],
+      swimMove: [sm0.toTexture(), sm1.toTexture()],
+      woundedSwimIdle: [wsi0.toTexture(), wsi1.toTexture()],
+      woundedSwimMove: [wsm0.toTexture(), wsm1.toTexture()],
+      criticalSwimIdle: [csi0.toTexture(), csi1.toTexture()],
+      criticalSwimMove: [csm0.toTexture(), csm1.toTexture()],
+      diveIdle: [di0.toTexture(), di1.toTexture()],
+      diveMove: [dm0.toTexture(), dm1.toTexture()],
       downed: dn.toTexture(),
       flash: fl.toTexture(),
       portraitCanvas: i0.toCanvas(2),
@@ -1427,6 +1769,8 @@ export function buildSpriteLibrary(): SpriteLibrary {
       particleFire: drawPixelSquare(PALETTE.fireMid, PALETTE.fireDark),
       particleWater: drawPixelSquare(PALETTE.waterLight, PALETTE.waterDark),
       particleMeat: drawPixelSquare(PALETTE.meatLight, PALETTE.meatDark),
+      particleBubble: drawBubbleParticle(),
+      swimRing: [drawSwimRing(0), drawSwimRing(1)],
       badgeMeat: drawBadge('meat'),
       badgeWater: drawBadge('water'),
       badgeAlert: drawBadge('alert'),

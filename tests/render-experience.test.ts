@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { RaftSimulation } from '../src/shared/simulation.js';
 import {
+  PLAYER_RADIUS,
   oceanWorldToLocal,
   sampleWaveHeight,
   tileKey,
@@ -17,6 +18,8 @@ import {
 import { sampleGroundInfo } from '../src/client/render/groundHeight.js';
 import { uprightBillboardScaleY } from '../src/client/render/uprightBillboard.js';
 import { addEdgeWall, removeEdgeWall } from '../src/shared/systems/walls.js';
+import { STATION_META } from '../src/shared/data/stations.js';
+import { getStationColliderRadius } from '../src/shared/systems/collision.js';
 import {
   LIGHT_CAPACITY_HIGH,
   LIGHT_CAPACITY_LOW_SPEC,
@@ -33,7 +36,7 @@ import {
   normalizeAngleRad,
   shortestAngleDelta,
 } from '../src/client/prediction.js';
-import type { GameSnapshot, IslandEntity, TileState } from '../src/shared/types.js';
+import type { GameSnapshot, IslandEntity, StationKind, TileState } from '../src/shared/types.js';
 import {
   STATION_INTERACT_RANGE,
   pickInteractableStation,
@@ -329,12 +332,13 @@ test('R4-C player collision keeps body clearance from walls and solid stations (
   assert.ok(p.x > 0.5, `edge wall must not block tile center walkway (got x=${p.x})`);
   removeEdgeWall(wallTile, 0);
 
-  // Solid station (chest) must block and keep sprite clearance too.
+  // Functional stations (e.g. chest) are freely walkable so deck movement stays unobstructed.
   wallTile.station = 'storageSmall';
+  assert.equal(getStationColliderRadius('storageSmall'), 0, 'functional station storageSmall should have no collider');
   p.x = start.x;
   p.z = start.z;
   for (let i = 0; i < 30; i++) sim.step(0.05);
-  assert.ok(p.x <= -0.23, `player must not walk through solid station (got x=${p.x})`);
+  assert.ok(p.x > tileToWorld(0, 0).x, `player must walk freely through chest (got x=${p.x})`);
 
   // Clean rainy noon stays below the darkness threshold so lights never paint daytime haze.
   const rainyNoon = sampleAmbient(
@@ -344,6 +348,52 @@ test('R4-C player collision keeps body clearance from walls and solid stations (
     0
   );
   assert.ok(rainyNoon.darkness <= 0.06, `rainy noon must stay clean daylight (darkness=${rainyNoon.darkness})`);
+});
+
+test('Station collider SSOT: all functional stations are walkable while edge walls keep solid collision', () => {
+  const sim = new RaftSimulation('STCL', 4243, 'creative');
+  sim.startGame();
+  const p = sim.addPlayer('p1', '通行测试', 0);
+
+  const centerTile = sim.tiles.get(tileKey(0, 0, 0))!;
+  const centerWorld = tileToWorld(0, 0);
+  const start = tileToWorld(-1, 0);
+  sim.setInput('p1', {
+    mx: 1,
+    mz: 0,
+    aimX: start.x + 5,
+    aimZ: start.z,
+    selectedHotbar: 0,
+    buildMode: 'none',
+    hookHeld: false,
+    interactHeld: false,
+  });
+
+  const allStations = Object.keys(STATION_META) as StationKind[];
+  for (const kind of allStations) {
+    assert.equal(getStationColliderRadius(kind), 0, `${kind} should have center colliderRadius 0`);
+    if (STATION_META[kind].isWall) continue;
+    centerTile.station = kind;
+    p.x = start.x;
+    p.z = start.z;
+    p.floor = 0;
+    p.inWater = false;
+    for (let i = 0; i < 20; i++) sim.step(0.05);
+    assert.ok(p.x > centerWorld.x, `player must walk straight through functional station ${kind} (got x=${p.x.toFixed(3)})`);
+  }
+
+  // Edge walls / closed doors / fences still strictly block movement across the wall plane.
+  centerTile.station = null;
+  for (const wallKind of ['wallWood', 'wallWindow', 'wallDoor', 'fence'] as const) {
+    addEdgeWall(centerTile, 3, wallKind);
+    p.x = start.x;
+    p.z = start.z;
+    p.floor = 0;
+    p.inWater = false;
+    for (let i = 0; i < 30; i++) sim.step(0.05);
+    assert.ok(p.x <= -0.575, `${wallKind} must keep blocking player body (got x=${p.x.toFixed(3)})`);
+    removeEdgeWall(centerTile, 3);
+  }
 });
 
 test('R6 light collection reads SSOT metadata, crops by capacity, clamps intensity, grades day/night', () => {

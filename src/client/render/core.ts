@@ -5,7 +5,6 @@ import {
   DEBRIS_PICKUP_RADIUS,
   DEMOLISH_CONFIG,
   ECONOMY_CONFIG,
-  HOOK_STATS,
   ITEMS,
   MAX_RAFT_RADIUS,
   PERF_CONFIG,
@@ -22,9 +21,12 @@ import {
   findAvailableFuel,
   formatDeficitsShort,
   formatRefundText,
+  getHookArcHeight,
+  getHookThrowDistance,
   getPlayerSwimBonus,
   isBlueprintUnlocked,
   oceanWorldToLocal,
+  sampleHookFlightHeight,
   sampleWaveHeight,
   sampleWaveSlope,
   tileKey,
@@ -91,7 +93,9 @@ import {
   buildSpriteLibrary,
   disposeCharacterSpriteCache,
   disposeItemSpriteCache,
-  getHandheldToolTexture,
+  disposeHandheldSpriteCache,
+  getHandheldToolSpec,
+  getHookProjectileTexture,
   getItemIconCanvas,
   getStationTexture,
   type SpriteLibrary,
@@ -126,12 +130,21 @@ interface PlayerVisual {
   body: THREE.Mesh;
   bodyMat: THREE.MeshBasicMaterial;
   shadow: THREE.Mesh;
+  shadowMat: THREE.MeshBasicMaterial;
+  swimRing: THREE.Mesh;
+  swimRingMat: THREE.MeshBasicMaterial;
   toolPivot: THREE.Group;
   toolMesh: THREE.Mesh;
   toolMat: THREE.MeshBasicMaterial;
   hookMesh: THREE.Mesh;
   hookMat: THREE.MeshBasicMaterial;
-  ropeBeads: THREE.Mesh[];
+  ropeSegs: THREE.Mesh[];
+  hookRenderX: number;
+  hookRenderY: number;
+  hookRenderZ: number;
+  hookSpin: number;
+  ropeSag: number;
+  hookActiveVis: boolean;
   labelEl: HTMLDivElement;
   tagRow: HTMLDivElement;
   tagDot: HTMLSpanElement;
@@ -145,6 +158,11 @@ interface PlayerVisual {
   renderX: number;
   renderY: number;
   renderZ: number;
+  wasInWater: boolean;
+  hasWaterState: boolean;
+  bubbleTimer: number;
+  swimStrokeSide: number;
+  swimPhaseLocal: number;
 }
 
 interface DebrisVisual {
@@ -228,8 +246,11 @@ export interface PerfStats {
   players: number;
 }
 
-const ROPE_SEGMENTS = 14;
+const ROPE_SEGMENTS = 28;
+const AIM_ARC_MAX_DASHES = 34;
+const AIM_ARC_SPACING = 0.68;
 const WORLD_Y_AXIS = new THREE.Vector3(0, 1, 0);
+const UNIT_X_AXIS = new THREE.Vector3(1, 0, 0);
 function normalizeYaw(a: number): number {
   const twoPi = Math.PI * 2;
   return ((a % twoPi) + twoPi) % twoPi;
@@ -304,9 +325,30 @@ export class GameRenderer {
   private ghostArrowMat: THREE.MeshBasicMaterial;
   private ghostSpriteGeoUpright!: THREE.BufferGeometry;
   private ghostSpriteGeoFlat!: THREE.BufferGeometry;
-  private aimArcLine: THREE.Line;
-  private aimArcGeo: THREE.BufferGeometry;
+  private aimArcGroup: THREE.Group;
+  private aimArcDashes: THREE.Mesh[] = [];
+  private aimArcDashOutlines: THREE.Mesh[] = [];
+  private aimArcGeo: THREE.BoxGeometry;
+  private aimArcOutlineGeo: THREE.BoxGeometry;
+  private aimArcFillMat: THREE.MeshBasicMaterial;
+  private aimArcOutlineMat: THREE.MeshBasicMaterial;
   private aimRing: THREE.Mesh;
+  private aimRingMat: THREE.MeshBasicMaterial;
+  private aimRingDot: THREE.Mesh;
+  private aimArcFadeAlpha = 0;
+  private aimArcWasCharging = false;
+  private aimArcLastStartX = 0;
+  private aimArcLastStartY = 0.72;
+  private aimArcLastStartZ = 0;
+  private aimArcLastEndX = 0;
+  private aimArcLastEndY = 0.1;
+  private aimArcLastEndZ = 0;
+  private aimArcLastDist = 2.4;
+  private activeHookHeads = new Map<string, { x: number; y: number; z: number }>();
+  private _tmpVecA = new THREE.Vector3();
+  private _tmpVecB = new THREE.Vector3();
+  private _tmpVecDir = new THREE.Vector3();
+  private _tmpQuat = new THREE.Quaternion();
   private hoverBadgeEl: HTMLDivElement;
   private lastHoverBadgeText = '';
   private lastHoverBadgeClass = '';
@@ -449,13 +491,14 @@ export class GameRenderer {
     g.translate(0, 0.9, 0);
     return g;
   })();
-  private playerToolGeo = (() => {
-    const g = new THREE.PlaneGeometry(1.05, 0.46);
-    g.translate(0.45, 0, 0);
-    return g;
-  })();
+  private playerToolGeo = new THREE.PlaneGeometry(1, 1);
   private playerShadowGeo = (() => {
     const g = new THREE.PlaneGeometry(1.05, 0.56);
+    g.rotateX(-Math.PI / 2);
+    return g;
+  })();
+  private playerSwimRingGeo = (() => {
+    const g = new THREE.PlaneGeometry(1.92, 1.28);
     g.rotateX(-Math.PI / 2);
     return g;
   })();
@@ -494,8 +537,9 @@ export class GameRenderer {
     depthWrite: false,
     side: THREE.DoubleSide,
   });
-  private ropeBeadGeo = new THREE.BoxGeometry(0.11, 0.11, 0.11);
-  private ropeBeadMat = new THREE.MeshBasicMaterial({ color: PALETTE.ropeHi });
+  private ropeSegGeo = new THREE.BoxGeometry(1, 0.072, 0.072);
+  private ropeMidMat = new THREE.MeshBasicMaterial({ color: PALETTE.ropeMid });
+  private ropeHiMat = new THREE.MeshBasicMaterial({ color: PALETTE.ropeHi });
   private particleGeo = new THREE.PlaneGeometry(0.18, 0.18);
 
   constructor(
@@ -549,12 +593,13 @@ export class GameRenderer {
       this.playerBodyGeo,
       this.playerToolGeo,
       this.playerShadowGeo,
+      this.playerSwimRingGeo,
       this.hookGeo,
       this.debrisGeoSmall,
       this.debrisGeoLarge,
       this.debrisShadowGeoSmall,
       this.debrisShadowGeoLarge,
-      this.ropeBeadGeo,
+      this.ropeSegGeo,
       this.particleGeo
     );
 
@@ -644,39 +689,62 @@ export class GameRenderer {
     this.ghostGroup.visible = false;
     this.scene.add(this.ghostGroup);
 
-    // Hook charging trajectory arc & landing ring
-    this.aimArcGeo = new THREE.BufferGeometry();
-    this.aimArcGeo.setAttribute(
-      'position',
-      new THREE.BufferAttribute(new Float32Array((ROPE_SEGMENTS + 1) * 3), 3)
-    );
-    this.aimArcLine = new THREE.Line(
-      this.aimArcGeo,
-      new THREE.LineDashedMaterial({
-        color: PALETTE.paperWhite,
-        dashSize: 0.45,
-        gapSize: 0.28,
-        linewidth: 2,
-      })
-    );
-    this.aimArcLine.visible = false;
-    this.scene.add(this.aimArcLine);
+    // Hook charging trajectory arc (crisp thickness-invariant flowing dashes + outline) & landing ring
+    this.aimArcGeo = new THREE.BoxGeometry(0.36, 0.055, 0.055);
+    this.aimArcOutlineGeo = new THREE.BoxGeometry(0.42, 0.095, 0.095);
+    this.aimArcFillMat = new THREE.MeshBasicMaterial({
+      color: PALETTE.paperWhite,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+    });
+    this.aimArcOutlineMat = new THREE.MeshBasicMaterial({
+      color: PALETTE.ink,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false,
+    });
+    this.aimArcGroup = new THREE.Group();
+    this.aimArcGroup.visible = false;
+    for (let i = 0; i < AIM_ARC_MAX_DASHES; i++) {
+      const outline = new THREE.Mesh(this.aimArcOutlineGeo, this.aimArcOutlineMat);
+      outline.visible = false;
+      const dash = new THREE.Mesh(this.aimArcGeo, this.aimArcFillMat);
+      dash.visible = false;
+      this.aimArcGroup.add(outline, dash);
+      this.aimArcDashOutlines.push(outline);
+      this.aimArcDashes.push(dash);
+    }
+    this.scene.add(this.aimArcGroup);
 
-    const ringGeo = new THREE.RingGeometry(0.45, 0.68, 20);
+    const ringGeo = new THREE.RingGeometry(0.44, 0.64, 24);
     ringGeo.rotateX(-Math.PI / 2);
-    this.aimRing = new THREE.Mesh(
-      ringGeo,
-      new THREE.MeshBasicMaterial({
-        color: PALETTE.paperWhite,
-        transparent: true,
-        opacity: 0.78,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      })
-    );
+    const dotGeo = new THREE.CircleGeometry(0.14, 14);
+    dotGeo.rotateX(-Math.PI / 2);
+    this.aimRingMat = new THREE.MeshBasicMaterial({
+      color: PALETTE.paperWhite,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.aimRing = new THREE.Mesh(ringGeo, this.aimRingMat);
+    this.aimRingDot = new THREE.Mesh(dotGeo, this.aimRingMat);
+    this.aimRingDot.position.y = 0.01;
+    this.aimRing.add(this.aimRingDot);
     this.aimRing.visible = false;
     this.scene.add(this.aimRing);
-    this.sharedGeometries.push(gGeo, this.ghostTriangleGeo, gsGeo, this.ghostFlatGeo, this.ghostArrowGeo, this.aimArcGeo, ringGeo);
+    this.sharedGeometries.push(
+      gGeo,
+      this.ghostTriangleGeo,
+      gsGeo,
+      this.ghostFlatGeo,
+      this.ghostArrowGeo,
+      this.aimArcGeo,
+      this.aimArcOutlineGeo,
+      ringGeo,
+      dotGeo
+    );
 
     this.hoverBadgeEl = document.createElement('div');
     this.hoverBadgeEl.className = 'hover-cost-badge';
@@ -1018,7 +1086,8 @@ export class GameRenderer {
 
     // Held tool cutout
     const toolPivot = new THREE.Group();
-    toolPivot.position.set(0.35, 0.72, 0.14);
+    toolPivot.visible = false;
+    toolPivot.position.set(0.39, 0.60, 0.15);
     const toolMat = new THREE.MeshBasicMaterial({
       map: this.sprites.tools.spear,
       alphaTest: 0.45,
@@ -1028,18 +1097,29 @@ export class GameRenderer {
     toolPivot.add(toolMesh);
     spritePivot.add(toolPivot);
 
-    // Shared shadow disc
-    const shadow = new THREE.Mesh(
-      this.playerShadowGeo,
-      this.getCachedTexMat(this.sprites.effects.shadow, {
-        transparent: true,
-        opacity: 0.75,
-        depthWrite: false,
-      })
-    );
+    // Per-player shadow disc (softened underwater when swimming)
+    const shadowMat = new THREE.MeshBasicMaterial({
+      map: this.sprites.effects.shadow,
+      transparent: true,
+      opacity: 0.75,
+      depthWrite: false,
+    });
+    const shadow = new THREE.Mesh(this.playerShadowGeo, shadowMat);
     shadow.position.y = 0.04;
 
-    group.add(shadow, spritePivot);
+    // Surface foam ring hugging the player's torso while swimming / treading water
+    const swimRingMat = new THREE.MeshBasicMaterial({
+      map: this.sprites.effects.swimRing[0],
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const swimRing = new THREE.Mesh(this.playerSwimRingGeo, swimRingMat);
+    swimRing.position.y = 0.06;
+    swimRing.visible = false;
+
+    group.add(shadow, swimRing, spritePivot);
     this.scene.add(group);
 
     // Flying grapple hook sprite & sagging rope
@@ -1052,13 +1132,13 @@ export class GameRenderer {
     hookMesh.visible = false;
     this.scene.add(hookMesh);
 
-    // Chunky pixelated hemp rope beads (visible in all WebGL browsers, unlike gl.lineWidth!)
-    const ropeBeads: THREE.Mesh[] = [];
+    // Continuous braided tangent-aligned hemp rope segments (zero gaps, full 3D pitch & yaw!)
+    const ropeSegs: THREE.Mesh[] = [];
     for (let i = 0; i < ROPE_SEGMENTS; i++) {
-      const bead = new THREE.Mesh(this.ropeBeadGeo, this.ropeBeadMat);
-      bead.visible = false;
-      this.scene.add(bead);
-      ropeBeads.push(bead);
+      const seg = new THREE.Mesh(this.ropeSegGeo, i % 2 === 0 ? this.ropeMidMat : this.ropeHiMat);
+      seg.visible = false;
+      this.scene.add(seg);
+      ropeSegs.push(seg);
     }
 
     // Persistent floating player name badge DOM (zero innerHTML rebuilds per frame!)
@@ -1093,12 +1173,21 @@ export class GameRenderer {
       body,
       bodyMat,
       shadow,
+      shadowMat,
+      swimRing,
+      swimRingMat,
       toolPivot,
       toolMesh,
       toolMat,
       hookMesh,
       hookMat,
-      ropeBeads,
+      ropeSegs,
+      hookRenderX: p.x,
+      hookRenderY: 0.72,
+      hookRenderZ: p.z,
+      hookSpin: 0,
+      ropeSag: 0,
+      hookActiveVis: false,
       labelEl,
       tagRow,
       tagDot,
@@ -1110,8 +1199,13 @@ export class GameRenderer {
       lastTagDot: '',
       charIndex: p.charIndex,
       renderX: p.x,
-      renderY: p.floor === 1 ? 2.38 : p.inWater ? -0.26 : 0.13,
+      renderY: p.floor === 1 ? 2.38 : p.inWater ? -0.5 : 0.13,
       renderZ: p.z,
+      wasInWater: p.inWater,
+      hasWaterState: false,
+      bubbleTimer: 0,
+      swimStrokeSide: 1,
+      swimPhaseLocal: p.charIndex * 1.1,
     };
     this.playerVisuals.set(p.id, vis);
     return vis;
@@ -2023,6 +2117,17 @@ export class GameRenderer {
         const k = `p_${p.id}`;
         aliveInterp.add(k);
         this.interp.push(k, snapshot.time, p.x, p.z, p.vx, p.vz);
+        if (p.hook.phase === 'flying' || p.hook.phase === 'reeling') {
+          const hk = `hook_${p.id}`;
+          aliveInterp.add(hk);
+          let hvx = 0;
+          let hvz = 0;
+          if (p.hook.phase === 'flying' && p.hook.flightDuration > 0.01) {
+            hvx = (p.hook.targetX - p.hook.startX) / p.hook.flightDuration;
+            hvz = (p.hook.targetZ - p.hook.startZ) / p.hook.flightDuration;
+          }
+          this.interp.push(hk, snapshot.time, p.hook.x, p.hook.z, hvx, hvz);
+        }
       }
       for (let i = 0; i < snapshot.debris.length; i++) {
         const d = snapshot.debris[i];
@@ -2486,6 +2591,7 @@ export class GameRenderer {
     // - Exact ground surface height (island disc top vs raft deck vs ocean water) prevents foot clipping!
     const alivePlayers = new Set<string>();
     this.playerTransforms.clear();
+    this.activeHookHeads.clear();
     const yBlend = 1 - Math.exp(-dt * 14);
     const playerUprightScaleY = uprightBillboardScaleY(this.camera);
     for (const p of snapshot.players) {
@@ -2544,36 +2650,93 @@ export class GameRenderer {
         nav: smoothNav,
         underwater: effInWater && effDiving,
       });
+      const isSurfaceSwim = effInWater && !effDiving && !p.downed;
+      const isUnderwaterDive = effInWater && effDiving && !p.downed;
+      // Exact vertical anchor so the pixel waterline at y_px=35 (0.50m above sprite bottom)
+      // sits flush on the 3D ocean surface wave height.
       const targetBaseY =
         effFloor === 1
           ? ground.y + 0.02
           : ground.kind === 'island' || ground.kind === 'terrace'
             ? ground.y + 0.04
             : ground.kind === 'underwater'
-              ? ground.y + 0.32
+              ? ground.y + 0.24
               : ground.kind === 'water'
-                ? ground.y - 0.26
+                ? p.downed
+                  ? ground.y - 0.16
+                  : ground.y - 0.50
                 : ground.y - 0.03;
       vis.renderY += (targetBaseY - vis.renderY) * yBlend;
 
-      const hop = isMoving && !p.downed ? Math.abs(Math.sin(effWalkPhase)) * 0.14 : 0;
+      // Water entry / exit splash transition feedback
+      if (!vis.hasWaterState) {
+        vis.wasInWater = effInWater;
+        vis.hasWaterState = true;
+      } else if (effInWater !== vis.wasInWater) {
+        vis.wasInWater = effInWater;
+        const splashWy = sampleWaveHeight(vis.renderX, vis.renderZ, t);
+        if (effInWater) {
+          this.ocean.addRipple(vis.renderX, vis.renderZ, t, 1.15);
+          this.spawnParticles(vis.renderX, splashWy + 0.14, vis.renderZ, 9, this.sprites.effects.particleFoam, 2.3, 3.0, 9.2, 1.05, 0.48);
+          this.spawnParticles(vis.renderX, splashWy + 0.2, vis.renderZ, 6, this.sprites.effects.particleWater, 1.8, 2.8, 9.5, 0.85, 0.44);
+          if (isMe || (localMe && Math.hypot(vis.renderX - localMe.x, vis.renderZ - localMe.z) < 16)) {
+            sound.playSplash();
+          }
+        } else {
+          this.ocean.addRipple(vis.renderX, vis.renderZ, t, 0.72);
+          this.spawnParticles(vis.renderX, splashWy + 0.1, vis.renderZ, 5, this.sprites.effects.particleWater, 1.2, 1.9, 8.8, 0.72, 0.36);
+        }
+      }
+
+      // Advance smooth local stroke phase for swimming (steady even on low-velocity remote players)
+      const swimRate = isMoving ? (isUnderwaterDive ? 5.6 : 6.4) : isUnderwaterDive ? 1.8 : 2.5;
+      if (isSurfaceSwim || isUnderwaterDive) {
+        vis.swimPhaseLocal += dt * swimRate;
+      }
+
+      // Grounded vertical bounce on land; buoyant wave bobbing in water (NO walking hops in sea!)
+      const bobOffset = p.downed
+        ? 0
+        : isSurfaceSwim
+          ? isMoving
+            ? Math.sin(vis.swimPhaseLocal * 1.4) * 0.032
+            : Math.sin(t * 2.7 + p.charIndex * 1.3) * 0.045
+          : isUnderwaterDive
+            ? Math.sin(t * 2.1 + vis.swimPhaseLocal * 0.35 + p.charIndex) * 0.075
+            : isMoving
+              ? Math.abs(Math.sin(effWalkPhase)) * 0.14
+              : 0;
+
+      // Subtle squash & stretch for lively land breathing/stepping & streamlined swim glide
+      let scaleXMag = 1;
+      let scaleYMag = 1;
+      if (!p.downed) {
+        if (isSurfaceSwim) {
+          scaleXMag = isMoving ? 1.03 + Math.sin(vis.swimPhaseLocal) * 0.025 : 1 + Math.sin(t * 2.6 + p.charIndex) * 0.015;
+          scaleYMag = isMoving ? 0.98 - Math.sin(vis.swimPhaseLocal) * 0.02 : 1 - Math.sin(t * 2.6 + p.charIndex) * 0.012;
+        } else if (isUnderwaterDive) {
+          scaleXMag = isMoving ? 1.06 + Math.sin(vis.swimPhaseLocal) * 0.025 : 1 + Math.sin(t * 2.0 + p.charIndex) * 0.02;
+          scaleYMag = isMoving ? 0.95 - Math.sin(vis.swimPhaseLocal) * 0.02 : 1 - Math.sin(t * 2.0 + p.charIndex) * 0.015;
+        } else if (isMoving) {
+          const stepPulse = Math.abs(Math.sin(effWalkPhase));
+          scaleXMag = 1.04 - stepPulse * 0.06;
+          scaleYMag = 0.96 + stepPulse * 0.07;
+        } else {
+          const breath = Math.sin(t * 2.5 + p.charIndex * 1.4);
+          scaleXMag = 1 - breath * 0.012;
+          scaleYMag = 1 + breath * 0.018;
+        }
+      }
+
       // Screen-space facing: transform local aim angle into the rotated camera frame so the
       // character keeps facing the pointer (mirroring correctly at every orbit yaw).
       const scrAimX = Math.cos(effAimAngle + camYaw);
       const renderFacing = Math.abs(scrAimX) > 0.08 ? (scrAimX >= 0 ? 1 : -1) : effFacingX >= 0 ? 1 : -1;
       effFacingX = renderFacing;
-      vis.group.position.set(vis.renderX, vis.renderY + hop, vis.renderZ);
+      vis.group.position.set(vis.renderX, vis.renderY + bobOffset, vis.renderZ);
       // Upright vertical body plane (no camera-pitch tilt) so walls never depth-clip the head;
       // Y compensation preserves exact on-screen sprite height.
       vis.group.scale.set(1, playerUprightScaleY, 1);
-      this.playerTransforms.set(p.id, {
-        x: vis.renderX,
-        y: vis.renderY + hop,
-        z: vis.renderZ,
-        facingX: effFacingX,
-        floor: effFloor,
-        inWater: effInWater,
-      });
 
       // Upright billboard with Don't Starve paper sway: yaw to face the orbit camera (no pitch tilt).
       vis.spritePivot.quaternion.setFromAxisAngle(WORLD_Y_AXIS, camYaw);
@@ -2583,6 +2746,26 @@ export class GameRenderer {
         vis.bodyMat.map = charSet.flash;
       } else if (p.downed) {
         vis.bodyMat.map = charSet.downed;
+      } else if (isUnderwaterDive) {
+        const frameIdx = Math.floor(vis.swimPhaseLocal / 1.55) % 2;
+        vis.bodyMat.map = isMoving ? charSet.diveMove[frameIdx] : charSet.diveIdle[frameIdx];
+      } else if (isSurfaceSwim) {
+        const frameIdx = Math.floor(vis.swimPhaseLocal / 1.5) % 2;
+        if (isMoving) {
+          vis.bodyMat.map =
+            injuryStage === 2
+              ? charSet.criticalSwimMove[frameIdx]
+              : injuryStage === 1
+                ? charSet.woundedSwimMove[frameIdx]
+                : charSet.swimMove[frameIdx];
+        } else {
+          vis.bodyMat.map =
+            injuryStage === 2
+              ? charSet.criticalSwimIdle[frameIdx]
+              : injuryStage === 1
+                ? charSet.woundedSwimIdle[frameIdx]
+                : charSet.swimIdle[frameIdx];
+        }
       } else if (isMoving) {
         const frameIdx = Math.floor(effWalkPhase / 1.8) % 2;
         vis.bodyMat.map =
@@ -2607,148 +2790,425 @@ export class GameRenderer {
         vis.reviveRing.scale.setScalar(0.62 + prog * 0.52 + Math.sin(t * 9) * 0.04);
         vis.reviveRingMat.opacity = 0.34 + prog * 0.5 + Math.sin(t * 11) * 0.06;
       }
-      vis.body.scale.x = renderFacing;
+      vis.body.scale.set(renderFacing * scaleXMag, scaleYMag, 1);
+
       const swayZ = p.downed
         ? 0
-        : isMoving
-          ? Math.sin(effWalkPhase) * 0.11
-          : Math.sin(t * 2.1 + p.charIndex * 1.7) * 0.04;
+        : isUnderwaterDive
+          ? -renderFacing * (isMoving ? 0.14 : 0.03) + Math.sin(vis.swimPhaseLocal * 0.9) * (isMoving ? 0.07 : 0.04)
+          : isSurfaceSwim
+            ? -renderFacing * (isMoving ? 0.11 : 0.0) + Math.sin(vis.swimPhaseLocal * 1.0) * (isMoving ? 0.095 : 0.045)
+            : isMoving
+              ? -renderFacing * 0.045 + Math.sin(effWalkPhase) * 0.105
+              : Math.sin(t * 2.1 + p.charIndex * 1.7) * 0.035;
       vis.spritePivot.rotateZ(swayZ);
 
-      // Swim ripples
-      if (effInWater && !p.downed) {
+      this.playerTransforms.set(p.id, {
+        x: vis.renderX,
+        y: vis.renderY + bobOffset,
+        z: vis.renderZ,
+        facingX: effFacingX,
+        floor: effFloor,
+        inWater: effInWater,
+        diving: effDiving,
+        moving: isMoving,
+        swayZ,
+        scaleX: scaleXMag,
+        scaleY: scaleYMag,
+      });
+
+      // Surface foam ring & submerged shadow feedback
+      const seaY = sampleWaveHeight(vis.renderX, vis.renderZ, t);
+      const localSeaOffset = (seaY - (vis.renderY + bobOffset)) / Math.max(0.25, playerUprightScaleY);
+      if (isSurfaceSwim) {
+        vis.shadowMat.opacity = 0.32;
+        vis.shadow.position.y = Math.max(-0.2, localSeaOffset - 0.06);
+        vis.shadow.scale.set(isMoving ? 1.18 : 1.04, 1, isMoving ? 1.02 : 0.95);
+
+        vis.swimRing.visible = true;
+        const ringFrame = Math.floor(t * (isMoving ? 4.8 : 2.1) + p.charIndex) % 2;
+        vis.swimRingMat.map = this.sprites.effects.swimRing[ringFrame];
+        vis.swimRingMat.opacity = (isMoving ? 0.88 : 0.62) + Math.sin(t * 5.2 + p.charIndex) * 0.08;
+        vis.swimRing.position.y = localSeaOffset + 0.045;
+        const pulse = isMoving ? 1.08 + Math.sin(t * 7.5 + p.charIndex) * 0.09 : 0.86 + Math.sin(t * 2.8 + p.charIndex) * 0.06;
+        vis.swimRing.scale.set(pulse * (isMoving ? 1.12 : 0.96), 1, pulse * (isMoving ? 0.96 : 0.92));
+        vis.swimRing.rotation.y = isMoving ? Math.sin(t * 3.1) * 0.14 : t * 0.25;
+      } else if (isUnderwaterDive) {
+        vis.shadowMat.opacity = 0.42;
+        vis.shadow.position.y = -0.02;
+        vis.shadow.scale.set(1.22, 1, 0.9);
+        vis.swimRing.visible = false;
+      } else {
+        vis.shadowMat.opacity = 0.75;
+        vis.shadow.position.y = 0.04;
+        vis.shadow.scale.set(1, 1, 1);
+        vis.swimRing.visible = false;
+      }
+
+      // Swim wake ripples, stroke spray & underwater bubbles
+      if (isSurfaceSwim) {
         const last = this.playerRippleTimers.get(p.id) || 0;
-        if (t - last > 0.52) {
+        const rippleInterval = isMoving ? 0.28 : 0.78;
+        if (t - last > rippleInterval) {
           this.playerRippleTimers.set(p.id, t);
-          this.ocean.addRipple(vis.renderX, vis.renderZ, t, 0.55);
+          if (isMoving) {
+            vis.swimStrokeSide *= -1;
+            const sideAng = effAimAngle + (vis.swimStrokeSide * Math.PI) / 2;
+            const rx = vis.renderX - Math.cos(effAimAngle) * 0.28 + Math.cos(sideAng) * 0.22;
+            const rz = vis.renderZ - Math.sin(effAimAngle) * 0.28 + Math.sin(sideAng) * 0.22;
+            this.ocean.addRipple(rx, rz, t, 0.62);
+            this.spawnParticles(rx, seaY + 0.08, rz, 2, this.sprites.effects.particleFoam, 0.9, 1.35, 6.2, 0.75, 0.36);
+            if (!this.lowSpecMode) {
+              this.spawnParticles(rx, seaY + 0.1, rz, 1, this.sprites.effects.particleWater, 0.7, 1.5, 7.8, 0.58, 0.32);
+            }
+          } else {
+            this.ocean.addRipple(vis.renderX, vis.renderZ, t, 0.42);
+          }
+        }
+      } else if (isUnderwaterDive) {
+        vis.bubbleTimer += dt;
+        const bubbleInterval = isMoving ? 0.2 : 0.62;
+        if (vis.bubbleTimer >= bubbleInterval) {
+          vis.bubbleTimer = 0;
+          const bx = vis.renderX + (Math.random() - 0.5) * 0.35;
+          const bz = vis.renderZ + (Math.random() - 0.5) * 0.35;
+          this.spawnParticles(
+            bx,
+            vis.renderY + 0.65,
+            bz,
+            isMoving ? 2 : 1,
+            this.sprites.effects.particleBubble,
+            0.35,
+            1.15,
+            -0.9,
+            0.56,
+            0.68
+          );
         }
       }
 
-      // Held tool display driven by real hotbar item slot
+      // Held tool display driven by real hotbar item slot (native aspect ratio & grip-anchored!)
       const held = p.buildMode === 'none' ? p.inventory[p.selectedHotbar] : null;
-      const isSpear =
-        held &&
-        (held.itemId === 'spearWood' ||
-          held.itemId === 'spearMetal' ||
-          held.itemId === 'spearTitanium' ||
-          held.itemId === 'machete');
+      const toolSpec = held ? getHandheldToolSpec(held.itemId) : null;
       const isHook =
         held &&
         (held.itemId === 'hookPlastic' ||
           held.itemId === 'hookScrap' ||
           held.itemId === 'hookTitanium');
-      const isScrapHook = held?.itemId === 'hookScrap' || held?.itemId === 'hookTitanium';
-      const genericToolTex = held ? getHandheldToolTexture(held.itemId) : null;
+      const isFishingRod =
+        held && (held.itemId === 'fishingRodWood' || held.itemId === 'fishingRodMetal');
 
-      if (!p.downed && isSpear) {
+      const swimToolDrop = isSurfaceSwim ? -0.06 : isUnderwaterDive ? -0.02 : 0;
+      const swimStrokeBob = (isSurfaceSwim || isUnderwaterDive) && isMoving ? Math.sin(vis.swimPhaseLocal) * 0.14 : 0;
+      const handAnchorY = 0.60 + swimToolDrop;
+      const handAnchorX = effFacingX * 0.39;
+      const handAnchorZ = 0.15;
+
+      if (!p.downed && toolSpec && !(isHook && effHook.phase !== 'idle')) {
         vis.toolPivot.visible = true;
-        vis.toolMat.map =
-          held.itemId === 'spearWood'
-            ? this.sprites.tools.spear
-            : held.itemId === 'spearMetal'
-              ? this.sprites.tools.spearMetal
-              : (genericToolTex ?? this.sprites.tools.spearMetal);
-        const thrust = effSpearSwing > 0 ? Math.sin((effSpearSwing / 0.24) * Math.PI) * 0.78 : 0;
-        const aimScreenX = Math.cos(effAimAngle + camYaw);
-        const aimScreenY = -Math.sin(effAimAngle + camYaw) * 0.45;
-        const ang2d = Math.atan2(aimScreenY, aimScreenX);
-        vis.toolPivot.position.set(
-          Math.cos(ang2d) * (0.28 + thrust),
-          0.66 + Math.sin(ang2d) * (0.14 + thrust * 0.35),
-          0.14
+        const frameIdx =
+          toolSpec.textures.length > 1
+            ? Math.floor(t * 7.5 + p.charIndex * 1.3) % toolSpec.textures.length
+            : 0;
+        const nextTex = toolSpec.textures[frameIdx]!;
+        if (vis.toolMat.map !== nextTex) {
+          vis.toolMat.map = nextTex;
+          vis.toolMat.needsUpdate = true;
+        }
+
+        // Exact native aspect ratio + grip anchor aligned to (0,0) in toolPivot
+        vis.toolMesh.scale.set(toolSpec.width, toolSpec.height, 1);
+        vis.toolMesh.position.set(
+          (0.5 - toolSpec.pivotX) * toolSpec.width,
+          (0.5 - toolSpec.pivotY) * toolSpec.height,
+          0
         );
-        vis.toolPivot.rotation.z = ang2d;
-      } else if (!p.downed && isHook && effHook.phase === 'idle') {
-        vis.toolPivot.visible = true;
-        vis.toolMat.map =
-          held.itemId === 'hookTitanium'
-            ? (genericToolTex ?? this.sprites.tools.hookScrap)
-            : isScrapHook
-              ? this.sprites.tools.hookScrap
-              : this.sprites.tools.hook;
-        vis.toolPivot.position.set(effFacingX * 0.38, 0.65, 0.14);
-        vis.toolPivot.rotation.z = effFacingX * 0.3 + Math.sin(t * 3) * 0.08;
-      } else if (!p.downed && genericToolTex) {
-        vis.toolPivot.visible = true;
-        vis.toolMat.map = genericToolTex;
-        vis.toolPivot.position.set(effFacingX * 0.42, 0.68, 0.16);
-        vis.toolPivot.rotation.z = effFacingX * 0.22 + Math.sin(t * 3.5) * 0.07;
+
+        const breathBob = isMoving
+          ? Math.sin(effWalkPhase) * 0.03
+          : Math.sin(t * 2.5 + p.charIndex * 1.4) * 0.02;
+
+        if ((isSurfaceSwim || isUnderwaterDive) && isMoving && toolSpec.holdMode !== 'thrust') {
+          // Tuck tool neatly along trailing side while swimming so it doesn't poke stiffly ahead
+          vis.toolPivot.position.set(-effFacingX * 0.14, handAnchorY - 0.04, -0.08);
+          vis.toolPivot.scale.set(effFacingX, 1, 1);
+          vis.toolPivot.rotation.z = effFacingX * 0.85 + swimStrokeBob * 0.8;
+        } else if (toolSpec.holdMode === 'thrust') {
+          const thrust = effSpearSwing > 0 ? Math.sin((effSpearSwing / 0.24) * Math.PI) * 0.72 : 0;
+          const aimScreenX = Math.cos(effAimAngle + camYaw);
+          const aimScreenY = -Math.sin(effAimAngle + camYaw) * 0.45;
+          const ang2d = Math.atan2(aimScreenY, aimScreenX);
+          // Flip vertically when aiming left so spear/machete bevels & pennants stay upright!
+          const aimLeft = Math.cos(ang2d) < 0;
+          vis.toolPivot.scale.set(1, aimLeft ? -1 : 1, 1);
+          vis.toolPivot.position.set(
+            Math.cos(ang2d) * (0.30 + thrust),
+            handAnchorY + Math.sin(ang2d) * (0.14 + thrust * 0.35),
+            handAnchorZ
+          );
+          vis.toolPivot.rotation.z = ang2d + (effSpearSwing > 0 ? 0 : swimStrokeBob * 0.3);
+        } else if (toolSpec.holdMode === 'aim') {
+          const aimScreenX = Math.cos(effAimAngle + camYaw);
+          const aimScreenY = -Math.sin(effAimAngle + camYaw) * 0.35;
+          const ang2d = Math.atan2(aimScreenY, aimScreenX);
+          const aimLeft = Math.cos(ang2d) < 0;
+          vis.toolPivot.scale.set(1, aimLeft ? -1 : 1, 1);
+          vis.toolPivot.position.set(
+            Math.cos(ang2d) * 0.34,
+            handAnchorY + Math.sin(ang2d) * 0.12 + breathBob,
+            handAnchorZ
+          );
+          vis.toolPivot.rotation.z = ang2d;
+        } else if (toolSpec.holdMode === 'hook') {
+          vis.toolPivot.scale.set(effFacingX, 1, 1);
+          vis.toolPivot.position.set(handAnchorX, handAnchorY + breathBob, handAnchorZ);
+          vis.toolPivot.rotation.z = effFacingX * (toolSpec.restAngle + Math.sin(t * 2.8 + p.charIndex) * 0.06);
+        } else if (toolSpec.holdMode === 'upright') {
+          // Torch stands upright with warm flicker sway
+          vis.toolPivot.scale.set(effFacingX, 1, 1);
+          vis.toolPivot.position.set(handAnchorX, handAnchorY + 0.04 + breathBob, handAnchorZ);
+          vis.toolPivot.rotation.z = effFacingX * (toolSpec.restAngle + Math.sin(t * 4.2 + p.charIndex) * 0.045);
+        } else if (toolSpec.holdMode === 'rod') {
+          // Fishing rod dips slightly while line is cast
+          const castDip = isFishingRod && p.fishing && p.fishing.phase !== 'none' ? -0.14 : 0;
+          vis.toolPivot.scale.set(effFacingX, 1, 1);
+          vis.toolPivot.position.set(handAnchorX * 0.94, handAnchorY + breathBob, handAnchorZ);
+          vis.toolPivot.rotation.z = effFacingX * (toolSpec.restAngle + castDip + Math.sin(t * 2.2 + p.charIndex) * 0.04);
+        } else if (toolSpec.holdMode === 'scan') {
+          // Metal detector sweeps gently side to side
+          vis.toolPivot.scale.set(effFacingX, 1, 1);
+          vis.toolPivot.position.set(handAnchorX * 0.96, handAnchorY + breathBob, handAnchorZ);
+          vis.toolPivot.rotation.z = effFacingX * (Math.sin(t * 3.8 + p.charIndex) * 0.14);
+        } else {
+          // Carry tools (axes, shovel, paddle, shears, sweepNet, paintBrush)
+          const walkSwing = isMoving ? Math.sin(effWalkPhase) * 0.12 : Math.sin(t * 2.6 + p.charIndex) * 0.04;
+          const useSwing = effSpearSwing > 0 ? Math.sin((effSpearSwing / 0.24) * Math.PI) * 0.85 : 0;
+          vis.toolPivot.scale.set(effFacingX, 1, 1);
+          vis.toolPivot.position.set(handAnchorX, handAnchorY + breathBob, handAnchorZ);
+          vis.toolPivot.rotation.z = effFacingX * (toolSpec.restAngle + walkSwing - useSwing);
+        }
       } else {
         vis.toolPivot.visible = false;
       }
 
-      // Hook flight & sagging rope (uses predicted hook for local player = frame-0 responsiveness!)
+      // Hook flight & continuous braided rope (predicted for local, buffered-interpolated for remote)
       if (effHook.phase === 'flying' || effHook.phase === 'reeling') {
-        vis.hookMesh.visible = true;
-        vis.hookMat.map = isScrapHook ? this.sprites.tools.hookScrap : this.sprites.tools.hook;
-        const hWy = sampleWaveHeight(effHook.x, effHook.z, t);
-        const hy = effHook.phase === 'flying' ? hWy + effHook.y : hWy + 0.08;
-        vis.hookMesh.position.set(effHook.x, hy, effHook.z);
-        vis.hookMesh.quaternion.copy(this.camera.quaternion);
-        vis.hookMesh.rotateZ(effHook.phase === 'flying' ? this.localTime * 14 : 0);
+        const hookTex = getHookProjectileTexture(held?.itemId ?? 'hookPlastic');
+        if (vis.hookMat.map !== hookTex) {
+          vis.hookMat.map = hookTex;
+          vis.hookMat.needsUpdate = true;
+        }
 
-        // Update chunky rope beads with natural sag
-        const sx = vis.renderX;
+        let hx = effHook.x;
+        let hz = effHook.z;
+        if (!isMe) {
+          const hs = this.interp.sample(`hook_${p.id}`, t, effHook.x, effHook.z);
+          hx = hs.x;
+          hz = hs.z;
+        }
+        const hWy = sampleWaveHeight(hx, hz, t);
+        const targetHy = effHook.phase === 'flying' ? hWy + effHook.y : hWy + 0.08;
+        if (!vis.hookActiveVis) {
+          vis.hookRenderX = hx;
+          vis.hookRenderY = targetHy;
+          vis.hookRenderZ = hz;
+          vis.hookSpin = 0;
+        } else {
+          vis.hookRenderX = hx;
+          vis.hookRenderZ = hz;
+          vis.hookRenderY += (targetHy - vis.hookRenderY) * (1 - Math.exp(-dt * (effHook.phase === 'flying' ? 28 : 16)));
+        }
+
+        vis.hookMesh.visible = true;
+        vis.hookMesh.position.set(vis.hookRenderX, vis.hookRenderY, vis.hookRenderZ);
+        vis.hookMesh.quaternion.copy(this.camera.quaternion);
+        if (effHook.phase === 'flying') {
+          vis.hookSpin += dt * 13.5;
+        } else {
+          // Smoothly unwind spin when landing instead of snapping to 0
+          const rem = ((vis.hookSpin % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+          const signed = rem > Math.PI ? rem - Math.PI * 2 : rem;
+          vis.hookSpin -= signed * (1 - Math.exp(-dt * 12));
+        }
+        vis.hookMesh.rotateZ(vis.hookSpin);
+        this.activeHookHeads.set(p.id, { x: vis.hookRenderX, y: vis.hookRenderY, z: vis.hookRenderZ });
+
+        // Anchor rope start to character's casting hand side
+        const rawDx = vis.hookRenderX - vis.renderX;
+        const rawDz = vis.hookRenderZ - vis.renderZ;
+        const rawDist = Math.hypot(rawDx, rawDz) || 1;
+        const sx = vis.renderX + (rawDx / rawDist) * 0.24;
         const sy = vis.renderY + 0.72;
-        const sz = vis.renderZ;
-        const dx = effHook.x - sx;
-        const dz = effHook.z - sz;
-        const horizAng = Math.atan2(dz, dx);
-        const beadLen = Math.max(0.2, Math.hypot(dx, dz) / ROPE_SEGMENTS);
+        const sz = vis.renderZ + (rawDz / rawDist) * 0.24;
+        const ex = vis.hookRenderX;
+        const ey = vis.hookRenderY;
+        const ez = vis.hookRenderZ;
+        const dx = ex - sx;
+        const dz = ez - sz;
+        const dy = ey - sy;
+        const horizDist = Math.hypot(dx, dz);
+
+        // Smoothly damp rope sag between flying whip bow (+) and reeling taut dip (-)
+        const targetSag =
+          effHook.phase === 'flying'
+            ? Math.min(0.42, horizDist * 0.028)
+            : -Math.min(0.48, 0.14 + horizDist * 0.022);
+        vis.ropeSag = !vis.hookActiveVis
+          ? targetSag
+          : vis.ropeSag + (targetSag - vis.ropeSag) * (1 - Math.exp(-dt * 12));
+        vis.hookActiveVis = true;
+
+        const minWaterClear = hWy + 0.05;
+        let prevX = sx;
+        let prevY = sy;
+        let prevZ = sz;
         for (let i = 0; i < ROPE_SEGMENTS; i++) {
-          const u = (i + 0.5) / ROPE_SEGMENTS;
-          const sag =
-            effHook.phase === 'flying'
-              ? Math.sin(u * Math.PI) * 0.5
-              : Math.sin(u * Math.PI) * -0.18;
-          const bead = vis.ropeBeads[i];
-          bead.visible = true;
-          bead.position.set(
-            sx + dx * u,
-            sy + (hy - sy) * u + sag,
-            sz + dz * u
-          );
-          bead.rotation.set(0, -horizAng, 0);
-          bead.scale.set(beadLen / 0.11 * 0.85, 0.9, 0.9);
+          const u = (i + 1) / ROPE_SEGMENTS;
+          const nx = sx + dx * u;
+          const nz = sz + dz * u;
+          const rawY = sy + dy * u + Math.sin(u * Math.PI) * vis.ropeSag;
+          const ny = effHook.phase === 'reeling' ? Math.max(minWaterClear, rawY) : rawY;
+
+          this._tmpVecA.set(prevX, prevY, prevZ);
+          this._tmpVecB.set(nx, ny, nz);
+          this._tmpVecDir.subVectors(this._tmpVecB, this._tmpVecA);
+          const segLen = this._tmpVecDir.length();
+          const seg = vis.ropeSegs[i];
+          if (segLen > 1e-4) {
+            this._tmpVecDir.multiplyScalar(1 / segLen);
+            this._tmpQuat.setFromUnitVectors(UNIT_X_AXIS, this._tmpVecDir);
+            seg.visible = true;
+            seg.position.addVectors(this._tmpVecA, this._tmpVecB).multiplyScalar(0.5);
+            seg.quaternion.copy(this._tmpQuat);
+            seg.scale.set(segLen * 1.1, 1, 1);
+          } else {
+            seg.visible = false;
+          }
+          prevX = nx;
+          prevY = ny;
+          prevZ = nz;
         }
       } else {
         vis.hookMesh.visible = false;
-        for (const bead of vis.ropeBeads) bead.visible = false;
+        vis.hookActiveVis = false;
+        for (const seg of vis.ropeSegs) seg.visible = false;
       }
 
-      // Local player charging aim arc
-      if (isMe && effHook.phase === 'charging' && !p.downed) {
-        const hStats =
-          held?.itemId === 'hookTitanium'
-            ? HOOK_STATS.hookTitanium
-            : isScrapHook
-              ? HOOK_STATS.hookScrap
-              : HOOK_STATS.hookPlastic;
-        const dist = hStats.minDist + (hStats.maxDist - hStats.minDist) * Math.max(0.14, effHook.charge);
-        const tx = vis.renderX + Math.cos(effAimAngle) * dist;
-        const tz = vis.renderZ + Math.sin(effAimAngle) * dist;
-        const arcH = Math.min(3.4, 0.9 + dist * 0.16);
-        const arr = this.aimArcGeo.attributes.position.array as Float32Array;
-        for (let i = 0; i <= ROPE_SEGMENTS; i++) {
-          const u = i / ROPE_SEGMENTS;
-          const ax = vis.renderX + (tx - vis.renderX) * u;
-          const az = vis.renderZ + (tz - vis.renderZ) * u;
-          const awy = sampleWaveHeight(ax, az, t);
-          arr[i * 3] = ax;
-          arr[i * 3 + 1] = awy + 0.65 * (1 - u) + Math.sin(u * Math.PI) * arcH;
-          arr[i * 3 + 2] = az;
-        }
-        this.aimArcGeo.attributes.position.needsUpdate = true;
-        this.aimArcLine.computeLineDistances();
-        this.aimArcLine.visible = true;
+      // Local player charging aim arc: flowing thickness-invariant SSOT dashes + smooth release fade-out
+      if (isMe) {
+        const chargingNow = effHook.phase === 'charging' && !p.downed;
+        if (chargingNow) {
+          const hId =
+            held?.itemId === 'hookTitanium'
+              ? 'hookTitanium'
+              : held?.itemId === 'hookScrap'
+                ? 'hookScrap'
+                : 'hookPlastic';
+          const dist = getHookThrowDistance(hId, effHook.charge);
+          const cosA = Math.cos(effAimAngle);
+          const sinA = Math.sin(effAimAngle);
+          const sx = vis.renderX + cosA * 0.24;
+          const sy = vis.renderY + 0.72;
+          const sz = vis.renderZ + sinA * 0.24;
+          const tx = vis.renderX + cosA * dist;
+          const tz = vis.renderZ + sinA * dist;
+          const ey = sampleWaveHeight(tx, tz, t) + 0.1;
 
-        const rWy = sampleWaveHeight(tx, tz, t);
-        this.aimRing.position.set(tx, rWy + 0.14, tz);
-        this.aimRing.scale.setScalar(0.9 + Math.sin(this.localTime * 10) * 0.1);
-        this.aimRing.visible = true;
-      } else if (isMe) {
-        this.aimArcLine.visible = false;
-        this.aimRing.visible = false;
+          this.aimArcLastStartX = sx;
+          this.aimArcLastStartY = sy;
+          this.aimArcLastStartZ = sz;
+          this.aimArcLastEndX = tx;
+          this.aimArcLastEndY = ey;
+          this.aimArcLastEndZ = tz;
+          this.aimArcLastDist = dist;
+          this.aimArcFadeAlpha = 1;
+          this.aimArcWasCharging = true;
+        } else if (this.aimArcWasCharging) {
+          this.aimArcFadeAlpha = Math.max(0, this.aimArcFadeAlpha - dt / 0.16);
+          if (this.aimArcFadeAlpha <= 0.01) {
+            this.aimArcWasCharging = false;
+          }
+        }
+
+        if (this.aimArcFadeAlpha > 0.01) {
+          const alpha = this.aimArcFadeAlpha;
+          const sx = this.aimArcLastStartX;
+          const sy = this.aimArcLastStartY;
+          const sz = this.aimArcLastStartZ;
+          const tx = this.aimArcLastEndX;
+          const ty = this.aimArcLastEndY;
+          const tz = this.aimArcLastEndZ;
+          const dist = this.aimArcLastDist;
+          const arcH = getHookArcHeight(dist);
+
+          // Number of dashes scales with throw distance so dash size/spacing stays rock-steady!
+          const dashCount = Math.max(3, Math.min(AIM_ARC_MAX_DASHES, Math.ceil(dist / AIM_ARC_SPACING)));
+          const flow = chargingNow ? (this.localTime * 1.85) % 1 : 0;
+
+          this.aimArcFillMat.opacity = 0.92 * alpha;
+          this.aimArcOutlineMat.opacity = 0.52 * alpha;
+          this.aimRingMat.opacity = 0.85 * alpha;
+          this.aimArcGroup.visible = true;
+
+          for (let i = 0; i < AIM_ARC_MAX_DASHES; i++) {
+            const dash = this.aimArcDashes[i];
+            const outline = this.aimArcDashOutlines[i];
+            if (i >= dashCount) {
+              dash.visible = false;
+              outline.visible = false;
+              continue;
+            }
+            const u = (i + flow) / dashCount;
+            if (u <= 0.01 || u >= 0.99) {
+              dash.visible = false;
+              outline.visible = false;
+              continue;
+            }
+            const u0 = Math.max(0, u - 0.018);
+            const u1 = Math.min(1, u + 0.018);
+            const px = sx + (tx - sx) * u;
+            const pz = sz + (tz - sz) * u;
+            const py = sampleHookFlightHeight(u, arcH, sy, ty);
+
+            this._tmpVecA.set(
+              sx + (tx - sx) * u0,
+              sampleHookFlightHeight(u0, arcH, sy, ty),
+              sz + (tz - sz) * u0
+            );
+            this._tmpVecB.set(
+              sx + (tx - sx) * u1,
+              sampleHookFlightHeight(u1, arcH, sy, ty),
+              sz + (tz - sz) * u1
+            );
+            this._tmpVecDir.subVectors(this._tmpVecB, this._tmpVecA);
+            const dl = this._tmpVecDir.length();
+            if (dl > 1e-4) {
+              this._tmpVecDir.multiplyScalar(1 / dl);
+              this._tmpQuat.setFromUnitVectors(UNIT_X_AXIS, this._tmpVecDir);
+              const edgeFade = Math.min(1, Math.min(u, 1 - u) / 0.12);
+              const sc = 0.5 + edgeFade * 0.5;
+              dash.visible = true;
+              outline.visible = true;
+              dash.position.set(px, py, pz);
+              dash.quaternion.copy(this._tmpQuat);
+              dash.scale.set(sc, sc, sc);
+              outline.position.set(px, py, pz);
+              outline.quaternion.copy(this._tmpQuat);
+              outline.scale.set(sc, sc, sc);
+            } else {
+              dash.visible = false;
+              outline.visible = false;
+            }
+          }
+
+          this.aimRing.position.set(tx, ty + 0.04, tz);
+          const pulse = chargingNow ? 0.92 + Math.sin(this.localTime * 9) * 0.08 : 1 + (1 - alpha) * 0.35;
+          this.aimRing.scale.setScalar(pulse);
+          this.aimRing.visible = true;
+        } else {
+          this.aimArcGroup.visible = false;
+          this.aimRing.visible = false;
+        }
       }
 
       // Hover-only floating player name badge (forced only via /op debug overlay toggle)
@@ -2800,14 +3260,31 @@ export class GameRenderer {
       if (!alivePlayers.has(id)) {
         this.scene.remove(vis.group);
         this.scene.remove(vis.hookMesh);
-        for (const bead of vis.ropeBeads) this.scene.remove(bead);
+        for (const seg of vis.ropeSegs) this.scene.remove(seg);
         vis.bodyMat.dispose();
+        vis.shadowMat.dispose();
+        vis.swimRingMat.dispose();
         vis.toolMat.dispose();
         vis.hookMat.dispose();
         vis.reviveRingMat.dispose();
         vis.labelEl.remove();
         this.playerRippleTimers.delete(id);
         this.playerVisuals.delete(id);
+      }
+    }
+
+    // Lock snagged debris straight onto the smoothed/predicted hook head (eliminates ~100ms lag gap!)
+    if (this.activeHookHeads.size > 0) {
+      for (const d of snapshot.debris) {
+        if (!d.hookedBy) continue;
+        const head = this.activeHookHeads.get(d.hookedBy);
+        if (!head) continue;
+        const dVis = this.debrisVisuals.get(d.id);
+        if (!dVis) continue;
+        dVis.renderX = head.x;
+        dVis.renderZ = head.z;
+        const bob = Math.sin(t * 2.2 + d.swayPhase) * 0.04;
+        dVis.group.position.set(head.x, head.y - 0.05 + bob, head.z);
       }
     }
 
@@ -3399,19 +3876,19 @@ export class GameRenderer {
           }
         } else if (tile.station === 'grillAdv' || tile.station === 'electricGrill') {
           if (tile.stationState === 'ready') {
-            label = '取烤肉';
-          } else if (tile.stationCount < 2) {
+            label = '取烤熟';
+          } else if (tile.stationCount < 3) {
             if (tile.station === 'electricGrill' && tile.stationBattery <= 0) {
               label = '装入电池';
               muted = true;
             } else if (!hasMeat) {
-              label = '烤肉·缺肉';
+              label = '烤制·缺料';
               muted = true;
             } else if (tile.station === 'grillAdv' && tile.stationState === 'idle' && !hasFuel) {
-              label = '烤肉·缺柴';
+              label = '烤制·缺柴';
               muted = true;
             } else {
-              label = '加肉';
+              label = '加生食';
             }
           } else {
             continue;
@@ -3805,8 +4282,10 @@ export class GameRenderer {
     for (const vis of this.playerVisuals.values()) {
       this.scene.remove(vis.group);
       this.scene.remove(vis.hookMesh);
-      for (const bead of vis.ropeBeads) this.scene.remove(bead);
+      for (const seg of vis.ropeSegs) this.scene.remove(seg);
       vis.bodyMat.dispose();
+      vis.shadowMat.dispose();
+      vis.swimRingMat.dispose();
       vis.toolMat.dispose();
       vis.hookMat.dispose();
       vis.reviveRingMat.dispose();
@@ -3848,7 +4327,8 @@ export class GameRenderer {
     this.tileFoamMat.dispose();
     this.tileSideMat.dispose();
     this.tileWarnMat.dispose();
-    this.ropeBeadMat.dispose();
+    this.ropeMidMat.dispose();
+    this.ropeHiMat.dispose();
     this.sharkFinMat.dispose();
     this.sharkHeadMat.dispose();
     this.sharkPlayerWarnMat.dispose();
@@ -3856,8 +4336,9 @@ export class GameRenderer {
     this.ghostTileMat.dispose();
     this.ghostSpriteMat.dispose();
     this.ghostArrowMat.dispose();
-    (this.aimArcLine.material as THREE.Material).dispose();
-    (this.aimRing.material as THREE.Material).dispose();
+    this.aimArcFillMat.dispose();
+    this.aimArcOutlineMat.dispose();
+    this.aimRingMat.dispose();
     this.ocean.material.dispose();
 
     for (const geo of this.sharedGeometries) {
@@ -3867,6 +4348,7 @@ export class GameRenderer {
 
     this.triangleTileGeo.dispose();
     disposeItemSpriteCache();
+    disposeHandheldSpriteCache();
     disposeCharacterSpriteCache();
     this.disposeSpriteTextures();
     this.hoverBadgeEl.remove();

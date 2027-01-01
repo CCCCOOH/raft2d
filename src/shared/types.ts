@@ -509,7 +509,7 @@ export interface TileState {
   stationProgress: number; // 0..1
   stationTimer: number;
   stationCount: number;
-  stationRecipe: SmelterRecipeId | CookingRecipeId | null;
+  stationRecipe: SmelterRecipeId | CookingRecipeId | 'cookedMeat' | 'cookedFish' | 'cookedDrumstick' | null;
   stationLoot: ResourceKind[];
   stationFuelType: 'wood' | 'leaf' | 'biofuel' | null;
   stationRotation: number; // radians (sail, wall, door, zipline, engine)
@@ -572,6 +572,8 @@ export interface HookState {
   flightT: number;
   flightDuration: number;
   snaggedIds: number[];
+  /** Monotonic per-player cast identifier incremented on each new throw/charge (prevents stale snapshot hijack under RTT). */
+  castId?: number;
 }
 
 export interface FishingState {
@@ -1064,6 +1066,12 @@ export interface DebugFlags {
   godMode: boolean;
   lockVitals: boolean;
   freeBuild?: boolean;
+  /** Disable shark attacks on raft foundations while keeping patrol & swimmer aggro. */
+  sharkNoRaftAttack?: boolean;
+  /** Disable shark attacks on swimming players while keeping patrol & raft attacks. */
+  sharkNoPlayerAttack?: boolean;
+  /** Freeze shark AI completely for inspection. */
+  sharkFrozen?: boolean;
 }
 
 export interface ChatMessage {
@@ -1082,6 +1090,10 @@ export interface DebugCommand {
     | 'toggleAnchor'
     | 'resetSharkCooldown'
     | 'triggerSharkAttack'
+    | 'triggerSharkPlayerAttack'
+    | 'toggleSharkNoRaftAttack'
+    | 'toggleSharkNoPlayerAttack'
+    | 'toggleSharkFrozen'
     | 'spawnShark'
     | 'clearSharks'
     | 'giveStarterMats'
@@ -1196,6 +1208,7 @@ export interface StateDelta {
   stats?: GameSnapshot['stats'];
   perf?: ServerPerfMetrics;
   debug?: DebugFlags;
+  paused?: boolean;
 }
 
 export interface GameSnapshot {
@@ -1203,6 +1216,7 @@ export interface GameSnapshot {
   seed: number;
   difficulty: DifficultyId;
   phase: GamePhase;
+  paused?: boolean;
   time: number;
   elapsed: number;
   tick: number;
@@ -1548,6 +1562,7 @@ export type ClientMessage =
   | { type: 'leaveRoom' }
   | { type: 'saveAndLeave' }
   | { type: 'saveNow' }
+  | { type: 'setPaused'; paused: boolean }
   | { type: 'listRooms' }
   | { type: 'updateProfile'; name: string; charIndex: number }
   | { type: 'setDifficulty'; difficulty: DifficultyId }

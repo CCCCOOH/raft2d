@@ -644,6 +644,7 @@ export interface UnifiedSettingsCallbacks {
   isDebugAvailable: () => boolean;
   isDebugPanelEnabled: () => boolean;
   onToggleDebugPanel: (enabled: boolean) => void;
+  onOpen?: () => void;
   onClose?: () => void;
 }
 
@@ -653,6 +654,7 @@ export class UnifiedSettingsUI {
   private tabBtns = new Map<SettingsTab, HTMLButtonElement>();
   private bodyEl!: HTMLDivElement;
   private conflictBanner!: HTMLDivElement;
+  private pausedBadgeEl!: HTMLSpanElement;
 
   private visible = false;
   private activeTab: SettingsTab = 'controls';
@@ -702,7 +704,12 @@ export class UnifiedSettingsUI {
     return this.visible && this.capturingAction !== null;
   }
 
+  setPaused(paused: boolean): void {
+    this.pausedBadgeEl.classList.toggle('hidden', !paused);
+  }
+
   open(tab: SettingsTab = 'controls'): void {
+    const wasOpen = this.visible;
     this.visible = true;
     this.activeTab = tab;
     this.capturingAction = null;
@@ -710,6 +717,7 @@ export class UnifiedSettingsUI {
     this.tabBtns.forEach((b, t) => b.classList.toggle('active', t === this.activeTab));
     this.renderBody();
     this.root.classList.remove('hidden');
+    if (!wasOpen) this.cb.onOpen?.();
   }
 
   close(): void {
@@ -759,15 +767,21 @@ export class UnifiedSettingsUI {
 
     const head = document.createElement('div');
     head.className = 'uset-head';
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'uset-title-wrap';
     const title = document.createElement('div');
     title.className = 'uset-title';
     title.textContent = '游戏设置';
+    this.pausedBadgeEl = document.createElement('span');
+    this.pausedBadgeEl.className = 'uset-paused-badge hidden';
+    this.pausedBadgeEl.textContent = '单人已暂停';
+    titleWrap.append(title, this.pausedBadgeEl);
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'ink-btn copy-mini';
     closeBtn.textContent = '关闭 [Esc]';
     closeBtn.addEventListener('click', () => this.close());
-    head.append(title, closeBtn);
+    head.append(titleWrap, closeBtn);
 
     const tabs = document.createElement('div');
     tabs.className = 'uset-tabs';

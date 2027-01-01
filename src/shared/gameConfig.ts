@@ -13,6 +13,8 @@ export interface DifficultyConfig {
   hungerDrainMult: number;
   thirstDrainMult: number;
   enemyDamageMult: number;
+  /** Multiplier for shark raft-attack cooldown (Raft: Normal ~5min, Hard ~2min). */
+  raftAttackCooldownMult: number;
   hostileEnemies: boolean;
   freeBuild: boolean;
   allBlueprints: boolean;
@@ -29,6 +31,7 @@ export const DIFFICULTY_CONFIGS: Record<DifficultyId, DifficultyConfig> = {
     hungerDrainMult: 0,
     thirstDrainMult: 0,
     enemyDamageMult: 0,
+    raftAttackCooldownMult: 0,
     hostileEnemies: false,
     freeBuild: true,
     allBlueprints: true,
@@ -43,6 +46,7 @@ export const DIFFICULTY_CONFIGS: Record<DifficultyId, DifficultyConfig> = {
     hungerDrainMult: 0.8,
     thirstDrainMult: 0.8,
     enemyDamageMult: 0,
+    raftAttackCooldownMult: 0,
     hostileEnemies: false,
     freeBuild: false,
     allBlueprints: false,
@@ -57,6 +61,7 @@ export const DIFFICULTY_CONFIGS: Record<DifficultyId, DifficultyConfig> = {
     hungerDrainMult: 0.85,
     thirstDrainMult: 0.85,
     enemyDamageMult: 0.75,
+    raftAttackCooldownMult: 1.0,
     hostileEnemies: true,
     freeBuild: false,
     allBlueprints: false,
@@ -71,6 +76,7 @@ export const DIFFICULTY_CONFIGS: Record<DifficultyId, DifficultyConfig> = {
     hungerDrainMult: 1.0,
     thirstDrainMult: 1.0,
     enemyDamageMult: 1.0,
+    raftAttackCooldownMult: 1.0,
     hostileEnemies: true,
     freeBuild: false,
     allBlueprints: false,
@@ -84,7 +90,8 @@ export const DIFFICULTY_CONFIGS: Record<DifficultyId, DifficultyConfig> = {
     desc: '高消耗高伤害 · 概率双鲨鱼协同 · 仅能由队友搬到床上救援',
     hungerDrainMult: 1.35,
     thirstDrainMult: 1.35,
-    enemyDamageMult: 1.45,
+    enemyDamageMult: 1.5,
+    raftAttackCooldownMult: 0.4,
     hostileEnemies: true,
     freeBuild: false,
     allBlueprints: false,
@@ -161,50 +168,86 @@ export const HOOK_STATS = {
   },
 } as const;
 
+export type HookId = keyof typeof HOOK_STATS;
+
+/** SSOT hook charge progression (shared by server simulation & client prediction). */
+export function advanceHookCharge(hookId: HookId, charge: number, dt: number): number {
+  const stat = HOOK_STATS[hookId];
+  return Math.min(1, Math.max(0, charge) + (Math.max(0, dt) * stat.chargeRate) / (stat.maxDist - stat.minDist));
+}
+
+/** SSOT hook throw distance from normalized charge [0..1]. */
+export function getHookThrowDistance(hookId: HookId, charge: number): number {
+  const stat = HOOK_STATS[hookId];
+  return stat.minDist + (stat.maxDist - stat.minDist) * Math.max(0.15, Math.min(1, charge));
+}
+
+/** SSOT hook flight duration in seconds from throw distance. */
+export function getHookFlightDuration(hookId: HookId, dist: number): number {
+  const stat = HOOK_STATS[hookId];
+  return Math.max(0.24, Math.min(0.68, dist / stat.flySpeed));
+}
+
+/** SSOT hook parabolic apex height above start/end chord from throw distance. */
+export function getHookArcHeight(dist: number): number {
+  return Math.min(3.4, 0.9 + Math.max(0, dist) * 0.16);
+}
+
+/** SSOT hook height at normalized flight progress u in [0..1]. */
+export function sampleHookFlightHeight(
+  u: number,
+  arcHeight: number,
+  startY = 0.72,
+  endY = 0.1
+): number {
+  const c = Math.max(0, Math.min(1, u));
+  return startY * (1 - c) + endY * c + Math.sin(c * Math.PI) * arcHeight;
+}
+
 export const SPEAR_STATS = {
   spearWood: {
     name: ITEMS.spearWood.name,
-    damage: 1,
-    cooldown: 0.36,
-    range: 3.1,
-    staggerHits: 4,
+    damage: 5,
+    cooldown: 0.5,
+    range: 3.3,
+    staggerHits: 3,
     maxDurability: ITEMS.spearWood.maxDurability!,
   },
   spearMetal: {
     name: ITEMS.spearMetal.name,
-    damage: 2,
-    cooldown: 0.3,
-    range: 3.7,
-    staggerHits: 3,
+    damage: 10,
+    cooldown: 0.45,
+    range: 3.8,
+    staggerHits: 2,
     maxDurability: ITEMS.spearMetal.maxDurability!,
   },
   spearTitanium: {
     name: ITEMS.spearTitanium.name,
-    damage: 4,
-    cooldown: 0.25,
+    damage: 15,
+    cooldown: 0.4,
     range: 4.1,
-    staggerHits: 2,
+    staggerHits: 1,
     maxDurability: ITEMS.spearTitanium.maxDurability!,
   },
   machete: {
     name: ITEMS.machete.name,
-    damage: 3,
-    cooldown: 0.28,
-    range: 2.9,
-    staggerHits: 3,
+    damage: 15,
+    cooldown: 0.42,
+    range: 3.1,
+    staggerHits: 1,
     maxDurability: ITEMS.machete.maxDurability!,
   },
 } as const;
 
 export const BOW_STATS = {
   bowWood: { damageMult: 1.0, speed: 22 },
-  bowTitanium: { damageMult: 1.55, speed: 28 },
+  bowTitanium: { damageMult: 1.5, speed: 28 },
 } as const;
 
 export const ARROW_DAMAGE = {
-  arrowStone: 3,
-  arrowMetal: 5,
-  arrowTitanium: 9,
+  arrowStone: 10,
+  arrowMetal: 15,
+  arrowTitanium: 20,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -234,7 +277,7 @@ export const ECONOMY_CONFIG = {
   OCEAN_DRIFT_SCROLL: 1.05,
   STATION_FUEL_OPTIONS,
   NET_CAPACITY: 10,
-  NET_ADV_CAPACITY: 25,
+  NET_ADV_CAPACITY: 15,
   NET_INTERCEPT_RADIUS: 1.45,
 } as const;
 
@@ -250,12 +293,14 @@ export const SURVIVAL_CONFIG = {
   OXYGEN_DRAIN_PER_SEC: 4.5, // ~22s base underwater, ~50s with Oxygen Bottle
   OXYGEN_REFILL_PER_SEC: 30,
   DROWN_HP_DRAIN_PER_SEC: 8.5,
-  THIRST_DRAIN_PER_SEC: 100 / 420,
-  HUNGER_DRAIN_PER_SEC: 100 / 660,
+  THIRST_DRAIN_PER_SEC: 100 / 800,
+  HUNGER_DRAIN_PER_SEC: 100 / 1111,
   STARVE_HP_DRAIN_PER_SEC: 1.5,
   DEHYDRATE_HP_DRAIN_PER_SEC: 2.0,
   REGEN_THRESHOLD: 78,
   REGEN_HP_PER_SEC: 0.65,
+  /** Raft wiki: Building Hammer repairs 50% foundation durability per 1 Plank */
+  FOUNDATION_REPAIR_HP: 50,
   WATER_THIRST: 28,
   WATER_HP: 4,
   WATER_ADV_THIRST: 38,
@@ -268,7 +313,7 @@ export const SURVIVAL_CONFIG = {
   GRILL_COOK_TIME: 8.0,
   GRILL_ADV_COOK_TIME: 6.0,
   GRILL_ELECTRIC_COOK_TIME: 4.0,
-  GRILL_ADV_CAPACITY: 2,
+  GRILL_ADV_CAPACITY: 3,
   PURIFIER_DISTILL_TIME: 8.0,
   PURIFIER_ADV_DISTILL_TIME: 5.5,
   PURIFIER_ELECTRIC_TIME: 3.5,
@@ -315,66 +360,71 @@ export const ISLAND_COLLISION_CONFIG = {
 } as const;
 
 // ---------------------------------------------------------------------------
-// 7. Shark AI & Combat Tuning (Aligned with Official Raft Rhythm)
+// 7. Shark AI & Combat Tuning (1:1 Aligned with Official Raft Wiki)
 // ---------------------------------------------------------------------------
 export const SHARK_CONFIG = {
-  getMaxHp(playerCount: number): number {
-    return Math.min(46, 18 + Math.max(1, playerCount) * 5);
+  /** Official Raft: Bruce has 150 HP on Normal (30 Wooden Spear hits / 15 Metal Spear hits). */
+  getMaxHp(_playerCount?: number): number {
+    return 150;
   },
-  /** Initial grace patrol period before first raft attack (seconds) */
-  PATROL_INITIAL_MIN: 8,
-  PATROL_INITIAL_MAX: 12,
-  /** Independent post-bite / post-retreat cooldown before next raft attack (Raft rhythm) */
-  BITE_COOLDOWN_MIN: 12,
-  BITE_COOLDOWN_MAX: 18,
-  /** Recovery cooldown after a landed swimmer bite (3-bite lethal ~6-9s with telegraph + retreat) */
+  /** Initial grace patrol period before first raft attack (Raft Normal ~4-5 min; Hard x0.4). */
+  PATROL_INITIAL_MIN: 240,
+  PATROL_INITIAL_MAX: 300,
+  /** Post-bite / post-retreat cooldown before next raft attack (Raft Normal ~5 min; Hard x0.4 ~2 min). */
+  BITE_COOLDOWN_MIN: 280,
+  BITE_COOLDOWN_MAX: 320,
+  /** Recovery cooldown after a landed swimmer bite. */
   PLAYER_BITE_COOLDOWN_MIN: 1.8,
   PLAYER_BITE_COOLDOWN_MAX: 2.4,
-  /** Short retry cooldown after a missed swimmer bite (never full raft/player cooldown) */
+  /** Short retry cooldown after a missed swimmer bite. */
   PLAYER_BITE_MISS_COOLDOWN_MIN: 1.0,
   PLAYER_BITE_MISS_COOLDOWN_MAX: 1.4,
-  /** Close-range threshold where a swimming player triggers immediate high-priority chase */
+  /** Close-range threshold where a swimming player triggers immediate high-priority chase. */
   PLAYER_HIGH_PRIORITY_DIST: 14.0,
-  /** Max time shark spends approaching an unreachable/shore-safe swimmer before giving up */
+  /** Max time shark spends approaching an unreachable/shore-safe swimmer before giving up. */
   PLAYER_APPROACH_TIMEOUT: 6.0,
-  /** Slower cooldown tick rate when raft is anchored or docked near an island */
-  ANCHORED_COOLDOWN_RATE: 0.85,
-  /** Distance from island boundary considered docked near island */
+  /** Slower cooldown tick rate when raft is anchored or docked near an island. */
+  ANCHORED_COOLDOWN_RATE: 0.5,
+  /** Distance from island boundary considered docked near island. */
   ISLAND_SAFE_DIST: 18.0,
-  /** Max distance from raft where shark will chase swimming players */
+  /** Max distance from raft where shark will chase swimming players. */
   PLAYER_AGGRO_MAX_DIST: 30.0,
-  RESPAWN_MIN: 40,
-  RESPAWN_MAX: 55,
+  /** Official Raft: Bruce respawns 3 minutes (180s) after being killed. */
+  RESPAWN_MIN: 180,
+  RESPAWN_MAX: 180,
   APPROACH_SPEED: 6.0,
-  /** Faster lunge pursuit speed when actively hunting a swimmer in water */
+  /** Faster lunge pursuit speed when actively hunting a swimmer in water. */
   SWIMMER_APPROACH_SPEED: 7.0,
-  /** Clear telegraph windup before single-settlement bite (seconds) */
-  TELEGRAPH_DURATION: 1.65,
-  /** Shorter repeat-bite windup while latched onto a building (gnawing without release). */
-  CHEW_TELEGRAPH_DURATION: 0.75,
-  /** Crisp lunge telegraph when chasing a swimmer in open water (counterable with spear) */
+  /** Clear warning telegraph before first foundation chew bite (seconds). */
+  TELEGRAPH_DURATION: 1.5,
+  /** Interval between consecutive latched chew bites while chewing a foundation (~13.6s total to destroy). */
+  CHEW_TELEGRAPH_DURATION: 2.5,
+  /** Crisp lunge telegraph when chasing a swimmer in open water (parryable with spear). */
   SWIMMER_TELEGRAPH_DURATION: 0.85,
-  /** Single-bite animation window; strictly 1 damage settlement per bite cycle */
+  /** Single-bite animation window; strictly 1 damage settlement per bite cycle. */
   BITE_ANIM_DURATION: 0.42,
-  BITE_DAMAGE: 40,
-  /** Raft-faithful substantial underwater bite damage (3 hits kill an unarmored 100HP player) */
-  PLAYER_BITE_DAMAGE: 38,
-  /** Forgiving underwater bite reach (>= previous 3.8m) used with frontal cone tolerance */
+  /** 20 HP per chew bite: 5 uninterrupted bites (~13.6s) destroy a 100 HP foundation. */
+  BITE_DAMAGE: 20,
+  /** Official Raft: Bruce deals 30 dmg on Normal (45 on Hard via 1.5x, 22.5 on Easy via 0.75x). */
+  PLAYER_BITE_DAMAGE: 30,
+  /** Forgiving underwater bite reach used with frontal cone tolerance. */
   PLAYER_BITE_RANGE: 4.2,
-  /** Half-angle of frontal bite tolerance cone (radians); ignored inside close-snap radius */
+  /** Half-angle of frontal bite tolerance cone (radians); ignored inside close-snap radius. */
   PLAYER_BITE_CONE_HALF_ANGLE: (68 * Math.PI) / 180,
-  /** Very-close proximity always counts as a bite hit regardless of facing angle */
+  /** Very-close proximity always counts as a bite hit regardless of facing angle. */
   PLAYER_BITE_CLOSE_SNAP_DIST: 1.9,
-  /** Knockback distance pushed onto the bitten swimmer away from the shark */
+  /** Knockback distance pushed onto the bitten swimmer away from the shark. */
   PLAYER_BITE_KNOCKBACK: 2.2,
-  /** Brief post-bite hitstun/invulnerability window preventing same-frame multi-hits */
+  /** Brief post-bite hitstun/invulnerability window preventing same-frame multi-hits. */
   PLAYER_BITE_INVULN_DURATION: 0.85,
   HIT_FLASH_TIME: 0.18,
-  /** Explicit retreat/knockback duration after biting or being interrupted */
-  RETREAT_DURATION: 0.9,
-  RETREAT_SPEED: 6.2,
-  /** Default spear hits needed during telegraph/bite to interrupt & force full cooldown */
-  INTERRUPT_HITS_BASE: 2,
+  /** Explicit retreat/knockback duration after being chased off or finishing a bite. */
+  RETREAT_DURATION: 1.4,
+  RETREAT_SPEED: 6.4,
+  /** Official Raft: 15 cumulative damage forces Bruce to release the raft (3 Wood / 2 Metal / 1 Titanium or Machete). */
+  INTERRUPT_DAMAGE: 15,
+  /** Wooden spear baseline hits to chase off (kept for UI/legacy references). */
+  INTERRUPT_HITS_BASE: 3,
 } as const;
 
 // ---------------------------------------------------------------------------

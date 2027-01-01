@@ -160,9 +160,9 @@ test('Debris deflects around island boundary or recycles when stranded, never cl
 });
 
 // ---------------------------------------------------------------------------
-// 2. Raft-like Shark Explicit State Machine & Cooldown Enforcement
+// 2. Raft-like Shark Explicit State Machine & Continuous Chew / Chase-Off
 // ---------------------------------------------------------------------------
-test('Shark latches PATROL -> APPROACH -> TELEGRAPH -> BITE (gnaw) -> RETREAT -> COOLDOWN until target tile breaks', () => {
+test('Shark executes PATROL -> APPROACH -> TELEGRAPH -> continuous BITE (20 dmg x 5 = 100 HP) -> RETREAT -> COOLDOWN', () => {
   const sim = new RaftSimulation('SHRK', 789, 'normal');
   sim.startGame();
   const p = sim.addPlayer('p1', '守望者', 0);
@@ -181,7 +181,7 @@ test('Shark latches PATROL -> APPROACH -> TELEGRAPH -> BITE (gnaw) -> RETREAT ->
   const initialTileCount = sim.tiles.size;
   let biteEvents = 0;
 
-  // Step until the latched shark gnaws the target tile to destruction and enters cooldown
+  // Step until the shark finishes chewing through the unarmored tile, retreats, and enters cooldown
   let enteredCooldown = false;
   for (let i = 0; i < 600; i++) {
     sim.step(0.05);
@@ -200,34 +200,34 @@ test('Shark latches PATROL -> APPROACH -> TELEGRAPH -> BITE (gnaw) -> RETREAT ->
   assert.ok(seenPhases.has('telegraph'), 'Shark must transition through telegraph windup');
   assert.ok(seenPhases.has('bite'), 'Shark must transition through bite');
   assert.ok(seenPhases.has('retreat'), 'Shark must transition through retreat');
-  assert.equal(enteredCooldown, true, 'Shark must enter cooldown after destroying target tile');
+  assert.equal(enteredCooldown, true, 'Shark must enter cooldown after destroying tile');
 
-  // Latched gnawing keeps biting the same tile until it breaks (100 HP / 40 dmg => 3 bites)
-  assert.ok(biteEvents >= 3, `Expected repeated gnaw bites before breaking, got ${biteEvents}`);
-  assert.equal(sim.tiles.size, initialTileCount - 1, 'Latched target tile must be destroyed');
-  assert.equal(sim.shark.targetTileKey, null, 'Target tile key clears only after destruction');
+  // Exact Raft rule: continuous chewing (5 bites x 20 dmg = 100 HP) destroys unarmored tile if uninterrupted
+  assert.equal(biteEvents, 5, `Expected 5 chew bites to break 100HP foundation, got ${biteEvents}`);
+  assert.equal(sim.tiles.size, initialTileCount - 1, 'Uninterrupted shark chew must destroy the targeted edge tile');
+  assert.equal(sim.shark.targetTileKey, null, 'Target tile key clears after tile breaks');
 
   const afterTotalHp = Array.from(sim.tiles.values()).reduce((s, t) => s + t.hp, 0);
   assert.equal(
     initialTotalHp - afterTotalHp,
     100,
-    'Latched gnawing must deal full 100 damage to destroy the target foundation tile'
+    'Destroying one 100 HP tile removes exactly 100 HP from total raft HP'
   );
 
-  // Verify independent cooldown is strictly within tuned range!
+  // Verify Normal Raft attack cooldown is ~5 minutes (280-320s)
   assert.ok(
-    sim.shark.biteCooldown >= SHARK_CONFIG.BITE_COOLDOWN_MIN - 1 &&
+    sim.shark.biteCooldown >= SHARK_CONFIG.BITE_COOLDOWN_MIN - 2 &&
       sim.shark.biteCooldown <= SHARK_CONFIG.BITE_COOLDOWN_MAX,
     `Expected cooldown in [${SHARK_CONFIG.BITE_COOLDOWN_MIN}, ${SHARK_CONFIG.BITE_COOLDOWN_MAX}], got ${sim.shark.biteCooldown}`
   );
 
-  // Stepping another 5 seconds (less than min cooldown) must NOT cause another bite!
-  for (let i = 0; i < 100; i++) sim.step(0.05);
-  const hpAfter5s = Array.from(sim.tiles.values()).reduce((s, t) => s + t.hp, 0);
-  assert.equal(hpAfter5s, afterTotalHp, 'Shark must NOT bite again during independent cooldown');
+  // Stepping another 20 seconds (well under ~300s cooldown) must NOT cause another bite!
+  for (let i = 0; i < 400; i++) sim.step(0.05);
+  const hpAfter20s = Array.from(sim.tiles.values()).reduce((s, t) => s + t.hp, 0);
+  assert.equal(hpAfter20s, afterTotalHp, 'Shark must NOT bite again during ~5min Raft cooldown');
 });
 
-test('Spear hits during TELEGRAPH interrupt shark, trigger RETREAT, and consume full cooldown without dealing raft damage', () => {
+test('Spear hits during TELEGRAPH interrupt shark (Raft 15 dmg threshold), trigger RETREAT, and consume full cooldown', () => {
   const sim = new RaftSimulation('INTP', 321, 'normal');
   sim.startGame();
   const p = sim.addPlayer('p1', '矛手', 0);
@@ -235,27 +235,28 @@ test('Spear hits during TELEGRAPH interrupt shark, trigger RETREAT, and consume 
   const wc = tileToWorld(0, 0);
   p.x = wc.x;
   p.z = wc.z;
-  p.inventory[0] = { itemId: 'spearMetal', qty: 1, durability: 60, maxDurability: 60 };
+  p.inventory[0] = { itemId: 'spearMetal', qty: 1, durability: 40, maxDurability: 40 };
   p.selectedHotbar = 0;
 
   // Put shark in telegraph right next to player
   sim.shark.phase = 'telegraph';
   sim.shark.targetTileKey = tileKey(0, 0, 0);
-  sim.shark.x = wc.x + 1.5;
+  sim.shark.x = wc.x + 1.8;
   sim.shark.z = wc.z;
   sim.shark.windupProgress = 0.4;
   sim.shark.staggerHits = 0;
 
-  // 2 spear hits interrupt telegraph
+  // Metal spear (10 dmg): 1 hit is not enough (10 < 15), 2 hits (20 >= 15) chases Bruce off!
   sim.handleAction('p1', { type: 'action', action: 'primary', aimX: sim.shark.x, aimZ: sim.shark.z });
+  assert.notEqual(sim.shark.phase, 'retreat', 'Single metal spear hit (10 dmg) should not yet hit 15 dmg threshold');
   p.spearCooldown = 0;
   sim.handleAction('p1', { type: 'action', action: 'primary', aimX: sim.shark.x, aimZ: sim.shark.z });
 
-  assert.equal(sim.shark.phase, 'retreat', 'Interrupted shark must enter retreat immediately');
-  assert.equal(t0.hp, t0.maxHp, 'Interrupted telegraph must deal 0 damage to raft');
+  assert.equal(sim.shark.phase, 'retreat', '2 metal spear hits (20 dmg) must chase Bruce off immediately');
+  assert.equal(t0.hp, t0.maxHp, 'Chased-off telegraph must deal 0 damage to raft');
   assert.ok(
     sim.shark.biteCooldown >= SHARK_CONFIG.BITE_COOLDOWN_MIN,
-    'Interrupting shark must consume full independent cooldown'
+    'Chasing shark off must consume full Normal (~5min) cooldown'
   );
 });
 

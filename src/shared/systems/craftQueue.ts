@@ -289,3 +289,133 @@ export function formatCraftQueueSummary(plan: CraftQueuePlan): string {
     .map((d) => `${ITEMS[d.itemId].name} ×${d.missing}`)
     .join('、')}`;
 }
+
+// ---------------------------------------------------------------------------
+// Quick-Craft Pinned Slot Bar (SSOT helpers, persisted locally on client)
+// ---------------------------------------------------------------------------
+
+export const QUICK_CRAFT_MAX_SLOTS = 6;
+
+export interface QuickCraftSlotStatus {
+  recipeId: string;
+  recipe: CraftRecipeDef;
+  unlocked: boolean;
+  requirements: CraftQueueRequirement[];
+  deficits: CostDeficit[];
+  craftable: boolean;
+}
+
+export function getCraftRecipeById(recipeId: string): CraftRecipeDef | undefined {
+  return CRAFT_RECIPE_BY_ID.get(recipeId);
+}
+
+export function sanitizeQuickCraftSlots(raw: unknown): string[] {
+  let data: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(data)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of data) {
+    if (typeof item !== 'string') continue;
+    if (!CRAFT_RECIPE_BY_ID.has(item) || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+    if (out.length >= QUICK_CRAFT_MAX_SLOTS) break;
+  }
+  return out;
+}
+
+export function parseQuickCraftSlots(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  return sanitizeQuickCraftSlots(raw);
+}
+
+export function toggleQuickCraftSlot(
+  slots: ReadonlyArray<string>,
+  recipeId: string
+): { slots: string[]; added: boolean; full: boolean } {
+  if (!CRAFT_RECIPE_BY_ID.has(recipeId)) {
+    return { slots: sanitizeQuickCraftSlots(slots), added: false, full: false };
+  }
+  const clean = sanitizeQuickCraftSlots(slots);
+  const existingIdx = clean.indexOf(recipeId);
+  if (existingIdx >= 0) {
+    clean.splice(existingIdx, 1);
+    return { slots: clean, added: false, full: false };
+  }
+  if (clean.length >= QUICK_CRAFT_MAX_SLOTS) {
+    return { slots: clean, added: false, full: true };
+  }
+  clean.push(recipeId);
+  return { slots: clean, added: true, full: false };
+}
+
+export function removeQuickCraftSlot(slots: ReadonlyArray<string>, recipeId: string): string[] {
+  return sanitizeQuickCraftSlots(slots).filter((id) => id !== recipeId);
+}
+
+export function moveQuickCraftSlot(
+  slots: ReadonlyArray<string>,
+  fromIndex: number,
+  toIndex: number
+): string[] {
+  const clean = sanitizeQuickCraftSlots(slots);
+  if (
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= clean.length ||
+    toIndex >= clean.length ||
+    fromIndex === toIndex
+  ) {
+    return clean;
+  }
+  const [item] = clean.splice(fromIndex, 1);
+  clean.splice(toIndex, 0, item);
+  return clean;
+}
+
+export function evaluateQuickCraftSlots(
+  slots: ReadonlyArray<string>,
+  inventory: ReadonlyArray<ContainerSlot>,
+  opts: CraftQueuePlanOptions = {}
+): QuickCraftSlotStatus[] {
+  const isCreative = Boolean(opts.isCreative);
+  const out: QuickCraftSlotStatus[] = [];
+  for (const recipeId of sanitizeQuickCraftSlots(slots)) {
+    const recipe = CRAFT_RECIPE_BY_ID.get(recipeId);
+    if (!recipe) continue;
+    const unlocked =
+      isCreative ||
+      opts.researched === undefined ||
+      isBlueprintUnlocked(recipe.blueprint, opts.researched, opts.unlockedBlueprints ?? []);
+    const deficits = isCreative ? [] : computeCostDeficits(inventory, recipe.cost);
+    const requirements: CraftQueueRequirement[] = [];
+    for (const [id, need] of Object.entries(recipe.cost) as Array<[ItemId, number]>) {
+      if (!need || need <= 0) continue;
+      if (isCreative) {
+        requirements.push({ itemId: id, need, have: need, missing: 0 });
+      } else {
+        let have = 0;
+        for (const slot of inventory) {
+          if (slot && slot.itemId === id) have += slot.qty;
+        }
+        requirements.push({ itemId: id, need, have, missing: Math.max(0, need - have) });
+      }
+    }
+    out.push({
+      recipeId,
+      recipe,
+      unlocked,
+      requirements,
+      deficits,
+      craftable: unlocked && deficits.length === 0,
+    });
+  }
+  return out;
+}

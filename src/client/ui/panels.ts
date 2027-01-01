@@ -16,6 +16,7 @@ import {
   isBlueprintUnlocked,
 } from '../../shared/gameConfig';
 import { computeIslandExploration } from '../../shared/systems/voyage';
+import { evaluatePlayerStatus } from '../../shared/systems/statusEffects';
 import type {
   BlueprintId,
   BuildMode,
@@ -139,6 +140,7 @@ export class ExtendedUIPanels {
   private oxyFill: HTMLDivElement;
   private oxyText: HTMLSpanElement;
   private lastOxyPct = -1;
+  private lastOxySeverity = '';
   private lastOxyVisible = false;
   private islandBannerEl: HTMLDivElement;
   private lastIslandBannerHash = '';
@@ -178,13 +180,11 @@ export class ExtendedUIPanels {
 
     // 2. Underwater Oxygen Bar (visible only while diving or regenerating O2)
     this.oxyWrap = document.createElement('div');
-    this.oxyWrap.style.cssText =
-      'position:fixed;left:50%;bottom:118px;transform:translateX(-50%);z-index:25;width:220px;' +
-      'padding:4px 8px;background:rgba(16,32,38,0.92);border:2px solid #151210;border-radius:6px;' +
-      'display:none;align-items:center;gap:8px;color:#b5e0eb;font-size:12px;pointer-events:none;';
+    this.oxyWrap.id = 'raft-oxygen-bar';
+    this.oxyWrap.className = 'hud-oxygen-bar';
     this.oxyWrap.innerHTML =
-      '<span>O₂</span><div style="flex:1;height:10px;background:#0f1d24;border:1px solid #000;border-radius:3px;overflow:hidden;">' +
-      '<div class="oxy-fill" style="height:100%;width:100%;background:#6ebad1;"></div></div><span class="oxy-txt">100%</span>';
+      '<span class="oxy-lbl">O2</span><div class="oxy-track">' +
+      '<div class="oxy-fill"></div></div><span class="oxy-txt">100%</span>';
     this.oxyFill = this.oxyWrap.querySelector('.oxy-fill') as HTMLDivElement;
     this.oxyText = this.oxyWrap.querySelector('.oxy-txt') as HTMLSpanElement;
     document.body.appendChild(this.oxyWrap);
@@ -203,7 +203,7 @@ export class ExtendedUIPanels {
     this.detectorHudEl = document.createElement('div');
     this.detectorHudEl.id = 'raft-detector-hud';
     this.detectorHudEl.style.cssText =
-      'position:fixed;left:50%;bottom:150px;transform:translateX(-50%);z-index:26;' +
+      'position:fixed;left:50%;bottom:calc(216px + env(safe-area-inset-bottom, 0px));transform:translateX(-50%);z-index:26;' +
       'padding:5px 11px;background:rgba(24,29,26,0.94);border:2px solid #151210;border-radius:7px;' +
       'box-shadow:0 3px 0 rgba(0,0,0,0.42);display:none;align-items:center;gap:8px;' +
       'color:#e6deca;font-size:12px;font-weight:700;pointer-events:none;white-space:nowrap;';
@@ -328,19 +328,25 @@ export class ExtendedUIPanels {
         `第${snap.clock.day}天 · ${wName} · 风${windDeg}° · ${speedTxt} · ${DIFFICULTY_CONFIGS[snap.difficulty].label} · ${(me?.floor ?? 0) === 1 ? '2F' : '1F'}`;
     }
 
-    // Oxygen bar (dirty-checked DOM writes)
+    // Oxygen bar (dirty-checked DOM writes, SSOT thresholds)
     const showOxy = Boolean(me && (me.diving || me.oxygen < me.maxOxygen - 0.5));
     if (showOxy !== this.lastOxyVisible) {
       this.lastOxyVisible = showOxy;
       this.oxyWrap.style.display = showOxy ? 'flex' : 'none';
     }
     if (showOxy && me) {
-      const pct = Math.max(0, Math.min(100, Math.round((me.oxygen / Math.max(1, me.maxOxygen)) * 100)));
-      if (pct !== this.lastOxyPct) {
+      const report = evaluatePlayerStatus(me, snap.difficulty);
+      const pct = Math.max(0, Math.min(100, Math.round(report.oxygenRatio * 100)));
+      const sevKey = `${report.oxygenSeverity}|${report.isDrowning ? 1 : 0}`;
+      if (pct !== this.lastOxyPct || sevKey !== this.lastOxySeverity) {
         this.lastOxyPct = pct;
+        this.lastOxySeverity = sevKey;
         this.oxyFill.style.width = `${pct}%`;
-        this.oxyFill.style.background = pct < 25 ? '#d9584a' : '#6ebad1';
-        this.oxyText.textContent = `${pct}%`;
+        this.oxyWrap.classList.toggle('is-warn', report.oxygenSeverity === 'warn');
+        this.oxyWrap.classList.toggle('is-critical', report.oxygenSeverity === 'critical');
+        this.oxyWrap.classList.toggle('is-drowning', report.isDrowning);
+        this.oxyWrap.title = report.tooltips.oxygen;
+        this.oxyText.textContent = report.isDrowning ? '窒息' : `${pct}%`;
       }
     }
 

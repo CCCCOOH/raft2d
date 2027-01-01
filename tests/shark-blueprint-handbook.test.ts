@@ -178,10 +178,9 @@ test('Blueprint flow: insufficient mats place ghost -> multi-player batch contri
   p2.x = hostTile.x;
   p2.z = hostTile.z;
 
-  // 'net' costs: { wood: 6, plastic: 4, rope: 4, nail: 2 }
-  // Give p1 only partial wood (2) and plastic (4)
+  // 'net' costs (Raft 1:1): { wood: 6, rope: 8, nail: 2 }
+  // Give p1 only partial wood (2)
   p1.inventory[0] = { itemId: 'wood', qty: 2 };
-  p1.inventory[1] = { itemId: 'plastic', qty: 4 };
 
   // 1. Place 'net' even with insufficient materials -> creates Ghost Blueprint without consuming mats!
   sim.handleAction('p1', {
@@ -207,21 +206,19 @@ test('Blueprint flow: insufficient mats place ghost -> multi-player batch contri
   sim.handleAction('p2', { type: 'action', action: 'build', gx: 0, gz: 0, floor: 0, buildMode: 'net' });
   assert.equal(sim.blueprints.size, 1, 'Cannot stack two blueprints on the same layer/cell');
 
-  // 2. P1 contributes owned mats (wood 2/6, plastic 4/4)
+  // 2. P1 contributes owned mats (wood 2/6)
   sim.handleAction('p1', { type: 'action', action: 'interact' });
   assert.equal(countItemInSlots(p1.inventory, 'wood'), 0);
-  assert.equal(countItemInSlots(p1.inventory, 'plastic'), 0);
   assert.equal(bp.contributed.wood, 2);
-  assert.equal(bp.contributed.plastic, 4);
 
   // 3. P2 contributes excess wood (10) -> only remaining 4 taken!
   p2.inventory[0] = { itemId: 'wood', qty: 10 };
-  p2.inventory[1] = { itemId: 'rope', qty: 4 };
+  p2.inventory[1] = { itemId: 'rope', qty: 8 };
   sim.handleAction('p2', { type: 'action', action: 'contributeBlueprint', blueprintId: bp.blueprintId, contributeMode: 'all' });
   assert.equal(countItemInSlots(p2.inventory, 'wood'), 6, 'Must NEVER over-deduct beyond remaining requirement');
   assert.equal(countItemInSlots(p2.inventory, 'rope'), 0);
   assert.equal(bp.contributed.wood, 6);
-  assert.equal(bp.contributed.rope, 4);
+  assert.equal(bp.contributed.rope, 8);
 
   // 4. Test save/load round-trip preserves active blueprint & contributed progress!
   const exported = sim.exportSave();
@@ -233,8 +230,7 @@ test('Blueprint flow: insufficient mats place ghost -> multi-player batch contri
   assert.equal(simReloaded.blueprints.size, 1);
   const reloadedBp = Array.from(simReloaded.blueprints.values())[0];
   assert.equal(reloadedBp.contributed.wood, 6);
-  assert.equal(reloadedBp.contributed.plastic, 4);
-  assert.equal(reloadedBp.contributed.rope, 4);
+  assert.equal(reloadedBp.contributed.rope, 8);
 
   // 5. P2 adds final nail x2 -> auto-converts to REAL 'net' station!
   p2.inventory[2] = { itemId: 'nail', qty: 3 };

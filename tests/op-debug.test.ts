@@ -96,6 +96,40 @@ test('Debug simulator commands: spawn/clear sharks, time/weather/wind, and lockV
   assert.equal(sim.clock.weather, 'rain');
   assert.equal(sim.handleDebugCommand('p1', { kind: 'setWind', windAngle: 0 }).ok, true);
   assert.equal(sim.nav.windAngle, 0);
+
+  // Shark behavior debug toggles & forced player chase
+  sim.handleDebugCommand('p1', { kind: 'spawnShark' });
+  sim.shark = sim.extraSharks.pop()!;
+  sim.shark.phase = 'patrol';
+  sim.shark.biteCooldown = 0;
+  sim.islands = [];
+  assert.equal(sim.handleDebugCommand('p1', { kind: 'toggleSharkNoRaftAttack' }).ok, true);
+  assert.equal(sim.debugFlags.sharkNoRaftAttack, true);
+  for (let i = 0; i < 20; i++) sim.step(0.05);
+  assert.equal(sim.shark.targetTileKey, null, 'sharkNoRaftAttack must block raft attacks');
+
+  p.x = 12;
+  p.z = 0;
+  p.inWater = true;
+  p.downed = false;
+  sim.debugFlags.godMode = false;
+  sim.debugFlags.lockVitals = false;
+  assert.equal(sim.handleDebugCommand('p1', { kind: 'toggleSharkNoPlayerAttack' }).ok, true);
+  assert.equal(sim.debugFlags.sharkNoPlayerAttack, true);
+  for (let i = 0; i < 10; i++) sim.step(0.05);
+  assert.equal(sim.shark.targetPlayerId, null, 'sharkNoPlayerAttack must block swimmer aggro');
+
+  assert.equal(sim.handleDebugCommand('p1', { kind: 'triggerSharkPlayerAttack' }).ok, true);
+  assert.equal(sim.debugFlags.sharkNoPlayerAttack, false, 'triggerSharkPlayerAttack clears suppression');
+  assert.equal(sim.shark.targetPlayerId, p.id);
+
+  assert.equal(sim.handleDebugCommand('p1', { kind: 'toggleSharkFrozen' }).ok, true);
+  const frozenX = sim.shark.x;
+  const frozenZ = sim.shark.z;
+  for (let i = 0; i < 20; i++) sim.step(0.05);
+  assert.equal(sim.shark.x, frozenX, 'sharkFrozen must stop shark movement');
+  assert.equal(sim.shark.z, frozenZ, 'sharkFrozen must stop shark movement');
+  assert.equal(sim.handleDebugCommand('p1', { kind: 'toggleSharkFrozen' }).ok, true);
 });
 
 test('Server OP guard: room host is authorized, non-host guest is denied with DEBUG_FORBIDDEN', async () => {
@@ -168,6 +202,89 @@ test('Server OP guard: room host is authorized, non-host guest is denied with DE
       5000
     );
     assert.ok(unlockState.type === 'delta' || unlockState.type === 'state');
+  } finally {
+    for (const ws of sockets) ws.close();
+    await srv.close();
+  }
+});
+
+test('Solo settings pause: pauses single-player room, resumes on close, never pauses multiplayer, auto-resumes when 2nd player joins', async () => {
+  const sim = new RaftSimulation('PAUS', 88, 'normal');
+  sim.startGame();
+  sim.addPlayer('p1', '单人', 0);
+  const t0 = sim.time;
+  const tick0 = sim.tick;
+  sim.paused = true;
+  for (let i = 0; i < 10; i++) sim.step(0.05);
+  assert.equal(sim.time, t0, 'paused simulation must freeze time');
+  assert.equal(sim.tick, tick0, 'paused simulation must freeze tick');
+  sim.paused = false;
+  sim.step(0.05);
+  assert.ok(sim.time > t0 && sim.tick > tick0, 'resumed simulation advances');
+
+  const mailer = new MemoryMailer();
+  const srv = createRaftServer({
+    port: 0,
+    host: '127.0.0.1',
+    enableDiskSaves: false,
+    wsDeflate: false,
+    mailer,
+    resendCooldownMs: 0,
+    heartbeatIntervalMs: 60_000,
+  });
+  const { port } = await srv.start();
+  const baseHttp = `http://127.0.0.1:${port}`;
+  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+  const sockets: WebSocket[] = [];
+  try {
+    const p1 = await registerAndVerifyAccount(baseHttp, mailer, {
+      email: `solo${Date.now()}@example.com`,
+      displayName: '独行',
+    });
+    const p2 = await registerAndVerifyAccount(baseHttp, mailer, {
+      email: `join${Date.now()}@example.com`,
+      displayName: '伙伴',
+    });
+    const roomCode = `PS${crypto.randomInt(100, 999)}`;
+    const ws1 = await connectWs(`${wsUrl}?token=${encodeURIComponent(p1.token)}`);
+    sockets.push(ws1);
+    const q1 = createQueue(ws1);
+    q1.send({ type: 'join', roomCode, name: '独行', charIndex: 0, createIfMissing: true, startIfLobby: true });
+    await q1.next((m) => m.type === 'welcome');
+
+    // Opening settings in a 1-player room pauses the game.
+    q1.send({ type: 'setPaused', paused: true });
+    const pausedMsg = await q1.next((m) => m.type === 'delta' && m.delta.paused === true, 4000);
+    assert.equal(pausedMsg.type === 'delta' && pausedMsg.delta.paused, true);
+    const pausedTick = pausedMsg.type === 'delta' ? pausedMsg.delta.tick : -1;
+    await new Promise((r) => setTimeout(r, 220));
+    const stillPaused = await q1.next((m) => m.type === 'delta', 4000);
+    assert.equal(stillPaused.type === 'delta' && stillPaused.delta.paused, true);
+    assert.equal(stillPaused.type === 'delta' ? stillPaused.delta.tick : -2, pausedTick);
+
+    // When a 2nd player joins, the room auto-resumes even though p1 still has settings open.
+    const ws2 = await connectWs(`${wsUrl}?token=${encodeURIComponent(p2.token)}`);
+    sockets.push(ws2);
+    const q2 = createQueue(ws2);
+    q2.send({ type: 'join', roomCode, name: '伙伴', charIndex: 1 });
+    const welcome2 = await q2.next((m) => m.type === 'state');
+    assert.equal(welcome2.type === 'state' && Boolean(welcome2.state.paused), false);
+    const resumedForP1 = await q1.next((m) => m.type === 'delta' && m.delta.paused === false, 4000);
+    assert.equal(resumedForP1.type === 'delta' && resumedForP1.delta.paused, false);
+
+    // Multiplayer room opening settings must NOT pause.
+    q2.send({ type: 'setPaused', paused: true });
+    await new Promise((r) => setTimeout(r, 180));
+    const multiDelta = await q1.next((m) => m.type === 'delta', 4000);
+    assert.equal(multiDelta.type === 'delta' && Boolean(multiDelta.delta.paused), false);
+
+    // Leaving back down to 1 player who still has settings open pauses again, and closing resumes.
+    ws1.close();
+    const soloAgain = await q2.next((m) => m.type === 'delta' && m.delta.paused === true, 4000);
+    assert.equal(soloAgain.type === 'delta' && soloAgain.delta.paused, true);
+    q2.send({ type: 'setPaused', paused: false });
+    const unpaused = await q2.next((m) => m.type === 'delta' && m.delta.paused === false, 4000);
+    assert.equal(unpaused.type === 'delta' && unpaused.delta.paused, false);
   } finally {
     for (const ws of sockets) ws.close();
     await srv.close();
